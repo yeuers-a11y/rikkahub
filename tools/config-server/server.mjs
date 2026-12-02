@@ -831,14 +831,19 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       // 记一次使用时间并自动续期（码值不变，到期时间顺延）
-      let codeExpiresAt = null;
-      await updateUsersSerialized((all) => {
-        const target = Object.hasOwn(all, userCode) ? all[userCode] : null;
-        if (!target) return false;
-        const changed = touchUser(target, ip);
-        codeExpiresAt = codeState(target).expiresAt;
-        return changed;
-      });
+      let codeExpiresAt = codeState(user).expiresAt;
+      try {
+        await updateUsersSerialized((all) => {
+          const target = Object.hasOwn(all, userCode) ? all[userCode] : null;
+          if (!target) return false;
+          const changed = touchUser(target, ip);
+          codeExpiresAt = codeState(target).expiresAt;
+          return changed;
+        });
+      } catch (error) {
+        // 记不上使用时间不该挡着用户拉配置：磁盘写失败时继续用旧的有效期下发
+        log({ level: "error", message: `记录使用时间失败：${error.message}` });
+      }
       const base = await readConfig();
       const config = applyUserOverrides(base, user);
       // 基础配置和用户覆盖各自递增版本号，累加后仍然单调递增
@@ -999,11 +1004,15 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: `JSON 解析失败：${error.message}` });
         return;
       }
-      // 空列表一律拒绝：整表语义下一个空 body 就是「把用户全删了」，
-      // 而这只要有人手滑发一次就会发生
-      if (!Array.isArray(parsed.users) || parsed.users.length === 0) {
+      if (!Array.isArray(parsed.users)) {
         status = 400;
-        sendJson(res, 400, { error: "users 不能为空" });
+        sendJson(res, 400, { error: "users 必须是数组" });
+        return;
+      }
+      // 空列表是合法的空操作（用户表本来就是空的时候管理页每次保存都会发它），
+      // 合并语义下它也删不掉任何人
+      if (parsed.users.length === 0) {
+        sendJson(res, 200, { saved: true, users: 0 });
         return;
       }
       const users = parsed.users;
@@ -1062,11 +1071,14 @@ const server = http.createServer(async (req, res) => {
           for (const mcpKey of Object.keys(mcpOverrides)) {
             const mcp = mcpByKey.get(mcpKey);
             if (!mcp) {
-              errors.push(`用户 ${code} 覆盖了不存在的 MCP 服务：${mcpKey}`);
+              // 基础配置里已经删掉的 MCP 服务：这条覆盖永远不会生效。
+              // 报错的话管理页里既看不到它也没法删掉它，整个用户表就再也保存不了
+              delete mcpOverrides[mcpKey];
             } else if (!mcp.locked) {
               errors.push(`用户 ${code} 覆盖的 MCP 服务 ${mcpKey} 没勾「强制覆盖」，专属请求头不会生效`);
             }
           }
+          if (Object.keys(mcpOverrides).length === 0) delete overrides.mcpServers;
           // 用户配置也带版本号，用户改了自己的密钥之后版本要涨。
           // 用排序后的 JSON 比较，避免键顺序不同被当成「改了」，白白把版本号推高一次
           const changed =

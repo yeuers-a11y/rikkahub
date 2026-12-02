@@ -99,7 +99,7 @@ https://setup.xins.live/rikkahub.json
   "customHeaders": [{ "name": "X-Company", "value": "internal" }],
   "models": [
     {
-      "key": "glm-4.6",
+      "key": "glm-4-6",
       "modelId": "glm-4.6",
       "displayName": "GLM 4.6",
       "abilities": ["tool", "reasoning"],
@@ -143,7 +143,7 @@ https://setup.xins.live/rikkahub.json
   "systemPrompt": "你是公司内部的智能助手",
   "enableWebSearch": true,
   "providerKey": "company-gateway",
-  "modelKey": "glm-4.6",
+  "modelKey": "glm-4-6",
   "mcpServerKeys": ["internal-search"]
 }
 ```

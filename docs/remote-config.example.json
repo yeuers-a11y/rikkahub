@@ -18,7 +18,7 @@
       ],
       "models": [
         {
-          "key": "glm-4.6",
+          "key": "glm-4-6",
           "modelId": "glm-4.6",
           "displayName": "GLM 4.6",
           "abilities": [
@@ -54,7 +54,7 @@
       "systemPrompt": "你是公司内部的智能助手，回答时引用公司知识库。",
       "enableWebSearch": true,
       "providerKey": "company-gateway",
-      "modelKey": "glm-4.6",
+      "modelKey": "glm-4-6",
       "mcpServerKeys": [
         "internal-search"
       ]
