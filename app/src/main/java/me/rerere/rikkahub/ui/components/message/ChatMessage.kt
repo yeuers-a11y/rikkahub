@@ -77,6 +77,7 @@ import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.Video01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.MessageNode
@@ -294,7 +295,6 @@ fun ChatMessage(
 }
 
 // 思考链折叠时默认保留的尾部步骤数
-private const val COLLAPSED_VISIBLE_STEPS = 2
 
 @OptIn(FlowPreview::class)
 @Composable
@@ -350,35 +350,31 @@ private fun MessagePartsBlock(
     groupedParts.fastForEach { block ->
         when (block) {
             is MessagePartBlock.ThinkingBlock -> {
-                if (block.steps.isNotEmpty()) {
-                    val isReasoningOnlyBlock = block.steps.fastAll { it is ThinkingStep.ReasoningStep }
-                    // 等待审批的工具不能折叠起来，否则用户看不到审批按钮，这一轮会一直卡在等待审批
-                    val firstPendingIndex = block.steps.indexOfFirst { it is ThinkingStep.ToolStep && it.tool.isPending }
-                    val collapsedVisibleCount = if (firstPendingIndex == -1) {
-                        COLLAPSED_VISIBLE_STEPS
-                    } else {
-                        maxOf(COLLAPSED_VISIBLE_STEPS, block.steps.size - firstPendingIndex)
+                // 只保留必须用户操作的步骤：等待审批的工具、询问用户和提示通知。
+                // 思考时间、思考内容和普通工具调用都不展示，聊天页更清爽
+                val visibleSteps = remember(block.steps) {
+                    block.steps.filter { step ->
+                        when (step) {
+                            is ThinkingStep.ToolStep ->
+                                step.tool.isPending || step.tool.toolName == ASK_USER_TOOL_NAME
+
+                            is ThinkingStep.NoticeStep -> true
+                            else -> false
+                        }
                     }
+                }
+                if (visibleSteps.isNotEmpty()) {
                     ChainOfThought(
                         modifier = Modifier.animateContentSize(),
-                        steps = block.steps,
-                        collapsedVisibleCount = collapsedVisibleCount,
-                        collapsedAdaptiveWidth = isReasoningOnlyBlock,
+                        steps = visibleSteps,
+                        collapsedVisibleCount = visibleSteps.size,
+                        collapsedAdaptiveWidth = false,
                         cardColors = CardDefaults.cardColors(
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
                         ),
                     ) { step ->
                         when (step) {
-                            is ThinkingStep.ReasoningStep -> {
-                                key(step.reasoning.createdAt) {
-                                    ChatMessageReasoningStep(
-                                        reasoning = step.reasoning,
-                                        model = model,
-                                        assistant = assistant,
-                                        collapsedAdaptiveWidth = isReasoningOnlyBlock,
-                                    )
-                                }
-                            }
+                            is ThinkingStep.ReasoningStep -> Unit
 
                             is ThinkingStep.ToolStep -> {
                                 key(step.tool.toolCallId.ifBlank { step.hashCode().toString() }) {
