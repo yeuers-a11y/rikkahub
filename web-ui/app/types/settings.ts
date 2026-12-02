@@ -11,9 +11,6 @@ export interface DisplaySetting {
   showTokenUsage: boolean;
   showThinkingContent: boolean;
   autoCloseThinking: boolean;
-  codeBlockAutoWrap: boolean;
-  codeBlockAutoCollapse: boolean;
-  showLineNumbers: boolean;
   sendOnEnter: boolean;
   chatScrollMode: "pin_message" | "follow_reply";
   fontSizeRatio: number;

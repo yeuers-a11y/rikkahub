@@ -125,8 +125,70 @@ fun SettingThemePage(vm: SettingVM = koinViewModel()) {
             contentPadding = innerPadding + PaddingValues(8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            if (settings.dynamicColor) {
-                item("dynamicColorHint") {
+            item("presetThemes") {
+                Column(
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                ) {
+                    Text(
+                        text = stringResource(R.string.setting_theme_page_preset_themes),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 8.dp)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(MaterialTheme.colorScheme.surfaceBright)
+                    ) {
+                        PresetThemeButtonGroup(
+                            themeId = settings.themeId,
+                            modifier = Modifier.fillMaxWidth(),
+                            onChangeTheme = {
+                                vm.updateSettings { latest -> latest.copy(themeId = it) }
+                            }
+                        )
+                    }
+                }
+            }
+
+            item("customThemesHeader") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = stringResource(R.string.setting_theme_page_custom_themes),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilledTonalButton(
+                            onClick = { showImportDialog = true }
+                        ) {
+                            Icon(HugeIcons.FileImport, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.setting_theme_page_import_theme))
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                editingTheme = null
+                                showEditSheet = true
+                            }
+                        ) {
+                            Icon(HugeIcons.PlusSign, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(stringResource(R.string.setting_theme_page_add_theme))
+                        }
+                    }
+                }
+            }
+
+            if (settings.customThemes.isEmpty()) {
+                item("emptyCustomThemes") {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -134,7 +196,7 @@ fun SettingThemePage(vm: SettingVM = koinViewModel()) {
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = stringResource(R.string.setting_theme_page_dynamic_color_hint),
+                            text = stringResource(R.string.setting_theme_page_no_custom_themes),
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -142,111 +204,30 @@ fun SettingThemePage(vm: SettingVM = koinViewModel()) {
                 }
             }
 
-            if (!settings.dynamicColor) {
-                item("presetThemes") {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 8.dp),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.setting_theme_page_preset_themes),
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(start = 4.dp, top = 8.dp, bottom = 8.dp)
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(20.dp))
-                                .background(MaterialTheme.colorScheme.surfaceBright)
-                        ) {
-                            PresetThemeButtonGroup(
-                                themeId = settings.themeId,
-                                modifier = Modifier.fillMaxWidth(),
-                                onChangeTheme = {
-                                    vm.updateSettings { latest -> latest.copy(themeId = it) }
-                                }
+            items(settings.customThemes, key = { it.id }) { theme ->
+                CustomThemeItem(
+                    theme = theme,
+                    isSelected = settings.themeId == theme.id,
+                    onSelect = {
+                        vm.updateSettings { it.copy(themeId = theme.id) }
+                    },
+                    onExport = {
+                        val json = themeJson.encodeToString(theme)
+                        scope.launch {
+                            clipboardManager.setClipEntry(
+                                ClipEntry(ClipData.newPlainText("theme", json))
                             )
                         }
+                        toaster.show(exportSuccessMsg, type = ToastType.Success)
+                    },
+                    onEdit = {
+                        editingTheme = theme
+                        showEditSheet = true
+                    },
+                    onDelete = {
+                        deletingTheme = theme
                     }
-                }
-
-                item("customThemesHeader") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = stringResource(R.string.setting_theme_page_custom_themes),
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilledTonalButton(
-                                onClick = { showImportDialog = true }
-                            ) {
-                                Icon(HugeIcons.FileImport, null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(stringResource(R.string.setting_theme_page_import_theme))
-                            }
-                            FilledTonalButton(
-                                onClick = {
-                                    editingTheme = null
-                                    showEditSheet = true
-                                }
-                            ) {
-                                Icon(HugeIcons.PlusSign, null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(stringResource(R.string.setting_theme_page_add_theme))
-                            }
-                        }
-                    }
-                }
-
-                if (settings.customThemes.isEmpty()) {
-                    item("emptyCustomThemes") {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(32.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = stringResource(R.string.setting_theme_page_no_custom_themes),
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                }
-
-                items(settings.customThemes, key = { it.id }) { theme ->
-                    CustomThemeItem(
-                        theme = theme,
-                        isSelected = settings.themeId == theme.id,
-                        onSelect = {
-                            vm.updateSettings { it.copy(themeId = theme.id) }
-                        },
-                        onExport = {
-                            val json = themeJson.encodeToString(theme)
-                            scope.launch {
-                                clipboardManager.setClipEntry(
-                                    ClipEntry(ClipData.newPlainText("theme", json))
-                                )
-                            }
-                            toaster.show(exportSuccessMsg, type = ToastType.Success)
-                        },
-                        onEdit = {
-                            editingTheme = theme
-                            showEditSheet = true
-                        },
-                        onDelete = {
-                            deletingTheme = theme
-                        }
-                    )
-                }
+                )
             }
         }
     }

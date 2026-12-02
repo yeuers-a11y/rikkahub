@@ -131,8 +131,8 @@ export default function Markdown({
                 <CodeBlock
                   language={language}
                   code={code}
-                  showLineNumbers={displaySetting?.showLineNumbers ?? false}
-                  wrapLines={displaySetting?.codeBlockAutoWrap ?? false}
+                  showLineNumbers={true}
+                  wrapLines={true}
                   onPreview={
                     allowCodePreview && workbench
                       ? () => {

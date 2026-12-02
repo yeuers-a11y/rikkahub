@@ -39,6 +39,7 @@ import me.rerere.hugeicons.stroke.ImageUpload
 import me.rerere.hugeicons.stroke.Moon02
 import me.rerere.hugeicons.stroke.Notification01
 import me.rerere.hugeicons.stroke.PaintBoard
+import me.rerere.hugeicons.stroke.Palette
 import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.hugeicons.stroke.SmartPhone01
 import me.rerere.hugeicons.stroke.Sun01
@@ -143,10 +144,10 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         }
                     }
                     item(
-                        onClick = { navController.navigate(Screen.SettingPreferencesTheme) },
-                        leadingContent = { CardGroupIcon(HugeIcons.Sun01, containerColor = containerColor, contentColor = contentColor) },
-                        supportingContent = { Text(stringResource(R.string.setting_page_preferences_theme_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_page_preferences_theme)) },
+                        onClick = { navController.navigate(Screen.SettingTheme) },
+                        leadingContent = { CardGroupIcon(HugeIcons.Palette, containerColor = containerColor, contentColor = contentColor) },
+                        supportingContent = { Text(stringResource(R.string.setting_page_theme_setting_desc)) },
+                        headlineContent = { Text(stringResource(R.string.setting_page_theme_setting)) },
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingPreferencesNotification) },

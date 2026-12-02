@@ -175,47 +175,6 @@ fun SettingPreferencesUIPage(vm: SettingVM = koinViewModel()) {
             item {
                 CardGroup {
                     switchItem(
-                        checked = displaySetting.showModelIcon,
-                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(showModelIcon = it)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_chat_list_model_icon_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_chat_list_model_icon_title)) },
-                    )
-                    switchItem(
-                        checked = displaySetting.showModelName,
-                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(showModelName = it)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_show_model_name_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_show_model_name_title)) },
-                    )
-                    switchItem(
-                        checked = displaySetting.showDateTimeInMessage,
-                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(showDateTimeInMessage = it)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_show_datetime_in_message_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_show_datetime_in_message_title)) },
-                    )
-                    switchItem(
-                        checked = displaySetting.showTokenUsage,
-                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(showTokenUsage = it)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_show_token_usage_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_show_token_usage_title)) },
-                    )
-                }
-            }
-
-            item {
-                CardGroup {
-                    switchItem(
-                        checked = displaySetting.showThinkingContent,
-                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(showThinkingContent = it)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_show_thinking_content_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_show_thinking_content_title)) },
-                    )
-                    switchItem(
-                        checked = displaySetting.autoCloseThinking,
-                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(autoCloseThinking = it)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_auto_collapse_thinking_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_auto_collapse_thinking_title)) },
-                    )
-                    switchItem(
                         checked = displaySetting.enableLatexRendering,
                         onCheckedChange = { updateDisplaySetting(displaySetting.copy(enableLatexRendering = it)) },
                         supportingContent = { Text(stringResource(R.string.setting_display_page_enable_latex_rendering_desc)) },
@@ -346,30 +305,6 @@ fun SettingPreferencesUIPage(vm: SettingVM = koinViewModel()) {
                 }
             }
 
-            item {
-                CardGroup(
-                    title = { Text(stringResource(R.string.setting_page_code_display_settings)) },
-                ) {
-                    switchItem(
-                        checked = displaySetting.codeBlockAutoWrap,
-                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(codeBlockAutoWrap = it)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_code_block_auto_wrap_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_code_block_auto_wrap_title)) },
-                    )
-                    switchItem(
-                        checked = displaySetting.codeBlockAutoCollapse,
-                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(codeBlockAutoCollapse = it)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_code_block_auto_collapse_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_code_block_auto_collapse_title)) },
-                    )
-                    switchItem(
-                        checked = displaySetting.showLineNumbers,
-                        onCheckedChange = { updateDisplaySetting(displaySetting.copy(showLineNumbers = it)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_show_line_numbers_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_show_line_numbers_title)) },
-                    )
-                }
-            }
         }
     }
 }

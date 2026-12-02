@@ -113,7 +113,6 @@ import me.rerere.rikkahub.ui.pages.mediacreation.MediaCreationPage
 import me.rerere.rikkahub.ui.pages.mediacreation.MediaCreationSessionsPage
 import me.rerere.rikkahub.ui.pages.search.SearchPage
 import me.rerere.rikkahub.ui.pages.setting.SettingAboutPage
-import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesThemePage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesNotificationPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesGeneralPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesUIPage
@@ -481,10 +480,6 @@ class RouteActivity : ComponentActivity() {
                                 SettingThemePage()
                             }
 
-                            entry<Screen.SettingPreferencesTheme> {
-                                SettingPreferencesThemePage()
-                            }
-
                             entry<Screen.SettingPreferencesNotification> {
                                 SettingPreferencesNotificationPage()
                             }
@@ -749,9 +744,6 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object SettingTheme : Screen
-
-    @Serializable
-    data object SettingPreferencesTheme : Screen
 
     @Serializable
     data object SettingPreferencesNotification : Screen
