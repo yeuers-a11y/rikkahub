@@ -79,6 +79,8 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.ai.mcp.McpTool
+import me.rerere.rikkahub.data.remote.config.managesRemoteItem
+import me.rerere.rikkahub.ui.components.ui.RemoteManagedBanner
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.PagerTab
 import me.rerere.rikkahub.ui.components.ui.PagerTabs
@@ -112,6 +114,8 @@ fun SettingMcpDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val navController = LocalNavController.current
     val config = settings.mcpServers.find { it.id == id } ?: return
+    // 后台强制管理的配置不让用户改：改了也会在下次同步时被覆盖回去
+    val managedByRemote = settings.remoteConfigManagedKeys.managesRemoteItem(config.id)
     val pager = rememberPagerState { McpDetailTab.entries.size }
     val toaster = LocalToaster.current
     val context = LocalContext.current
@@ -196,6 +200,10 @@ fun SettingMcpDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                 .padding(it)
                 .consumeWindowInsets(it)
         ) {
+            if (managedByRemote) {
+                RemoteManagedBanner()
+            }
+
             PagerTabs(
                 pagerState = pager,
                 tabs = McpDetailTab.entries,
@@ -215,6 +223,7 @@ fun SettingMcpDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                             draft = draft,
                             onEdit = { draft = it },
                             onSave = onSave,
+                            managed = managedByRemote,
                             onDelete = onDelete,
                         )
                     }
@@ -237,6 +246,7 @@ private fun McpBasicSettingsTab(
     onEdit: (McpServerConfig) -> Unit,
     onSave: () -> Unit,
     onDelete: () -> Unit,
+    managed: Boolean = false,
 ) {
     var showDeleteDialog by remember { mutableStateOf(false) }
     var expanded by rememberSaveable { mutableStateOf(true) }
@@ -281,7 +291,7 @@ private fun McpBasicSettingsTab(
             ) {
                 Button(
                     onClick = onSave,
-                    enabled = canSave,
+                    enabled = canSave && !managed,
                 ) {
                     Row(
                         horizontalArrangement = Arrangement.Center,

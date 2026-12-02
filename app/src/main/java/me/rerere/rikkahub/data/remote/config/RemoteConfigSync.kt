@@ -1,0 +1,63 @@
+package me.rerere.rikkahub.data.remote.config
+
+import android.util.Log
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ProcessLifecycleOwner
+import kotlinx.coroutines.launch
+import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.data.datastore.SettingsStore
+
+private const val TAG = "RemoteConfigSync"
+
+/** 两次自动同步之间的最小间隔 */
+private const val SYNC_INTERVAL_MILLIS = 6 * 60 * 60 * 1000L
+
+/**
+ * 远程配置的自动同步调度。
+ *
+ * 启动后同步一次，之后每次应用回到前台时检查距上次同步是否超过间隔。
+ * 不用 WorkManager：定时任务的调度在这里没必要，启动和回前台这两个时机已经覆盖了实际使用场景。
+ */
+class RemoteConfigSync(
+    private val settingsStore: SettingsStore,
+    private val manager: RemoteConfigManager,
+    private val scope: AppScope,
+) {
+    fun start() {
+        scope.launch { syncIfDue() }
+        ProcessLifecycleOwner.get().lifecycle.addObserver(
+            LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_START) {
+                    scope.launch { syncIfDue() }
+                }
+            }
+        )
+    }
+
+    /** 手动同步：忽略间隔限制 */
+    suspend fun syncNow(force: Boolean = true): RemoteSyncResult {
+        val result = manager.sync(force)
+        logResult(result, forced = true)
+        return result
+    }
+
+    private suspend fun syncIfDue() {
+        val settings = settingsStore.awaitLoaded()
+        if (!settings.remoteConfigEnabled) return
+        val lastSyncAt = settings.remoteConfigLastSyncAt
+        if (lastSyncAt > 0 && System.currentTimeMillis() - lastSyncAt < SYNC_INTERVAL_MILLIS) return
+        val result = manager.sync()
+        logResult(result, forced = false)
+    }
+
+    private fun logResult(result: RemoteSyncResult, forced: Boolean) {
+        when (result) {
+            is RemoteSyncResult.Success -> Log.i(TAG, "Remote config synced (forced=$forced): v${result.version}")
+            is RemoteSyncResult.Failed -> Log.w(TAG, "Remote config sync failed: ${result.reason}")
+            RemoteSyncResult.UpToDate -> Log.i(TAG, "Remote config up to date")
+            RemoteSyncResult.NotConfigured -> Log.i(TAG, "Remote config not configured")
+        }
+    }
+}
+

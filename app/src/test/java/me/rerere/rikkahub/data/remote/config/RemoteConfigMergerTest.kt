@@ -1,0 +1,208 @@
+package me.rerere.rikkahub.data.remote.config
+
+import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.model.Assistant
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class RemoteConfigMergerTest {
+
+    private fun remoteProvider(
+        key: String,
+        locked: Boolean = false,
+        name: String = "公司网关",
+        apiKey: String = "sk-remote",
+    ) = RemoteProvider(
+        key = key,
+        locked = locked,
+        type = RemoteProviderType.OPENAI,
+        name = name,
+        baseUrl = "https://gw.example.com/v1",
+        apiKey = apiKey,
+        models = listOf(
+            RemoteModel(
+                key = "main",
+                modelId = "glm-4.6",
+                displayName = "GLM 4.6",
+            )
+        ),
+    )
+
+    private fun remoteAssistant(
+        key: String,
+        locked: Boolean = false,
+        providerKey: String? = "gateway",
+        modelKey: String? = "main",
+    ) = RemoteAssistant(
+        key = key,
+        locked = locked,
+        name = "公司助手",
+        systemPrompt = "你是公司内部助手",
+        temperature = 0.3f,
+        reasoningLevel = RemoteReasoningLevel.HIGH,
+        providerKey = providerKey,
+        modelKey = modelKey,
+        mcpServerKeys = listOf("search"),
+    )
+
+    private fun remoteMcp(
+        key: String,
+        locked: Boolean = false,
+    ) = RemoteMcpServer(
+        key = key,
+        locked = locked,
+        type = RemoteMcpType.STREAMABLE_HTTP,
+        name = "内部搜索",
+        url = "https://mcp.example.com/mcp",
+        headers = listOf(RemoteHeader("Authorization", "Bearer token")),
+    )
+
+    @Test
+    fun `同一份配置重复合并不会产生重复条目`() {
+        val config = RemoteConfig(
+            version = 1,
+            providers = listOf(remoteProvider("gateway")),
+            assistants = listOf(remoteAssistant("default")),
+            mcpServers = listOf(remoteMcp("search")),
+        )
+        val first = RemoteConfigMerger.merge(Settings(), config)
+        val second = RemoteConfigMerger.merge(first.settings, config)
+
+        assertEquals(1, first.settings.providers.count { it.id == RemoteConfigIds.of("gateway") })
+        assertEquals(1, second.settings.providers.count { it.id == RemoteConfigIds.of("gateway") })
+        assertEquals(1, second.settings.assistants.count { it.id == RemoteConfigIds.of("default") })
+        assertEquals(1, second.settings.mcpServers.count { it.id == RemoteConfigIds.of("search") })
+        assertEquals(0, second.addedProviders)
+        assertEquals(0, second.addedAssistants)
+        assertEquals(0, second.addedMcpServers)
+    }
+
+    @Test
+    fun `未锁定的条目不会覆盖用户本地改过的内容`() {
+        val id = RemoteConfigIds.of("gateway")
+        val local = Settings(
+            providers = listOf(
+                ProviderSetting.OpenAI(
+                    id = id,
+                    name = "我自己改的名字",
+                    apiKey = "sk-mine",
+                    baseUrl = "https://mine.example.com/v1",
+                )
+            )
+        )
+        val result = RemoteConfigMerger.merge(local, RemoteConfig(version = 1, providers = listOf(remoteProvider("gateway"))))
+
+        val provider = result.settings.providers.first { it.id == id } as ProviderSetting.OpenAI
+        assertEquals("我自己改的名字", provider.name)
+        assertEquals("sk-mine", provider.apiKey)
+        assertEquals(0, result.overwrittenItems)
+        assertTrue(result.managedKeys.isEmpty())
+    }
+
+    @Test
+    fun `锁定的条目强制覆盖本地并记录为受管`() {
+        val id = RemoteConfigIds.of("gateway")
+        val local = Settings(
+            providers = listOf(
+                ProviderSetting.OpenAI(
+                    id = id,
+                    name = "我自己改的名字",
+                    apiKey = "sk-mine",
+                )
+            )
+        )
+        val result = RemoteConfigMerger.merge(
+            local,
+            RemoteConfig(version = 1, providers = listOf(remoteProvider("gateway", locked = true)))
+        )
+
+        val provider = result.settings.providers.first { it.id == id } as ProviderSetting.OpenAI
+        assertEquals("公司网关", provider.name)
+        assertEquals("sk-remote", provider.apiKey)
+        assertEquals(1, result.overwrittenItems)
+        assertEquals(setOf("gateway"), result.managedKeys)
+    }
+
+    @Test
+    fun `助手引用的模型和 MCP 服务解析成稳定 id`() {
+        val result = RemoteConfigMerger.merge(
+            Settings(),
+            RemoteConfig(
+                version = 1,
+                providers = listOf(remoteProvider("gateway")),
+                assistants = listOf(remoteAssistant("default")),
+                mcpServers = listOf(remoteMcp("search")),
+            )
+        )
+
+        val assistant = result.settings.assistants.first { it.id == RemoteConfigIds.of("default") }
+        assertEquals(RemoteConfigIds.modelOf("gateway", "main"), assistant.chatModelId)
+        assertEquals(setOf(RemoteConfigIds.of("search")), assistant.mcpServers)
+        assertEquals(0.3f, assistant.temperature!!, 0.0001f)
+        assertEquals(ReasoningLevel.HIGH, assistant.reasoningLevel)
+    }
+
+    @Test
+    fun `助手引用了不存在的模型时留空而不是指向无效 id`() {
+        val result = RemoteConfigMerger.merge(
+            Settings(),
+            RemoteConfig(
+                version = 1,
+                providers = listOf(remoteProvider("gateway")),
+                assistants = listOf(remoteAssistant("default", providerKey = "gateway", modelKey = "missing")),
+            )
+        )
+
+        val assistant = result.settings.assistants.first { it.id == RemoteConfigIds.of("default") }
+        assertNull(assistant.chatModelId)
+    }
+
+    @Test
+    fun `MCP 服务按类型映射到对应的传输方式`() {
+        val result = RemoteConfigMerger.merge(
+            Settings(),
+            RemoteConfig(
+                version = 1,
+                mcpServers = listOf(
+                    remoteMcp("search"),
+                    RemoteMcpServer(key = "sse-one", type = RemoteMcpType.SSE, url = "https://sse.example.com"),
+                )
+            )
+        )
+
+        val http = result.settings.mcpServers.first { it.id == RemoteConfigIds.of("search") }
+            as McpServerConfig.StreamableHTTPServer
+        assertEquals("https://mcp.example.com/mcp", http.url)
+        assertEquals(listOf("Authorization" to "Bearer token"), http.commonOptions.headers)
+
+        val sse = result.settings.mcpServers.first { it.id == RemoteConfigIds.of("sse-one") }
+            as McpServerConfig.SseTransportServer
+        assertEquals("https://sse.example.com", sse.url)
+    }
+
+    @Test
+    fun `本地已有的其他条目不受影响`() {
+        val local = Settings(
+            providers = listOf(
+                ProviderSetting.OpenAI(id = RemoteConfigIds.of("mine"), name = "我自己的")
+            ),
+            assistants = listOf(
+                Assistant(id = RemoteConfigIds.of("my-assistant"), name = "我的助手")
+            ),
+        )
+        val result = RemoteConfigMerger.merge(
+            local,
+            RemoteConfig(version = 1, providers = listOf(remoteProvider("gateway")))
+        )
+
+        assertNotNull(result.settings.providers.firstOrNull { it.id == RemoteConfigIds.of("mine") })
+        assertNotNull(result.settings.assistants.firstOrNull { it.id == RemoteConfigIds.of("my-assistant") })
+        assertEquals(1, result.addedProviders)
+    }
+}

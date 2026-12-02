@@ -83,6 +83,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.ui.components.ui.QRCodeScannerDialog
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.RECOMMENDED_PROVIDERS
+import me.rerere.rikkahub.data.remote.config.managesRemoteItem
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.components.ui.ItemAction
@@ -234,6 +235,7 @@ fun SettingProviderPage(vm: SettingVM = koinViewModel()) {
                                 .fillMaxWidth()
                                 .then(longPressReorder(isDragging, enabled = searchQuery.isBlank())),
                             provider = provider,
+                            managed = settings.remoteConfigManagedKeys.managesRemoteItem(provider.id),
                             onClick = {
                                 navController.navigate(Screen.SettingProviderDetail(providerId = provider.id.toString()))
                             },
@@ -662,6 +664,7 @@ private fun ProviderSetting.typeName(): String = when (this) {
 private fun ProviderItem(
     provider: ProviderSetting,
     modifier: Modifier = Modifier,
+    managed: Boolean = false,
     onClick: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -719,6 +722,11 @@ private fun ProviderItem(
                     if (provider.name == "AiHubMix") {
                         Tag(type = TagType.INFO) {
                             Text("10% 优惠")
+                        }
+                    }
+                    if (managed) {
+                        Tag(type = TagType.INFO) {
+                            Text("公司配置")
                         }
                     }
                 }

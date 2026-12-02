@@ -73,6 +73,7 @@ import me.rerere.rikkahub.data.ai.mcp.McpCommonOptions
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.ai.mcp.McpStatus
+import me.rerere.rikkahub.data.remote.config.managesRemoteItem
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.ItemAction
 import me.rerere.rikkahub.ui.components.ui.ItemActionMenu
@@ -160,6 +161,7 @@ fun SettingMcpPage(vm: SettingVM = koinViewModel()) {
                 items(mcpConfigs, key = { it.id }) { mcpConfig ->
                     McpServerItem(
                         item = mcpConfig,
+                        managed = settings.remoteConfigManagedKeys.managesRemoteItem(mcpConfig.id),
                         onEdit = {
                             navController.navigate(Screen.SettingMcpDetail(serverId = mcpConfig.id.toString()))
                         },
@@ -207,6 +209,7 @@ fun SettingMcpPage(vm: SettingVM = koinViewModel()) {
 private fun McpServerItem(
     item: McpServerConfig,
     modifier: Modifier = Modifier,
+    managed: Boolean = false,
     onDelete: () -> Unit,
     onEdit: (McpServerConfig) -> Unit,
 ) {
@@ -314,6 +317,11 @@ private fun McpServerItem(
                         when (item) {
                             is McpServerConfig.SseTransportServer -> Text("SSE")
                             is McpServerConfig.StreamableHTTPServer -> Text("Streamable HTTP")
+                        }
+                    }
+                    if (managed) {
+                        Tag(type = TagType.INFO) {
+                            Text("公司配置")
                         }
                     }
                 }

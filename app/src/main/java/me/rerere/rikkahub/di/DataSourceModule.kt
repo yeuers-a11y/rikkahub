@@ -32,6 +32,8 @@ import me.rerere.rikkahub.data.db.fts.MessageFtsManager
 import me.rerere.rikkahub.data.remote.ModelsDevUpdater
 import me.rerere.rikkahub.data.remote.RemoteFileStore
 import me.rerere.rikkahub.data.remote.RikkaHubAPI
+import me.rerere.rikkahub.data.remote.config.RemoteConfigManager
+import me.rerere.rikkahub.data.remote.config.RemoteConfigSync
 import me.rerere.rikkahub.data.remote.SettingsProxyAuthenticator
 import me.rerere.rikkahub.data.remote.SettingsProxySelector
 import me.rerere.rikkahub.data.remote.SettingsSocks5Authenticator
@@ -44,6 +46,7 @@ import me.rerere.search.SearchService
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
+import org.koin.core.qualifier.named
 import org.koin.dsl.module
 import retrofit2.Retrofit
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
@@ -247,6 +250,36 @@ val dataSourceModule = module {
 
     single {
         ModelsDevUpdater(context = get(), client = get())
+    }
+
+    // 远程配置下发专用客户端：跟着用户的代理设置走（公司内网常常要走代理），
+    // 但不挂 AI 请求的拦截器和日志，配置响应里有 API Key，不让它进日志
+    single<OkHttpClient>(named("remoteConfig")) {
+        val settingsStore: SettingsStore = get()
+        OkHttpClient.Builder()
+            .proxySelector(SettingsProxySelector(settingsStore))
+            .proxyAuthenticator(SettingsProxyAuthenticator(settingsStore))
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    single {
+        RemoteConfigManager(
+            settingsStore = get(),
+            httpClient = get(named("remoteConfig")),
+            json = get(),
+        )
+    }
+
+    single {
+        RemoteConfigSync(
+            settingsStore = get(),
+            manager = get(),
+            scope = get(),
+        )
     }
 
     single {

@@ -53,6 +53,7 @@ import me.rerere.hugeicons.stroke.Wrench01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.ui.components.ui.RemoteManagedBanner
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.CardGroupIcon
@@ -74,6 +75,8 @@ fun AssistantDetailPage(id: String) {
     )
     val assistant by vm.assistant.collectAsStateWithLifecycle()
     val tags by vm.tags.collectAsStateWithLifecycle()
+    // 后台强制管理的助手不让用户改：改了也会在下次同步时被覆盖回去
+    val managedByRemote by vm.managedByRemote.collectAsStateWithLifecycle()
     val navController = LocalNavController.current
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val listState = rememberLazyListState()
@@ -113,6 +116,12 @@ fun AssistantDetailPage(id: String) {
             contentPadding = innerPadding + PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            if (managedByRemote) {
+                item {
+                    RemoteManagedBanner()
+                }
+            }
+
             item {
                 AssistantHeader(
                     assistant = assistant,
@@ -127,13 +136,13 @@ fun AssistantDetailPage(id: String) {
                 val contentColor = MaterialTheme.colorScheme.onPrimaryContainer
                 CardGroup {
                     item(
-                        onClick = { navController.navigate(Screen.AssistantBasic(id)) },
+                        onClick = { if (!managedByRemote) navController.navigate(Screen.AssistantBasic(id)) },
                         leadingContent = { CardGroupIcon(HugeIcons.Settings03, containerColor = containerColor, contentColor = contentColor) },
                         supportingContent = { Text(stringResource(R.string.assistant_detail_basic_desc)) },
                         headlineContent = { Text(stringResource(R.string.assistant_page_tab_basic)) },
                     )
                     item(
-                        onClick = { navController.navigate(Screen.AssistantPrompt(id)) },
+                        onClick = { if (!managedByRemote) navController.navigate(Screen.AssistantPrompt(id)) },
                         leadingContent = { CardGroupIcon(HugeIcons.Message02, containerColor = containerColor, contentColor = contentColor) },
                         supportingContent = { Text(stringResource(R.string.assistant_detail_prompt_desc)) },
                         headlineContent = { Text(stringResource(R.string.assistant_page_tab_prompt)) },
@@ -146,25 +155,25 @@ fun AssistantDetailPage(id: String) {
                 val contentColor = MaterialTheme.colorScheme.onTertiaryContainer
                 CardGroup {
                     item(
-                        onClick = { navController.navigate(Screen.AssistantInjections(id)) },
+                        onClick = { if (!managedByRemote) navController.navigate(Screen.AssistantInjections(id)) },
                         leadingContent = { CardGroupIcon(HugeIcons.Puzzle, containerColor = containerColor, contentColor = contentColor) },
                         supportingContent = { Text(stringResource(R.string.assistant_detail_extensions_desc)) },
                         headlineContent = { Text(stringResource(R.string.assistant_page_tab_extensions)) },
                     )
                     item(
-                        onClick = { navController.navigate(Screen.AssistantMemory(id)) },
+                        onClick = { if (!managedByRemote) navController.navigate(Screen.AssistantMemory(id)) },
                         leadingContent = { CardGroupIcon(HugeIcons.Brain02, containerColor = containerColor, contentColor = contentColor) },
                         supportingContent = { Text(stringResource(R.string.assistant_detail_memory_desc)) },
                         headlineContent = { Text(stringResource(R.string.assistant_page_tab_memory)) },
                     )
                     item(
-                        onClick = { navController.navigate(Screen.AssistantMcp(id)) },
+                        onClick = { if (!managedByRemote) navController.navigate(Screen.AssistantMcp(id)) },
                         leadingContent = { CardGroupIcon(HugeIcons.McpServer, containerColor = containerColor, contentColor = contentColor) },
                         supportingContent = { Text(stringResource(R.string.assistant_detail_mcp_desc)) },
                         headlineContent = { Text(stringResource(R.string.assistant_page_tab_mcp)) },
                     )
                     item(
-                        onClick = { navController.navigate(Screen.AssistantLocalTool(id)) },
+                        onClick = { if (!managedByRemote) navController.navigate(Screen.AssistantLocalTool(id)) },
                         leadingContent = { CardGroupIcon(HugeIcons.Wrench01, containerColor = containerColor, contentColor = contentColor) },
                         supportingContent = { Text(stringResource(R.string.assistant_detail_local_tools_desc)) },
                         headlineContent = { Text(stringResource(R.string.assistant_page_tab_local_tools)) },
@@ -175,7 +184,7 @@ fun AssistantDetailPage(id: String) {
             item {
                 CardGroup {
                     item(
-                        onClick = { navController.navigate(Screen.AssistantRequest(id)) },
+                        onClick = { if (!managedByRemote) navController.navigate(Screen.AssistantRequest(id)) },
                         leadingContent = { CardGroupIcon(HugeIcons.Code) },
                         supportingContent = { Text(stringResource(R.string.assistant_detail_request_desc)) },
                         headlineContent = { Text(stringResource(R.string.assistant_page_tab_request)) },

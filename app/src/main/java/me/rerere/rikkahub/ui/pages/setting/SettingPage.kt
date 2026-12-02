@@ -52,6 +52,7 @@ import me.rerere.hugeicons.stroke.Book03
 import me.rerere.hugeicons.stroke.Bookshelf01
 import me.rerere.hugeicons.stroke.Brain02
 import me.rerere.hugeicons.stroke.Clapping01
+import me.rerere.hugeicons.stroke.CloudDownload
 import me.rerere.hugeicons.stroke.Database02
 import me.rerere.hugeicons.stroke.GlobalSearch
 import me.rerere.hugeicons.stroke.Image02
@@ -279,6 +280,12 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         leadingContent = { CardGroupIcon(HugeIcons.ServerStack01, containerColor = containerColor, contentColor = contentColor) },
                         supportingContent = { Text(stringResource(R.string.setting_page_web_server_desc)) },
                         headlineContent = { Text(stringResource(R.string.setting_page_web_server)) },
+                    )
+                    item(
+                        onClick = { navController.navigate(Screen.SettingRemoteConfig) },
+                        leadingContent = { CardGroupIcon(HugeIcons.CloudDownload, containerColor = containerColor, contentColor = contentColor) },
+                        supportingContent = { Text("从后台拉取公司统一的默认助手、AI 提供商和 MCP 服务") },
+                        headlineContent = { Text("企业配置下发") },
                     )
                 }
             }

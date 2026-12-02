@@ -86,6 +86,16 @@ data class Settings(
     val webServerLocalhostOnly: Boolean = false,
     val backupReminderConfig: BackupReminderConfig = BackupReminderConfig(),
     val sponsorAlertDismissedAt: Int = 0,
+    // 远程配置下发：公司内部基线配置（默认助手、提供商、MCP 服务）
+    val remoteConfigEnabled: Boolean = false,
+    // 配置源的完整地址，指向一份 JSON 文件
+    val remoteConfigEndpoint: String = "",
+    // 已应用的后台配置版本号，版本不大于它就不再应用，避免旧配置覆盖新配置
+    val remoteConfigLastVersion: Int = 0,
+    // 上次同步成功的时间
+    val remoteConfigLastSyncAt: Long = 0,
+    // 被后台锁定（强制覆盖）的条目 key，界面据此提示这些配置由后台管理
+    val remoteConfigManagedKeys: Set<String> = emptySet(),
 ) {
     companion object {
         // 构造一个用于初始化的settings, 但它不能用于保存，防止使用初始值存储

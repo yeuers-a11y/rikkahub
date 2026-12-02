@@ -31,6 +31,7 @@ import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.remote.ModelsDevUpdater
+import me.rerere.rikkahub.data.remote.config.RemoteConfigSync
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.data.skills.SkillManager
@@ -113,6 +114,9 @@ class RikkaHubApp : Application() {
 
         // Load models.dev data for model capability matching, then refresh it in background
         updateModelsDev()
+
+        // 拉取公司下发的基线配置（默认助手、AI 提供商、MCP 服务）
+        startRemoteConfigSync()
 
         // Start WebServer if enabled in settings
         startWebServerIfEnabled()
@@ -224,6 +228,16 @@ class RikkaHubApp : Application() {
     private fun updateModelsDev() {
         get<AppScope>().launch {
             get<ModelsDevUpdater>().start()
+        }
+    }
+
+    private fun startRemoteConfigSync() {
+        get<AppScope>().launch {
+            runCatching {
+                get<RemoteConfigSync>().start()
+            }.onFailure {
+                Log.e(TAG, "startRemoteConfigSync failed", it)
+            }
         }
     }
 

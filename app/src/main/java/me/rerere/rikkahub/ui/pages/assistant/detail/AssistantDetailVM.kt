@@ -22,6 +22,7 @@ import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.skills.SkillManager
 import me.rerere.rikkahub.data.skills.SkillMetadata
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.remote.config.managesRemoteItem
 import me.rerere.rikkahub.data.model.MemoryFile
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.model.Tag
@@ -60,6 +61,12 @@ class AssistantDetailVM(
         }.stateIn(
             scope = viewModelScope, started = SharingStarted.Eagerly, initialValue = emptyList()
         )
+
+    /** 助手由后台强制管理时，用户改不动 */
+    val managedByRemote: StateFlow<Boolean> = settingsStore
+        .settingsFlow
+        .map { settings -> settings.remoteConfigManagedKeys.managesRemoteItem(assistantId) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
     val assistant: StateFlow<Assistant> = settingsStore
         .settingsFlow
@@ -165,6 +172,11 @@ class AssistantDetailVM(
 
     fun update(assistant: Assistant) {
         viewModelScope.launch {
+            // 后台强制管理的助手不接受用户修改：改了也会在下次同步时被覆盖回去
+            if (managedByRemote.value) {
+                Log.w(TAG, "Assistant $assistantId is managed by remote config, ignoring update")
+                return@launch
+            }
             var replaced: Assistant? = null
             settingsStore.update { settings ->
                 settings.copy(

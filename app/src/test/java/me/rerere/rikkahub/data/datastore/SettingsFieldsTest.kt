@@ -168,6 +168,11 @@ private val SAMPLE = Settings(
     webServerLocalhostOnly = true,
     backupReminderConfig = BackupReminderConfig(enabled = true),
     sponsorAlertDismissedAt = 7,
+    remoteConfigEnabled = true,
+    remoteConfigEndpoint = "https://config.example.com/rikkahub.json",
+    remoteConfigLastVersion = 3,
+    remoteConfigLastSyncAt = 1700000000000L,
+    remoteConfigManagedKeys = setOf("gateway"),
 )
 
 private val STORED_KEYS = setOf(
@@ -223,4 +228,9 @@ private val STORED_KEYS = setOf(
     "quick_messages",
     "backup_reminder_config",
     "sponsor_alert_dismissed_at",
+    "remote_config_enabled",
+    "remote_config_endpoint",
+    "remote_config_last_version",
+    "remote_config_last_sync_at",
+    "remote_config_managed_keys",
 )

@@ -116,6 +116,8 @@ import me.rerere.rikkahub.ui.components.ai.ModelModalityTag
 import me.rerere.rikkahub.ui.components.ai.ModelSelector
 import me.rerere.rikkahub.ui.components.ai.ModelTypeTag
 import me.rerere.rikkahub.ui.components.ai.ProviderQuotaText
+import me.rerere.rikkahub.data.remote.config.managesRemoteItem
+import me.rerere.rikkahub.ui.components.ui.RemoteManagedBanner
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.components.ui.CardGroup
@@ -181,6 +183,8 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val navController = LocalNavController.current
     val provider = settings.providers.find { it.id == id } ?: return
+    // 后台强制管理的配置不让用户改：改了也会在下次同步时被覆盖回去
+    val managedByRemote = settings.remoteConfigManagedKeys.managesRemoteItem(provider.id)
     val pager = rememberPagerState { ProviderDetailTab.entries.size }
     val toaster = LocalToaster.current
     val context = LocalContext.current
@@ -245,6 +249,10 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                 .padding(it)
                 .consumeWindowInsets(it)
         ) {
+            if (managedByRemote) {
+                RemoteManagedBanner()
+            }
+
             PagerTabs(
                 pagerState = pager,
                 tabs = ProviderDetailTab.entries,
@@ -262,6 +270,7 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
                     ProviderDetailTab.CONFIG -> {
                         SettingProviderConfigPage(
                             provider = provider,
+                            managed = managedByRemote,
                             onEdit = {
                                 onEdit(it)
                                 toaster.show(
@@ -297,6 +306,7 @@ fun SettingProviderDetailPage(id: Uuid, vm: SettingVM = koinViewModel()) {
 @Composable
 private fun SettingProviderConfigPage(
     provider: ProviderSetting,
+    managed: Boolean = false,
     onEdit: (ProviderSetting) -> Unit,
     onDelete: () -> Unit
 ) {
@@ -369,7 +379,7 @@ private fun SettingProviderConfigPage(
                         Icon(HugeIcons.Connect, null)
                     }
 
-                    if (!internalProvider.builtIn) {
+                    if (!internalProvider.builtIn && !managed) {
                         IconButton(
                             onClick = {
                                 showDeleteDialog = true
@@ -384,7 +394,8 @@ private fun SettingProviderConfigPage(
                     onClick = {
                         val providerToSave: ProviderSetting = internalProvider
                         onEdit(providerToSave.copyProvider(name = providerToSave.name.trim()))
-                    }
+                    },
+                    enabled = !managed,
                 ) {
                     Row(
                         horizontalArrangement = Arrangement.Center,

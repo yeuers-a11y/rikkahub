@@ -179,6 +179,13 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
 
         // 赞助提醒
         plain(SPONSOR_ALERT_DISMISSED_AT, Settings::sponsorAlertDismissedAt) { copy(sponsorAlertDismissedAt = it) },
+
+        // 远程配置下发
+        plain(REMOTE_CONFIG_ENABLED, Settings::remoteConfigEnabled) { copy(remoteConfigEnabled = it) },
+        plain(REMOTE_CONFIG_ENDPOINT, Settings::remoteConfigEndpoint) { copy(remoteConfigEndpoint = it) },
+        plain(REMOTE_CONFIG_LAST_VERSION, Settings::remoteConfigLastVersion) { copy(remoteConfigLastVersion = it) },
+        plain(REMOTE_CONFIG_LAST_SYNC_AT, Settings::remoteConfigLastSyncAt) { copy(remoteConfigLastSyncAt = it) },
+        json(REMOTE_CONFIG_MANAGED_KEYS, Settings::remoteConfigManagedKeys) { copy(remoteConfigManagedKeys = it) },
     )
 }
 

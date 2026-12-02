@@ -13,6 +13,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStoreFile
 import kotlinx.coroutines.CancellationException
@@ -186,6 +187,13 @@ class SettingsStore internal constructor(
 
         // 赞助提醒
         val SPONSOR_ALERT_DISMISSED_AT = intPreferencesKey("sponsor_alert_dismissed_at")
+
+        // 远程配置下发
+        val REMOTE_CONFIG_ENABLED = booleanPreferencesKey("remote_config_enabled")
+        val REMOTE_CONFIG_ENDPOINT = stringPreferencesKey("remote_config_endpoint")
+        val REMOTE_CONFIG_LAST_VERSION = intPreferencesKey("remote_config_last_version")
+        val REMOTE_CONFIG_LAST_SYNC_AT = longPreferencesKey("remote_config_last_sync_at")
+        val REMOTE_CONFIG_MANAGED_KEYS = stringPreferencesKey("remote_config_managed_keys")
 
         // Uses the same DataStore singleton without starting settings flows or requiring Koin.
         internal suspend fun restoreBeforeInitialization(context: Context, settings: Settings, launchCount: Int) {
