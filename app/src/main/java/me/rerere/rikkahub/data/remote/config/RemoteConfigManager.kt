@@ -60,7 +60,7 @@ class RemoteConfigManager(
         if (userCode.isEmpty()) return RemoteSyncResult.Failed("还没有填写用户识别码")
 
         val config = fetchRemoteConfig(httpClient, json, buildEndpoint(userCode))
-            ?: return RemoteSyncResult.Failed("配置拉取失败")
+            .getOrElse { error -> return RemoteSyncResult.Failed(error.message ?: "配置拉取失败") }
         if (config.schemaVersion != REMOTE_CONFIG_SCHEMA_VERSION) {
             return RemoteSyncResult.Failed("配置协议版本不匹配：${config.schemaVersion}")
         }
@@ -117,18 +117,20 @@ internal suspend fun fetchRemoteConfig(
     httpClient: OkHttpClient,
     json: Json,
     endpoint: String,
-): RemoteConfig? = withContext(Dispatchers.IO) {
+): Result<RemoteConfig> = withContext(Dispatchers.IO) {
     runCatching {
         val request = Request.Builder().url(endpoint).build()
         httpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                error("HTTP ${response.code}")
+            when {
+                response.code == 401 -> error("用户识别码无效，请向管理员确认")
+                response.code == 429 -> error("尝试次数过多，请稍后再试")
+                !response.isSuccessful -> error("配置拉取失败（HTTP ${response.code}）")
             }
-            val body = response.body?.string() ?: error("空响应")
+            val body = response.body?.string() ?: error("配置拉取失败：空响应")
             json.decodeFromString<RemoteConfig>(body)
         }
     }.onFailure {
         // 日志本身失败不能盖掉拉取失败的原因
         runCatching { Log.w(TAG, "Failed to fetch remote config from $endpoint", it) }
-    }.getOrNull()
+    }
 }

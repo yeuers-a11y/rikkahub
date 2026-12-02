@@ -91,7 +91,7 @@ class RemoteConfigFetchTest {
             }
         """.trimIndent()
 
-        val config = fetchRemoteConfig(OkHttpClient(), json, url())
+        val config = fetchRemoteConfig(OkHttpClient(), json, url()).getOrNull()
         assertNotNull(config)
         assertEquals(7, config!!.version)
         assertEquals(1, config.providers.size)
@@ -112,13 +112,13 @@ class RemoteConfigFetchTest {
         responseCode = 500
         responseBody = "boom"
 
-        assertNull(fetchRemoteConfig(OkHttpClient(), json, url()))
+        assertTrue(fetchRemoteConfig(OkHttpClient(), json, url()).isFailure)
     }
 
     @Test
     fun `地址不可达时拉取失败`() = runBlocking {
         val unreachable = "http://127.0.0.1:1/rikkahub.json"
-        assertNull(fetchRemoteConfig(OkHttpClient(), json, unreachable))
+        assertTrue(fetchRemoteConfig(OkHttpClient(), json, unreachable).isFailure)
     }
 
     @Test
@@ -132,7 +132,7 @@ class RemoteConfigFetchTest {
             }
         """.trimIndent()
 
-        val config = fetchRemoteConfig(OkHttpClient(), json, url())
+        val config = fetchRemoteConfig(OkHttpClient(), json, url()).getOrNull()
         assertNotNull(config)
         assertEquals(1, config!!.version)
     }

@@ -921,6 +921,10 @@
 
       async function load() {
         const response = await fetch("/api/config");
+        if (response.status === 401) {
+          toast("登录已失效，刷新页面重新输入密码", "err");
+          throw new Error("unauthorized");
+        }
         config = await response.json();
         const usersResponse = await fetch("/api/users");
         users = (await usersResponse.json()).users ?? [];

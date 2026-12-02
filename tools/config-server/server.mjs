@@ -10,6 +10,7 @@
 //   HOST        监听地址，默认 0.0.0.0（允许局域网内手机访问）
 //   CONFIG      配置文件路径，默认 .local/config/rikkahub.json
 
+import crypto from "node:crypto";
 import http from "node:http";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -35,12 +36,72 @@ const MAX_LOG = 200;
 /** 用户识别码位数 */
 const USER_CODE_LENGTH = 6;
 
+const ADMIN_PASSWORD_PATH = path.resolve(
+  process.env.ADMIN_PASSWORD_FILE ?? path.join(path.dirname(CONFIG_PATH), "admin-password.txt"),
+);
+
+/** 管理页的登录密码，首次启动自动生成并写到 .local/config/admin-password.txt */
+let adminPassword = process.env.ADMIN_PASSWORD ?? null;
+
+/** 按 IP 记录识别码试错次数，防止有人把 6 位码枚举出来 */
+const authFailures = new Map();
+const MAX_FAILS_PER_HOUR = 20;
+const FAIL_WINDOW_MS = 60 * 60 * 1000;
+
 /** 最近请求日志，给管理页看谁在下发 */
 const logs = [];
 
 function log(entry) {
   logs.push({ time: new Date().toISOString(), ...entry });
   while (logs.length > MAX_LOG) logs.shift();
+}
+
+async function loadAdminPassword() {
+  if (adminPassword) return adminPassword;
+  try {
+    adminPassword = (await fs.readFile(ADMIN_PASSWORD_PATH, "utf8")).trim();
+  } catch {
+    adminPassword = crypto.randomBytes(9).toString("base64url");
+    await fs.mkdir(path.dirname(ADMIN_PASSWORD_PATH), { recursive: true });
+    await fs.writeFile(ADMIN_PASSWORD_PATH, `${adminPassword}\n`, { mode: 0o600 });
+  }
+  return adminPassword;
+}
+
+/** 管理页和后台接口用 HTTP Basic 认证 */
+function isAuthorized(req) {
+  const header = req.headers.authorization ?? "";
+  if (!header.startsWith("Basic ")) return false;
+  const decoded = Buffer.from(header.slice(6), "base64").toString("utf8");
+  const index = decoded.indexOf(":");
+  const password = index >= 0 ? decoded.slice(index + 1) : "";
+  const given = Buffer.from(password);
+  const expected = Buffer.from(adminPassword);
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+
+function failureState(ip) {
+  const state = authFailures.get(ip);
+  if (!state) return null;
+  if (state.until && state.until < Date.now()) {
+    authFailures.delete(ip);
+    return null;
+  }
+  return state;
+}
+
+function recordAuthFailure(ip) {
+  const state = failureState(ip) ?? { count: 0, since: Date.now(), until: 0 };
+  state.count += 1;
+  if (state.count >= MAX_FAILS_PER_HOUR) {
+    state.until = Date.now() + FAIL_WINDOW_MS;
+  }
+  authFailures.set(ip, state);
+}
+
+function isBlocked(ip) {
+  const state = failureState(ip);
+  return Boolean(state?.until && state.until > Date.now());
 }
 
 function emptyConfig() {
@@ -308,6 +369,20 @@ const server = http.createServer(async (req, res) => {
   let failure = null;
 
   try {
+    // 图标随便看；下发接口用识别码鉴权；其余（管理页、后台接口）都要密码
+    const isPublicAsset =
+      url.pathname === "/logo.png" || url.pathname === "/favicon.ico";
+    const isClientEndpoint = url.pathname === "/rikkahub.json";
+    if (!isPublicAsset && !isClientEndpoint && !isAuthorized(req)) {
+      status = 401;
+      res.writeHead(401, {
+        "WWW-Authenticate": 'Basic realm="RikkaHub Config", charset="UTF-8"',
+        "Content-Type": "text/plain; charset=utf-8",
+      });
+      res.end("需要登录");
+      return;
+    }
+
     if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
       const html = await fs.readFile(path.join(HERE, "index.html"), "utf8");
       res.writeHead(200, {
@@ -317,17 +392,29 @@ const server = http.createServer(async (req, res) => {
       });
       res.end(html);
     } else if (req.method === "GET" && url.pathname === "/rikkahub.json") {
-      // 客户端拉取配置的唯一入口，带上用户识别码就返回该用户专属的配置
-      const base = await readConfig();
-      const users = await readUsers();
-      const userCode = (url.searchParams.get("user") ?? "").trim();
-      const user = users[userCode];
-      let config = base;
-      if (user) {
-        config = applyUserOverrides(base, user);
-        // 基础配置和用户覆盖各自递增版本号，累加后仍然单调递增
-        config.version = base.version + (Number(user.version) || 0);
+      // 客户端拉取配置的唯一入口。必须带有效的用户识别码，否则一律拒绝：
+      // 配置里有 API Key，不能谁扫到地址就能拿走
+      if (isBlocked(ip)) {
+        status = 429;
+        sendJson(res, 429, { error: "识别码试错次数过多，请稍后再试" });
+        return;
       }
+      const userCode = (url.searchParams.get("user") ?? "").trim();
+      const users = await readUsers();
+      const user = userCode ? users[userCode] : null;
+      if (!user) {
+        recordAuthFailure(ip);
+        status = 401;
+        sendJson(res, 401, {
+          error: userCode ? "用户识别码无效" : "缺少用户识别码",
+        });
+        return;
+      }
+      authFailures.delete(ip);
+      const base = await readConfig();
+      const config = applyUserOverrides(base, user);
+      // 基础配置和用户覆盖各自递增版本号，累加后仍然单调递增
+      config.version = base.version + (Number(user.version) || 0);
       const text = `${JSON.stringify(config, null, 2)}\n`;
       res.writeHead(200, {
         "Content-Type": "application/json; charset=utf-8",
@@ -493,6 +580,9 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+const generatedPassword = !process.env.ADMIN_PASSWORD && !adminPassword;
+await loadAdminPassword();
+
 server.listen(PORT, HOST, () => {
   const addresses = Object.values(os.networkInterfaces())
     .flat()
@@ -500,6 +590,10 @@ server.listen(PORT, HOST, () => {
     .map((item) => item.address);
   console.log("远程配置后台已启动");
   console.log(`  管理页:   http://127.0.0.1:${PORT}/`);
+  console.log(`  登录密码: ${adminPassword}`);
+  if (generatedPassword) {
+    console.log(`            （已保存到 ${ADMIN_PASSWORD_PATH}）`);
+  }
   console.log(`  下发地址: http://127.0.0.1:${PORT}/rikkahub.json`);
   for (const address of addresses) {
     console.log(`  局域网:   http://${address}:${PORT}/rikkahub.json`);

@@ -26,6 +26,20 @@ node tools/config-server/server.mjs
 | `PORT` | `3726` | 监听端口 |
 | `HOST` | `0.0.0.0` | 监听地址，改成 `127.0.0.1` 就只有本机能访问 |
 | `CONFIG` | `.local/config/rikkahub.json` | 配置文件路径 |
+| `USERS` | `.local/config/users.json` | 用户配置路径 |
+| `ADMIN_PASSWORD` | 自动生成 | 管理页密码，不设就生成一个随机串存到 `admin-password.txt` |
+| `ADMIN_PASSWORD_FILE` | `.local/config/admin-password.txt` | 密码文件路径 |
+
+## 访问控制
+
+配置里有 API Key，所以服务端有三层防护：
+
+1. **管理页和后台接口要密码**：HTTP Basic 认证，启动时终端会打印密码（也可以自己用 `ADMIN_PASSWORD` 指定）。
+   浏览器打开管理页会弹登录框。
+2. **下发接口必须带有效识别码**：`/rikkahub.json` 不带 `user` 或码不存在一律 401，不再返回基础配置。
+3. **识别码试错限流**：同一个 IP 一小时内错 20 次就封一小时，6 位码没法被枚举。
+
+用户码泄露了怎么办：在管理页删掉该用户、重新生成一个，旧码立即失效。
 
 ## 用法
 
