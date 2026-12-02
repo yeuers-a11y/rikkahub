@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,16 +19,15 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListItemInfo
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -315,6 +313,11 @@ private fun ChatListNormal(
             .associateBy { it.id }
     }
     val lastMessageIndex = conversation.messageNodes.lastIndex
+    // 同一轮生成中从用户节点切到助手节点时保留打气计数；生成结束或切换会话时重置
+    var loadingCheerCount by remember(conversation.id) { mutableIntStateOf(0) }
+    LaunchedEffect(loading) {
+        if (!loading) loadingCheerCount = 0
+    }
 
     Box(
         modifier = Modifier
@@ -420,8 +423,17 @@ private fun ChatListNormal(
                     }
                     // 加载行放在最后一条消息的 item 里，置顶补的空白才会在它下面，而不是把它挤到输入框上面
                     if (loading && index == lastMessageIndex) {
+                        val loadingActivity = remember(node.currentMessage, compressing, processingStatus) {
+                            deriveChatLoadingActivity(
+                                message = node.currentMessage,
+                                compressing = compressing,
+                                processingStatus = processingStatus,
+                            )
+                        }
                         ChatLoadingIndicator(
-                            processingStatus = processingStatus,
+                            activity = loadingActivity,
+                            cheerCount = loadingCheerCount,
+                            onCheer = { loadingCheerCount++ },
                             modifier = Modifier.align(Alignment.CenterHorizontally),
                         )
                     }
@@ -440,7 +452,18 @@ private fun ChatListNormal(
             // 还没有消息时没有地方放加载行，单独占一项
             if (loading && conversation.messageNodes.isEmpty()) {
                 item(LoadingIndicatorKey) {
-                    ChatLoadingIndicator(processingStatus = processingStatus)
+                    val loadingActivity = remember(compressing, processingStatus) {
+                        deriveChatLoadingActivity(
+                            message = null,
+                            compressing = compressing,
+                            processingStatus = processingStatus,
+                        )
+                    }
+                    ChatLoadingIndicator(
+                        activity = loadingActivity,
+                        cheerCount = loadingCheerCount,
+                        onCheer = { loadingCheerCount++ },
+                    )
                 }
             }
 
@@ -575,28 +598,5 @@ private fun ChatEmptyState(
         Greeting(
             style = MaterialTheme.typography.headlineSmallEmphasized,
         )
-    }
-}
-
-// 压缩时也用这一行，processingStatus 显示的是压缩中
-@Composable
-private fun ChatLoadingIndicator(processingStatus: String?, modifier: Modifier = Modifier) {
-    Row(
-        modifier = modifier.padding(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        ContainedLoadingIndicator(
-            modifier = Modifier.size(28.dp)
-        )
-        AnimatedVisibility(
-            visible = processingStatus != null,
-        ) {
-            Text(
-                text = processingStatus ?: "",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
     }
 }
