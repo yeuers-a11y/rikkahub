@@ -208,8 +208,6 @@ object RemoteConfigMerger {
             maxTokens = maxTokens,
             reasoningLevel = reasoningLevel?.toReasoningLevel() ?: ReasoningLevel.AUTO,
             enableWebSearch = enableWebSearch,
-            enableMemory = enableMemory,
-            useGlobalMemory = useGlobalMemory,
             contextMessageLimit = contextMessageLimit,
             messageTemplate = messageTemplate,
             streamOutput = streamOutput,

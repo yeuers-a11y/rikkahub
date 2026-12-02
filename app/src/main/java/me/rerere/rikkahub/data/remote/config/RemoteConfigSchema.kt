@@ -106,8 +106,6 @@ data class RemoteAssistant(
     val maxTokens: Int? = null,
     val reasoningLevel: RemoteReasoningLevel? = null,
     val enableWebSearch: Boolean = false,
-    val enableMemory: Boolean = false,
-    val useGlobalMemory: Boolean = false,
     val contextMessageLimit: Int = 0,
     val messageTemplate: String = "{{ message }}",
     val streamOutput: Boolean = true,
