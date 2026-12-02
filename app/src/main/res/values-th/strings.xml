@@ -7,7 +7,7 @@
   <string name="about_page_version">เวอร์ชัน</string>
   <string name="about_page_website">เว็บไซต์</string>
   <string name="add">เพิ่ม</string>
-  <string name="app_name">RikkaHub</string>
+  <string name="app_name">Work</string>
   <string name="asr_button_content_description">การรู้จำเสียงพูด</string>
   <string name="asr_button_stop">หยุด</string>
   <string name="assistant_page_image_url">URL รูปภาพ</string>
@@ -639,7 +639,7 @@
   <string name="setting_display_page_custom_font_import">นำเข้าฟอนต์กำหนดเอง</string>
   <string name="setting_display_page_custom_font_import_failed">นำเข้าฟอนต์ไม่สำเร็จ: %1$s</string>
   <string name="setting_asr_configure_step_timestamp">เปิดใช้การประทับเวลา</string>
-  <string name="setting_asr_configure_step_timestamp_desc">ส่งคืนการประทับเวลาในระดับคำในอีเวนต์ delta ปิดใช้งานโดยค่าเริ่มต้นเพื่อประหยัด Token (rikkahub ยังไม่ได้ใช้งานข้อมูลนี้)</string>
+  <string name="setting_asr_configure_step_timestamp_desc">ส่งคืนการประทับเวลาในระดับคำในอีเวนต์ delta ปิดใช้งานโดยค่าเริ่มต้นเพื่อประหยัด Token (Work ยังไม่ได้ใช้งานข้อมูลนี้)</string>
   <string name="setting_asr_configure_step_hotwords">คำฮอตเวิร์ด</string>
   <string name="setting_asr_configure_step_hotwords_desc">รายการคำฮอตเวิร์ดคั่นด้วยเครื่องหมายจุลภาค เพื่อเพิ่มความแม่นยำในการรู้จำสำหรับชื่อเฉพาะหรือศัพท์เฉพาะทาง</string>
   <string name="setting_asr_page_add_provider">เพิ่มผู้ให้บริการ ASR</string>
@@ -822,8 +822,6 @@
   <string name="setting_page_default_model_desc">ตั้งค่าโมเดลเริ่มต้นสำหรับแต่ละฟีเจอร์</string>
   <string name="setting_page_display_setting">การตั้งค่าการแสดงผล</string>
   <string name="setting_page_display_setting_desc">จัดการการตั้งค่าการแสดงผล</string>
-  <string name="setting_page_preferences">ค่ากำหนด</string>
-  <string name="setting_page_preferences_desc">ธีม การแจ้งเตือน UI และการตั้งค่าทั่วไป</string>
   <string name="setting_page_preferences_theme">ธีม</string>
   <string name="setting_page_preferences_theme_desc">สีไดนามิก ธีม โหมดมืด AMOLED</string>
   <string name="setting_page_preferences_notification">การแจ้งเตือน</string>
@@ -842,12 +840,6 @@
   <string name="setting_page_preferences_general_desc">พฤติกรรมการโต้ตอบ การเลื่อน การตั้งค่าการป้อนข้อมูล</string>
   <string name="setting_page_preferences_ui">การตั้งค่าอินเทอร์เฟซ</string>
   <string name="setting_page_preferences_ui_desc">การแสดงข้อความ ฟอนต์ บล็อกโค้ด</string>
-  <string name="setting_page_preferences_network">เครือข่าย</string>
-  <string name="setting_page_preferences_network_desc">การตั้งค่า User-Agent และคำขอเครือข่าย</string>
-  <string name="setting_page_preferences_network_user_agent">User-Agent</string>
-  <string name="setting_page_preferences_network_user_agent_desc">เว้นว่างไว้เพื่อใช้ %1$s</string>
-  <string name="setting_page_preferences_network_proxy">พร็อกซี</string>
-  <string name="setting_page_preferences_network_proxy_desc">รองรับ URL พร็อกซีแบบ HTTP และ SOCKS5 เว้นว่างไว้เพื่อใช้การตั้งค่าของระบบ</string>
   <string name="setting_model_page_title_model">โมเดลสรุปชื่อเรื่อง</string>
   <string name="setting_model_page_title_model_desc">โมเดลที่ใช้สรุปชื่อบทสนทนา หากไม่ได้ตั้งค่า จะใช้โมเดลแบบเร็ว</string>
   <string name="setting_model_page_translate_model">โมเดลแปลภาษา</string>
@@ -858,9 +850,6 @@
   <string name="setting_page_assistant">ผู้ช่วย</string>
   <string name="setting_page_assistant_desc">ตั้งค่าผู้ช่วยส่วนบุคคล (เอเจนต์)</string>
   <string name="setting_page_built_in_tools">เครื่องมือในตัว</string>
-  <string name="setting_page_preferences_network_proxy_invalid">กรอก URL พร็อกซีที่ถูกต้องซึ่งมีโฮสต์และพอร์ต</string>
-  <string name="setting_page_preferences_network_auto_retry">ลองใหม่อัตโนมัติ</string>
-  <string name="setting_page_preferences_network_auto_retry_desc">ลองส่งคำขอไปยังโมเดลซ้ำสูงสุด 3 ครั้งเมื่อเกิดข้อผิดพลาดของเครือข่าย</string>
   <string name="setting_page_documentation">เอกสารประกอบ</string>
   <string name="setting_page_documentation_desc">ดูคำแนะนำการใช้งานแอปและเอกสารช่วยเหลือ</string>
   <string name="setting_page_donate">สนับสนุน</string>
@@ -902,7 +891,7 @@
   <string name="setting_page_web_server">เว็บเซิร์ฟเวอร์</string>
   <string name="setting_page_web_server_address_note">หมายเหตุเกี่ยวกับที่อยู่</string>
   <string name="setting_page_web_server_address_note_desc">ที่อยู่ LAN: ใช้ IP ของ WiFi บนอุปกรณ์ อุปกรณ์อื่นในเครือข่ายเดียวกันสามารถเข้าถึงได้ ไม่สามารถใช้ได้เมื่อเชื่อมต่อผ่านข้อมูลมือถือ\nที่อยู่ภายในเครื่อง: ใช้ localhost เข้าถึงได้เฉพาะบนอุปกรณ์นี้เท่านั้น\nที่อยู่ mDNS: ใช้ชื่อโฮสต์ .local อุปกรณ์อื่นในเครือข่ายเดียวกันสามารถเข้าถึงได้ด้วยชื่อ โดยไม่ต้องทราบ IP</string>
-  <string name="setting_page_web_server_desc">อนุญาตให้คุณเข้าถึง RikkaHub ผ่านเว็บ</string>
+  <string name="setting_page_web_server_desc">อนุญาตให้คุณเข้าถึง Work ผ่านเว็บ</string>
   <string name="setting_page_web_server_error">ข้อผิดพลาด</string>
   <string name="setting_page_web_server_jwt_enable">เปิดใช้การยืนยันตัวตน</string>
   <string name="setting_page_web_server_jwt_enable_desc">ต้องยืนยันรหัสผ่านเมื่อเข้าถึงอินเทอร์เฟซเว็บ</string>
@@ -1033,7 +1022,7 @@
   <string name="setting_page_search_title">บริการค้นหา</string>
   <string name="setting_page_share">แชร์</string>
   <string name="setting_page_share_desc">แชร์แอปนี้ให้เพื่อน</string>
-  <string name="setting_page_share_text">RikkaHub - ผู้ช่วย AI บน Android แบบโอเพนซอร์ส\n\nเว็บไซต์: https://rikka-ai.com/</string>
+  <string name="setting_page_share_text">Work - ผู้ช่วย AI บน Android แบบโอเพนซอร์ส\n\nเว็บไซต์: https://rikka-ai.com/</string>
   <string name="skill_detail_page_new_file">ไฟล์ใหม่</string>
   <string name="skill_detail_page_save">บันทึก</string>
   <string name="skills_page_add_title">เพิ่มทักษะ</string>
@@ -1834,7 +1823,7 @@
   <string name="history_page_exit_selection">ออกจากการเลือก</string>
   <string name="history_page_delete_selected_text">บทสนทนาที่เลือก %1$d รายการจะถูกลบ การดำเนินการนี้ไม่สามารถเลิกทำได้</string>
   <string name="chat_page_conversation_map">แผนผังบทสนทนา</string>
-  <string name="assistant_page_local_tools_phone_use_restart_service">ปิดและเปิด \"RikkaHub Phone Use\" อีกครั้งในการตั้งค่าการช่วยเหลือพิเศษ</string>
+  <string name="assistant_page_local_tools_phone_use_restart_service">ปิดและเปิด \"Work Phone Use\" อีกครั้งในการตั้งค่าการช่วยเหลือพิเศษ</string>
   <string name="assistant_page_local_tools_phone_use_floating_window_required">เปิดหน้าต่างลอยเบื้องหลังก่อน</string>
   <string name="phone_use_accessibility_description">อนุญาตให้ผู้ช่วย AI อ่านหน้าจอและแตะ ปัด และป้อนข้อความแทนคุณเมื่อคุณเปิดใช้เครื่องมือ Phone Use โดยระบบจะไม่ดำเนินการใดๆ เว้นแต่ผู้ช่วยกำลังทำงานที่คุณขอ</string>
   <string name="setting_display_page_auto_compress_title">บีบอัดบริบทอัตโนมัติ</string>
@@ -1851,7 +1840,7 @@
   <string name="quick_start_page_not_selected">ยังไม่ได้เลือก</string>
   <string name="quick_start_page_unnamed">ไม่มีชื่อ</string>
   <string name="quick_start_page_deepseek_title">ย้ายข้อมูลจาก DeepSeek</string>
-  <string name="quick_start_page_deepseek_desc">นำเข้าประวัติการแชทของคุณจากเว็บไซต์หรือแอป DeepSeek มาที่ RikkaHub จากนั้นเชื่อมต่อ API ของ DeepSeek เพื่อแชทต่อ</string>
+  <string name="quick_start_page_deepseek_desc">นำเข้าประวัติการแชทของคุณจากเว็บไซต์หรือแอป DeepSeek มาที่ Work จากนั้นเชื่อมต่อ API ของ DeepSeek เพื่อแชทต่อ</string>
   <string name="quick_start_page_deepseek_migrate_chats">ย้ายประวัติการแชท</string>
   <string name="quick_start_page_deepseek_export_title">ส่งออกข้อมูลจาก DeepSeek</string>
   <string name="quick_start_page_provider_summary">ผู้ให้บริการที่พร้อมใช้งาน: %1$d, โมเดล: %2$d</string>
@@ -1903,7 +1892,7 @@
   <string name="quick_start_page_ready_title">พร้อมแล้ว</string>
   <string name="quick_start_page_ready_desc">คุณสามารถเริ่มแชทได้แล้ว ฟีเจอร์เสริมด้านล่างนี้สามารถตั้งค่าได้ทุกเมื่อ</string>
   <string name="quick_start_page_setup_title">ตั้งค่าเสร็จในไม่กี่นาที</string>
-  <string name="quick_start_page_setup_desc">RikkaHub ไม่ได้ให้บริการโมเดลเอง ดังนั้นคุณต้องเชื่อมต่อผู้ให้บริการโมเดล ทำสองขั้นตอนที่จำเป็นด้านล่างให้เสร็จเพื่อเริ่มแชท</string>
+  <string name="quick_start_page_setup_desc">Work ไม่ได้ให้บริการโมเดลเอง ดังนั้นคุณต้องเชื่อมต่อผู้ให้บริการโมเดล ทำสองขั้นตอนที่จำเป็นด้านล่างให้เสร็จเพื่อเริ่มแชท</string>
   <string name="quick_start_page_start_chat">เริ่มแชท</string>
   <string name="quick_start_page_required_steps">ขั้นตอนที่จำเป็น</string>
   <string name="quick_start_page_provider_title">ตั้งค่าผู้ให้บริการ</string>
@@ -1916,11 +1905,11 @@
   <string name="assistant_page_local_tools_phone_use_title">Phone Use</string>
   <string name="assistant_page_local_tools_phone_use_desc">ให้ AI อ่านหน้าจอและควบคุมแอปอื่นบนโทรศัพท์นี้</string>
   <string name="assistant_page_local_tools_phone_use_service_off">บริการการช่วยเหลือพิเศษปิดอยู่ ปิดแล้วเปิดสวิตช์นี้อีกครั้งเพื่อเปิดการตั้งค่า หากระบบแสดงตัวเลือกนี้เป็นสีเทา ให้อนุญาตการตั้งค่าที่ถูกจำกัดสำหรับแอปนี้ในข้อมูลแอปก่อน</string>
-  <string name="assistant_page_local_tools_phone_use_enable_service">เปิด \"RikkaHub Phone Use\" ในการตั้งค่าการช่วยเหลือพิเศษ</string>
-  <string name="assistant_page_local_tools_phone_use_service_stopped">ระบบได้หยุดบริการการช่วยเหลือพิเศษแล้ว แม้ว่าการตั้งค่าระบบยังแสดงว่าเปิดอยู่ (โทรศัพท์บางรุ่นทำเช่นนี้หลังจากปัดแอปออกจากแอปที่ใช้ล่าสุด) ปิดแล้วเปิดสวิตช์นี้อีกครั้งเพื่อเปิดการตั้งค่า จากนั้นปิดและเปิด \"RikkaHub Phone Use\" ที่นั่น การล็อก RikkaHub ไว้ในแอปที่ใช้ล่าสุดและอนุญาตให้เริ่มทำงานอัตโนมัติจะช่วยป้องกันไม่ให้เกิดซ้ำ</string>
+  <string name="assistant_page_local_tools_phone_use_enable_service">เปิด \"Work Phone Use\" ในการตั้งค่าการช่วยเหลือพิเศษ</string>
+  <string name="assistant_page_local_tools_phone_use_service_stopped">ระบบได้หยุดบริการการช่วยเหลือพิเศษแล้ว แม้ว่าการตั้งค่าระบบยังแสดงว่าเปิดอยู่ (โทรศัพท์บางรุ่นทำเช่นนี้หลังจากปัดแอปออกจากแอปที่ใช้ล่าสุด) ปิดแล้วเปิดสวิตช์นี้อีกครั้งเพื่อเปิดการตั้งค่า จากนั้นปิดและเปิด \"Work Phone Use\" ที่นั่น การล็อก Work ไว้ในแอปที่ใช้ล่าสุดและอนุญาตให้เริ่มทำงานอัตโนมัติจะช่วยป้องกันไม่ให้เกิดซ้ำ</string>
   <string name="quick_start_page_deepseek_export_desc">เปิดเว็บไซต์ DeepSeek ในเบราว์เซอร์และลงชื่อเข้าใช้ ไปที่ การตั้งค่า → การจัดการข้อมูล เลือกส่งออกแชททั้งหมด แล้วบันทึกไฟล์ ZIP ที่ดาวน์โหลดมา ไม่จำเป็นต้องแตกไฟล์</string>
   <string name="quick_start_page_deepseek_open_web">เปิดเว็บไซต์ DeepSeek</string>
-  <string name="quick_start_page_deepseek_import_title">นำเข้าสู่ RikkaHub</string>
+  <string name="quick_start_page_deepseek_import_title">นำเข้าสู่ Work</string>
   <string name="quick_start_page_deepseek_import_desc">เลือกไฟล์ ZIP จากขั้นตอนก่อนหน้า สำหรับแต่ละแชท แขนงที่แสดงอยู่ในปัจจุบันจะถูกนำเข้า รวมถึงการให้เหตุผลและไฟล์แนบ ไปยังผู้ช่วยปัจจุบัน \"%1$s\" แชทที่นำเข้าแล้วจะถูกข้าม ดังนั้นการนำเข้าซ้ำจึงปลอดภัย</string>
   <string name="quick_start_page_deepseek_importing">กำลังนำเข้า…</string>
   <string name="quick_start_page_deepseek_import_another">นำเข้า ZIP อื่น</string>

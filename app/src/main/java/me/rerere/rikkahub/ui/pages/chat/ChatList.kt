@@ -66,6 +66,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.withConversation
@@ -563,14 +564,14 @@ private fun ChatEmptyState(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        if (assistant != null) {
-            UIAvatar(
-                name = assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) },
-                value = assistant.avatar,
-                shape = MaterialShapes.Cookie12Sided.toShape(),
-                modifier = Modifier.size(72.dp),
-            )
-        }
+        // 助手被删除或配置还没加载好时也要有头像，别让欢迎页空一块
+        UIAvatar(
+            name = assistant?.name?.ifBlank { stringResource(R.string.assistant_page_default_assistant) }
+                ?: stringResource(R.string.assistant_page_default_assistant),
+            value = assistant?.avatar ?: Avatar.Builtin,
+            shape = MaterialShapes.Cookie12Sided.toShape(),
+            modifier = Modifier.size(72.dp),
+        )
         Greeting(
             style = MaterialTheme.typography.headlineSmallEmphasized,
         )

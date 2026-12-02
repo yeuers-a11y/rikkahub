@@ -7,7 +7,7 @@
   <string name="about_page_version">バージョン</string>
   <string name="about_page_website">ウェブサイト</string>
   <string name="add">追加</string>
-  <string name="app_name">RikkaHub</string>
+  <string name="app_name">Work</string>
   <string name="asr_button_content_description">音声認識</string>
   <string name="asr_button_stop">停止</string>
   <string name="assistant_detail_basic_desc">名前、アバター、モデル、パラメータを設定</string>
@@ -798,7 +798,7 @@
   <string name="setting_page_search_title">検索サービス</string>
   <string name="setting_page_share">共有</string>
   <string name="setting_page_share_desc">このアプリを友達と共有</string>
-  <string name="setting_page_share_text">RikkaHub - オープンソースAndroid AIアシスタント\n\nウェブサイト: https://rikka-ai.com/</string>
+  <string name="setting_page_share_text">Work - オープンソースAndroid AIアシスタント\n\nウェブサイト: https://rikka-ai.com/</string>
   <string name="setting_page_theme_setting">テーマ</string>
   <string name="setting_page_theme_setting_desc">アプリの配色をカスタマイズ</string>
   <string name="setting_theme_page_preset_themes">プリセットテーマ</string>
@@ -822,7 +822,7 @@
   <string name="setting_page_web_server_address_note_desc">LANアドレス: デバイスのWiFi IPを使用し、同じネットワーク上の他のデバイスからアクセス可能です。モバイルデータでは利用できません。
 ローカルアドレス: localhostを使用し、このデバイスのみでアクセス可能です。
 mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じネットワーク上の他のデバイスから名前でアクセス可能です。</string>
-  <string name="setting_page_web_server_desc">Web経由でRikkaHubにアクセスできるようにする</string>
+  <string name="setting_page_web_server_desc">Web経由でWorkにアクセスできるようにする</string>
   <string name="setting_page_web_server_error">エラー</string>
   <string name="setting_page_web_server_jwt_enable">認証を有効にする</string>
   <string name="setting_page_web_server_jwt_enable_desc">Webインターフェースにアクセスする際にパスワード認証が必要</string>
@@ -1067,8 +1067,6 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="setting_display_page_custom_font_not_imported">カスタムフォントがインポートされていません。.ttf、.otf、.ttcファイルに対応しています。</string>
   <string name="setting_display_page_custom_font_remove">カスタムフォントを削除</string>
   <string name="setting_display_page_custom_font_title">カスタムフォント</string>
-  <string name="setting_page_preferences">設定</string>
-  <string name="setting_page_preferences_desc">テーマ、通知、UI、全般設定</string>
   <string name="setting_page_preferences_theme">テーマ</string>
   <string name="setting_page_preferences_theme_desc">ダイナミックカラー、テーマ、AMOLEDダークモード</string>
   <string name="setting_page_preferences_notification">通知</string>
@@ -1212,7 +1210,7 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="setting_asr_configure_step_itn">ITN を有効化</string>
   <string name="setting_asr_configure_step_itn_desc">逆テキスト正規化: 話し言葉の数字を数字表記に変換します（例: 三百 → 300）</string>
   <string name="setting_asr_configure_step_timestamp">タイムスタンプを有効化</string>
-  <string name="setting_asr_configure_step_timestamp_desc">単語単位のタイムスタンプを返します。rikkahub では現在使用していないため、token 節約のため既定では無効です</string>
+  <string name="setting_asr_configure_step_timestamp_desc">単語単位のタイムスタンプを返します。Work では現在使用していないため、token 節約のため既定では無効です</string>
   <string name="setting_asr_configure_step_hotwords">ホットワード</string>
   <string name="setting_asr_configure_step_hotwords_desc">固有名詞や専門用語の認識精度を高める、カンマ区切りのホットワード一覧</string>
   <string name="log_page_record_requests">リクエスト記録</string>
@@ -1264,13 +1262,6 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="setting_update_reminder_resume_now">今すぐ再開</string>
   <string name="reasoning_max">最大</string>
   <string name="backup_page_import_overwrite_confirm">バックアップをインポートするとアプリデータが上書きされます。続行しますか？</string>
-  <string name="setting_page_preferences_network">ネットワーク</string>
-  <string name="setting_page_preferences_network_desc">User-Agentとネットワークリクエストの設定</string>
-  <string name="setting_page_preferences_network_user_agent">User-Agent</string>
-  <string name="setting_page_preferences_network_user_agent_desc">空欄の場合は%1$sを使用</string>
-  <string name="setting_page_preferences_network_proxy">プロキシ</string>
-  <string name="setting_page_preferences_network_proxy_desc">HTTPおよびSOCKS5プロキシURLをサポートします。空白の場合はシステム設定を使用します。</string>
-  <string name="setting_page_preferences_network_proxy_invalid">ホストとポートを含む有効なプロキシURLを入力してください。</string>
   <string name="setting_provider_page_test_non_streaming">非ストリーミング</string>
   <string name="setting_provider_page_test_streaming">ストリーミング</string>
   <string name="setting_provider_page_test_tool_call">ツール呼び出し</string>
@@ -1287,8 +1278,6 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="setting_files_page_clean_all">すべてのファイル</string>
   <string name="setting_files_page_clean_older_than_days">%1$d日以上前</string>
   <string name="setting_files_page_clean_range_description">完全に削除するファイルを選択してください。この操作は元に戻せません。</string>
-  <string name="setting_page_preferences_network_auto_retry">自動再試行</string>
-  <string name="setting_page_preferences_network_auto_retry_desc">ネットワークエラー時、モデルリクエストを最大3回再試行します。</string>
   <string name="setting_tts_page_default_playback_speed">デフォルトの再生速度</string>
   <string name="setting_tts_page_default_playback_speed_description">すべてのTTSプロバイダーにローカルで適用され、合成設定は変更されません。</string>
   <string name="search_page_scope_current_assistant">現在のアシスタント</string>
@@ -1809,7 +1798,7 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="assistant_page_local_tools_phone_use_title">スマホ操作</string>
   <string name="assistant_page_local_tools_phone_use_desc">AI が画面を読み取り、この端末上の他のアプリを操作できるようにします</string>
   <string name="assistant_page_local_tools_phone_use_service_off">ユーザー補助サービスがオフです。このスイッチをオフにしてから再度オンにすると設定が開きます。システムでこのオプションがグレー表示される場合は、先にアプリ情報でこのアプリの制限付き設定を許可してください。</string>
-  <string name="assistant_page_local_tools_phone_use_enable_service">ユーザー補助設定で\"RikkaHub Phone Use\"をオンにしてください</string>
+  <string name="assistant_page_local_tools_phone_use_enable_service">ユーザー補助設定で\"Work Phone Use\"をオンにしてください</string>
   <string name="assistant_page_local_tools_phone_use_floating_window_required">先にバックグラウンドのフローティングウィンドウを有効にしてください</string>
   <string name="phone_use_accessibility_description">Phone Useツールを有効にすると、AIアシスタントが画面を読み取り、タップ、スワイプ、テキスト入力を代行できるようになります。アシスタントがあなたの依頼したタスクを実行している場合にのみ動作し、それ以外は何も行われません。</string>
   <string name="permission_notification_card_desc">AI生成やWebサーバーなどのバックグラウンドタスクの進捗を確認するには、通知を許可してください</string>
@@ -1896,7 +1885,7 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="quick_start_page_ready_title">準備完了</string>
   <string name="quick_start_page_ready_desc">これでチャットを開始できます。以下の任意機能はいつでも設定できます。</string>
   <string name="quick_start_page_setup_title">数分で設定</string>
-  <string name="quick_start_page_setup_desc">RikkaHubはモデル自体を提供していないため、モデルプロバイダーに接続する必要があります。チャットを開始するには、以下の2つの必須ステップを完了してください。</string>
+  <string name="quick_start_page_setup_desc">Workはモデル自体を提供していないため、モデルプロバイダーに接続する必要があります。チャットを開始するには、以下の2つの必須ステップを完了してください。</string>
   <string name="quick_start_page_start_chat">チャットを開始</string>
   <string name="quick_start_page_required_steps">必要なステップ</string>
   <string name="quick_start_page_provider_title">プロバイダーを設定</string>
@@ -1916,12 +1905,12 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="setting_page_quick_start">クイックスタート</string>
   <string name="setting_page_quick_start_desc">プロバイダーとモデルを順を追って設定するか、DeepSeekから移行します</string>
   <string name="quick_start_page_deepseek_title">DeepSeek から移行</string>
-  <string name="quick_start_page_deepseek_desc">DeepSeek のウェブサイトまたはアプリからチャット履歴を RikkaHub にインポートし、DeepSeek API を接続してチャットを続けられます。</string>
+  <string name="quick_start_page_deepseek_desc">DeepSeek のウェブサイトまたはアプリからチャット履歴を Work にインポートし、DeepSeek API を接続してチャットを続けられます。</string>
   <string name="quick_start_page_deepseek_migrate_chats">チャット履歴を移行</string>
   <string name="quick_start_page_deepseek_export_title">DeepSeek からデータをエクスポート</string>
   <string name="quick_start_page_deepseek_export_desc">ブラウザで DeepSeek のウェブサイトを開いてサインインし、「設定」→「データ管理」に進み、「すべてのチャットをエクスポート」を選択して、ダウンロードした ZIP ファイルを保存します。解凍は不要です。</string>
   <string name="quick_start_page_deepseek_open_web">DeepSeek のウェブサイトを開く</string>
-  <string name="quick_start_page_deepseek_import_title">RikkaHub にインポート</string>
+  <string name="quick_start_page_deepseek_import_title">Work にインポート</string>
   <string name="quick_start_page_deepseek_import_desc">前の手順の ZIP を選択します。各チャットでは、現在表示されているブランチが、推論と添付ファイルを含めて現在のアシスタント \"%1$s\" にインポートされます。すでにインポート済みのチャットはスキップされるため、再度インポートしても安全です。</string>
   <string name="quick_start_page_deepseek_importing">インポート中…</string>
   <string name="quick_start_page_deepseek_import_another">別の ZIP をインポート</string>

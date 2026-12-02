@@ -146,12 +146,22 @@ fun UIAvatar(
             ) {
                 when (value) {
                     is Avatar.Image -> {
-                        AsyncImage(
-                            model = value.url,
-                            contentDescription = null,
-                            modifier = Modifier.fillMaxSize(),
-                            contentScale = ContentScale.Crop,
-                        )
+                        // 文件被删、损坏或路径失效时不能留空，退回按名字生成的程序化头像
+                        var imageUnavailable by remember(value.url) { mutableStateOf(false) }
+                        if (imageUnavailable) {
+                            ProceduralAvatar(
+                                name = name,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            AsyncImage(
+                                model = value.url,
+                                contentDescription = null,
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop,
+                                onError = { imageUnavailable = true },
+                            )
+                        }
                     }
 
                     is Avatar.Emoji -> {

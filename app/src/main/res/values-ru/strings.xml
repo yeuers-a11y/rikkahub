@@ -7,7 +7,7 @@
   <string name="about_page_version">Версия</string>
   <string name="about_page_website">Веб-сайт</string>
   <string name="add">Добавить</string>
-  <string name="app_name">RikkaHub</string>
+  <string name="app_name">Work</string>
   <string name="asr_button_content_description">Распознавание речи</string>
   <string name="asr_button_stop">Стоп</string>
   <string name="assistant_detail_basic_desc">Настройте имя, аватар, модель и параметры</string>
@@ -798,7 +798,7 @@
   <string name="setting_page_search_title">Служба поиска</string>
   <string name="setting_page_share">Поделиться</string>
   <string name="setting_page_share_desc">Поделиться этим приложением с друзьями</string>
-  <string name="setting_page_share_text">RikkaHub — открытый Android-ассистент с ИИ\n\nСайт: https://rikka-ai.com/</string>
+  <string name="setting_page_share_text">Work — открытый Android-ассистент с ИИ\n\nСайт: https://rikka-ai.com/</string>
   <string name="setting_page_theme_setting">Тема</string>
   <string name="setting_page_theme_setting_desc">Настроить цветовую схему приложения</string>
   <string name="setting_theme_page_preset_themes">Предустановленные темы</string>
@@ -822,7 +822,7 @@
   <string name="setting_page_web_server_address_note_desc">LAN-адрес: использует IP-адрес устройства в Wi-Fi, доступен другим устройствам в той же сети. Недоступен при использовании мобильных данных.
 Локальный адрес: использует localhost, доступен только на этом устройстве.
 Адрес mDNS: использует имя хоста .local, доступен по имени с других устройств в той же сети без знания IP-адреса.</string>
-  <string name="setting_page_web_server_desc">Разрешить доступ к RikkaHub через веб</string>
+  <string name="setting_page_web_server_desc">Разрешить доступ к Work через веб</string>
   <string name="setting_page_web_server_error">Ошибка</string>
   <string name="setting_page_web_server_jwt_enable">Включить аутентификацию</string>
   <string name="setting_page_web_server_jwt_enable_desc">Требовать проверку пароля при доступе к веб-интерфейсу</string>
@@ -1067,8 +1067,6 @@
   <string name="setting_display_page_custom_font_not_imported">Пользовательский шрифт не импортирован. Поддерживаются файлы .ttf, .otf и .ttc.</string>
   <string name="setting_display_page_custom_font_remove">Удалить пользовательский шрифт</string>
   <string name="setting_display_page_custom_font_title">Пользовательский шрифт</string>
-  <string name="setting_page_preferences">Настройки</string>
-  <string name="setting_page_preferences_desc">Тема, уведомления, интерфейс и общие настройки</string>
   <string name="setting_page_preferences_theme">Тема</string>
   <string name="setting_page_preferences_theme_desc">Динамические цвета, тема, тёмный режим AMOLED</string>
   <string name="setting_page_preferences_notification">Уведомления</string>
@@ -1212,7 +1210,7 @@
   <string name="setting_asr_configure_step_itn">Включить ITN</string>
   <string name="setting_asr_configure_step_itn_desc">Обратная нормализация текста: преобразует произнесённые числа в цифры (например, 三百 → 300)</string>
   <string name="setting_asr_configure_step_timestamp">Включить временные метки</string>
-  <string name="setting_asr_configure_step_timestamp_desc">Возвращать временные метки на уровне слов. Сейчас rikkahub их не использует, поэтому по умолчанию отключено для экономии token</string>
+  <string name="setting_asr_configure_step_timestamp_desc">Возвращать временные метки на уровне слов. Сейчас Work их не использует, поэтому по умолчанию отключено для экономии token</string>
   <string name="setting_asr_configure_step_hotwords">Горячие слова</string>
   <string name="setting_asr_configure_step_hotwords_desc">Список горячих слов через запятую для повышения точности распознавания имён собственных и терминов предметной области</string>
   <string name="log_page_record_requests">Записывать запросы</string>
@@ -1264,13 +1262,6 @@
   <string name="setting_update_reminder_resume_now">Возобновить сейчас</string>
   <string name="reasoning_max">Максимум</string>
   <string name="backup_page_import_overwrite_confirm">Импорт резервной копии перезапишет данные приложения. Продолжить?</string>
-  <string name="setting_page_preferences_network">Сеть</string>
-  <string name="setting_page_preferences_network_desc">Настройки User-Agent и сетевых запросов</string>
-  <string name="setting_page_preferences_network_user_agent">User-Agent</string>
-  <string name="setting_page_preferences_network_user_agent_desc">Оставьте пустым, чтобы использовать %1$s</string>
-  <string name="setting_page_preferences_network_proxy">Прокси</string>
-  <string name="setting_page_preferences_network_proxy_desc">Поддерживает HTTP и SOCKS5 прокси-URL. Оставьте пустым для использования системных настроек.</string>
-  <string name="setting_page_preferences_network_proxy_invalid">Введите корректный URL прокси-сервера с хостом и портом.</string>
   <string name="setting_provider_page_test_non_streaming">Без стриминга</string>
   <string name="setting_provider_page_test_streaming">Стриминг</string>
   <string name="setting_provider_page_test_tool_call">Вызов инструмента</string>
@@ -1287,8 +1278,6 @@
   <string name="setting_files_page_clean_all">Все файлы</string>
   <string name="setting_files_page_clean_older_than_days">Старше %1$d дней</string>
   <string name="setting_files_page_clean_range_description">Выберите файлы для окончательного удаления. Это действие нельзя отменить.</string>
-  <string name="setting_page_preferences_network_auto_retry">Автоповтор</string>
-  <string name="setting_page_preferences_network_auto_retry_desc">Повторять запросы модели до 3 раз при сетевых ошибках.</string>
   <string name="setting_tts_page_default_playback_speed">Скорость воспроизведения по умолчанию</string>
   <string name="setting_tts_page_default_playback_speed_description">Применяется локально к каждому TTS-провайдеру без изменения его настроек синтеза.</string>
   <string name="search_page_scope_current_assistant">Текущий ассистент</string>
@@ -1809,7 +1798,7 @@
   <string name="assistant_page_local_tools_phone_use_title">Использование телефона</string>
   <string name="assistant_page_local_tools_phone_use_desc">Разрешить ИИ читать экран и управлять другими приложениями на этом телефоне</string>
   <string name="assistant_page_local_tools_phone_use_service_off">Служба доступности выключена. Выключите и снова включите этот переключатель, чтобы открыть настройки. Если система сделает этот пункт серым, сначала разрешите ограниченные настройки для этого приложения в разделе «Информация о приложении».</string>
-  <string name="assistant_page_local_tools_phone_use_enable_service">Включите \"RikkaHub Phone Use\" в настройках специальных возможностей</string>
+  <string name="assistant_page_local_tools_phone_use_enable_service">Включите \"Work Phone Use\" в настройках специальных возможностей</string>
   <string name="assistant_page_local_tools_phone_use_floating_window_required">Сначала включите фоновое плавающее окно</string>
   <string name="phone_use_accessibility_description">Позволяет ИИ-ассистенту читать экран и выполнять за вас нажатия, свайпы и ввод текста, когда вы включаете инструмент Phone Use. Ничего не выполняется, если ассистент не выполняет задачу, которую вы запросили.</string>
   <string name="permission_notification_card_desc">Разрешите уведомления, чтобы отслеживать выполнение фоновых задач, таких как генерация ИИ и работа веб-сервера</string>
@@ -1886,7 +1875,7 @@
   <string name="quick_start_page_ready_title">Всё готово</string>
   <string name="quick_start_page_ready_desc">Теперь можно начать общение. Необязательные функции ниже можно настроить в любое время.</string>
   <string name="quick_start_page_setup_title">Настройка за несколько минут</string>
-  <string name="quick_start_page_setup_desc">RikkaHub сам не предоставляет модели, поэтому нужно подключить провайдера моделей. Выполните два обязательных шага ниже, чтобы начать общение.</string>
+  <string name="quick_start_page_setup_desc">Work сам не предоставляет модели, поэтому нужно подключить провайдера моделей. Выполните два обязательных шага ниже, чтобы начать общение.</string>
   <string name="quick_start_page_model_locked">Доступно здесь после завершения предыдущего шага и добавления моделей.</string>
   <string name="quick_start_page_optional_features">Дополнительные функции</string>
   <string name="quick_start_page_search_title">Веб-поиск</string>
@@ -1916,12 +1905,12 @@
   <string name="setting_page_quick_start">Быстрый старт</string>
   <string name="setting_page_quick_start_desc">Пошаговая настройка провайдеров и моделей или перенос из DeepSeek</string>
   <string name="quick_start_page_deepseek_title">Переход с DeepSeek</string>
-  <string name="quick_start_page_deepseek_desc">Импортируйте историю чатов с сайта или из приложения DeepSeek в RikkaHub, затем подключите API DeepSeek, чтобы продолжить общение.</string>
+  <string name="quick_start_page_deepseek_desc">Импортируйте историю чатов с сайта или из приложения DeepSeek в Work, затем подключите API DeepSeek, чтобы продолжить общение.</string>
   <string name="quick_start_page_deepseek_migrate_chats">Перенести историю чатов</string>
   <string name="quick_start_page_deepseek_export_title">Экспорт данных из DeepSeek</string>
   <string name="quick_start_page_deepseek_export_desc">Откройте сайт DeepSeek в браузере и войдите, перейдите в Настройки → Управление данными, выберите экспорт всех чатов и сохраните скачанный ZIP-файл. Распаковывать его не нужно.</string>
   <string name="quick_start_page_deepseek_open_web">Открыть сайт DeepSeek</string>
-  <string name="quick_start_page_deepseek_import_title">Импорт в RikkaHub</string>
+  <string name="quick_start_page_deepseek_import_title">Импорт в Work</string>
   <string name="quick_start_page_deepseek_import_desc">Выберите ZIP-файл из предыдущего шага. Для каждого чата в текущего ассистента \"%1$s\" импортируется отображаемая сейчас ветка, включая рассуждения и вложения. Уже импортированные чаты пропускаются, поэтому повторный импорт безопасен.</string>
   <string name="quick_start_page_deepseek_importing">Импорт…</string>
   <string name="quick_start_page_deepseek_import_another">Импортировать другой ZIP</string>

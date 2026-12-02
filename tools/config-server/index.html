@@ -640,6 +640,10 @@
       function textField(label, path, value, placeholder = "") {
         return `<label class="field"><span>${label}</span><input type="text" data-path="${path}" value="${escape(value)}" placeholder="${escape(placeholder)}" /></label>`;
       }
+      // 单行 input 存不下换行，多行文本（系统提示词等）必须用 textarea
+      function textAreaField(label, path, value, placeholder = "", rows = 10) {
+        return `<label class="field"><span>${label}</span><textarea data-path="${path}" rows="${rows}" placeholder="${escape(placeholder)}">${escape(value)}</textarea></label>`;
+      }
       function numberField(label, path, value, step = "1") {
         return `<label class="field"><span>${label}</span><input type="number" data-path="${path}" value="${escape(value)}" step="${step}" /></label>`;
       }
@@ -812,7 +816,7 @@
               ${selectField("模型", `${path}.modelKey`, assistant.modelKey ?? "", ["", ...modelKeys])}
             </div>
             <div class="divider">
-              ${textField("系统提示词", `${path}.systemPrompt`, assistant.systemPrompt, "留空则使用应用默认提示词")}
+              ${textAreaField("系统提示词", `${path}.systemPrompt`, assistant.systemPrompt, "留空则使用应用默认提示词", 14)}
             </div>
             <div class="switches">
               ${switchField("强制覆盖本地同名配置", `${path}.locked`, assistant.locked)}

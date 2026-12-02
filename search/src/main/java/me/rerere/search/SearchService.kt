@@ -155,7 +155,7 @@ sealed class SearchServiceOptions {
 
     companion object {
         val TYPES = mapOf(
-            RikkaHubOptions::class to "RikkaHub",
+            RikkaHubOptions::class to "Work",
             ZhipuOptions::class to "智谱",
             DoubaoOptions::class to "豆包",
             TavilyOptions::class to "Tavily",
