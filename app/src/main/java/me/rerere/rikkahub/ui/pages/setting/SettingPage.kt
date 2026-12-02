@@ -77,9 +77,7 @@ import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.CardGroupIcon
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceButtons
 import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceLabel
-import me.rerere.rikkahub.ui.components.ui.permission.LocalNetworkPermissionCard
 import me.rerere.rikkahub.ui.components.ui.permission.NotificationPermissionCard
-import me.rerere.rikkahub.ui.components.ui.permission.rememberLocalNetworkPermissionState
 import me.rerere.rikkahub.ui.components.ui.permission.rememberNotificationPermissionState
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.hooks.rememberColorMode
@@ -97,7 +95,6 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
     val navController = LocalNavController.current
     val settings by vm.settings.collectAsStateWithLifecycle()
     val filesManager: FilesManager = koinInject()
-    val localNetworkPermission = rememberLocalNetworkPermissionState()
     val notificationPermission = rememberNotificationPermissionState()
 
     Scaffold(
@@ -126,12 +123,6 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                     ProviderConfigWarningCard(
                         onClick = { navController.navigate(Screen.QuickStart) }
                     )
-                }
-            }
-
-            if (localNetworkPermission?.allRequiredPermissionsGranted == false) {
-                item("localNetworkPermission") {
-                    LocalNetworkPermissionCard(permissionState = localNetworkPermission)
                 }
             }
 
