@@ -28,15 +28,45 @@ const CONFIG_PATH = path.resolve(
 const USERS_PATH = path.resolve(
   process.env.USERS ?? path.join(ROOT, ".local/config/users.json"),
 );
+/**
+ * 作废的识别码。
+ *
+ * 管理员在管理页删掉一个用户，那个码就作废了：以后不会再被生成出来发给别人。
+ * 不记下来的话，删掉的码会回到「空闲」池，可能被重新发给另一个人——
+ * 手上还留着旧码的人就能拉到新同事的配置。存在用户表旁边的一个单独文件里。
+ */
+const REVOKED_CODES_PATH = path.join(path.dirname(USERS_PATH), "revoked-codes.json");
+/** 作废码最多留多少个，超了丢最旧的，避免文件无限增长 */
+const MAX_REVOKED_CODES = 500;
 
 const SCHEMA_VERSION = 1;
 const PROVIDER_TYPES = ["openai", "google", "claude"];
 const MCP_TYPES = ["sse", "streamable_http"];
+/** 条目 key 的字符集：前端用 "." 和 "|" 拼表单路径，key 里不能出现这些分隔符 */
+const KEY_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_LOG = 200;
 /** 用户识别码位数 */
 const USER_CODE_LENGTH = 6;
 const USER_CODE_PATTERN = new RegExp(`^\\d{${USER_CODE_LENGTH}}$`);
-const TRUST_PROXY = process.env.TRUST_PROXY === "1" || process.env.TRUST_PROXY === "true";
+/**
+ * 可信反向代理的地址列表。
+ *
+ * 只有请求来自这些地址时，才采信 X-Forwarded-For 里的客户端 IP。
+ * 不能只用一个 TRUST_PROXY 布尔开关：那等于无条件相信任何人都能伪造的请求头，
+ * 限流键被换掉，限流就形同虚设，6 位码可以直接枚举。
+ * 反代有多层时把每一层的地址都列进来。
+ */
+const TRUSTED_PROXIES = new Set(
+  (process.env.TRUSTED_PROXIES ??
+    // 兼容旧的 TRUST_PROXY 开关：穿透工具一般从本机回环连进来，
+    // 只信任回环，不信任任何公网来源
+    (process.env.TRUST_PROXY === "1" || process.env.TRUST_PROXY === "true"
+      ? "127.0.0.1,::1"
+      : ""))
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean),
+);
 
 const ADMIN_PASSWORD_PATH = path.resolve(
   process.env.ADMIN_PASSWORD_FILE ?? path.join(path.dirname(CONFIG_PATH), "admin-password.txt"),
@@ -45,18 +75,65 @@ const ADMIN_PASSWORD_PATH = path.resolve(
 /** 管理页的登录密码，首次启动自动生成并写到 .local/config/admin-password.txt */
 let adminPassword = process.env.ADMIN_PASSWORD ?? null;
 
-/** 按 IP 记录识别码试错次数，防止有人把 6 位码枚举出来 */
+/**
+ * 识别码试错次数，防止有人把 6 位码枚举出来。
+ *
+ * 分两层：
+ * - 按 IP 计数：挡住同一个来源的暴力尝试
+ * - 全局计数：不依赖任何客户端可控的输入，伪造 X-Forwarded-For 也逃不掉
+ *
+ * 全局层才是对抗枚举的主力：6 位码的取值空间是 900000（首位不能是 0），
+ * 全局每小时限 N 次意味着枚举完至少要 900000/N 小时（N=1000 时约 37 天）。
+ *
+ * 两层都只统计「无效尝试」。拿着有效码的正常用户不受任何计数影响。
+ */
 const authFailures = new Map();
 const MAX_FAILS_PER_HOUR = 20;
+/** 全局每小时失败上限，所有来源加起来算 */
+const MAX_GLOBAL_FAILS_PER_HOUR = 1000;
 const FAIL_WINDOW_MS = 60 * 60 * 1000;
 const MAX_FAILURE_ENTRIES = 5000;
+
+/** 全局失败计数：{ count, since } */
+let globalFailures = { count: 0, since: Date.now() };
+
+/**
+ * 识别码有效期。
+ *
+ * 码值不变（用户仍然只记 6 位），到期时间随每次同步自动顺延：
+ * - CODE_TTL_DAYS：一次续期给多久
+ * - CODE_RENEW_BEFORE_DAYS：剩余不足这么多天时才续，避免每次拉取都写盘
+ * - CODE_HARD_MAX_DAYS：从签发算起最多能续到多久，到点必须由管理员重新签发
+ *
+ * 它限制的是「码泄漏后还能用多久」和「离职/丢设备后遗留凭据的寿命」，
+ * 不负责防枚举——枚举由上面的全局失败预算兜住。
+ */
+const DAY_MS = 24 * 60 * 60 * 1000;
+const positiveDays = (value, fallback) => {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : fallback;
+};
+const CODE_TTL_DAYS = positiveDays(process.env.CODE_TTL_DAYS, 90);
+const CODE_RENEW_BEFORE_DAYS = Math.min(
+  positiveDays(process.env.CODE_RENEW_BEFORE_DAYS, 30),
+  CODE_TTL_DAYS,
+);
+const CODE_HARD_MAX_DAYS = Math.max(
+  positiveDays(process.env.CODE_HARD_MAX_DAYS, 365),
+  CODE_TTL_DAYS,
+);
+/** 同一用户 lastUsedAt 的写盘间隔，避免每次拉取都落盘 */
+const USAGE_WRITE_INTERVAL_MS = 60 * 60 * 1000;
 
 /** 最近请求日志，给管理页看谁在下发 */
 const logs = [];
 
 function log(entry) {
-  logs.push({ time: new Date().toISOString(), ...entry });
+  const record = { time: new Date().toISOString(), ...entry };
+  logs.push(record);
   while (logs.length > MAX_LOG) logs.shift();
+  // 错误也要打到终端，否则出问题时只能翻管理页
+  if (record.level === "error") console.error(`[${record.time}] ${record.message}`);
 }
 
 async function loadAdminPassword() {
@@ -83,13 +160,39 @@ function isAuthorized(req) {
   return given.length === expected.length && crypto.timingSafeEqual(given, expected);
 }
 
+/**
+ * 取客户端 IP，用于限流。
+ *
+ * 只有当直连来源本身是可信反代时才采信 X-Forwarded-For；
+ * 否则一律用 socket 地址，防止攻击者靠伪造请求头绕过限流。
+ */
 function clientIp(req) {
-  if (TRUST_PROXY) {
-    const forwarded = req.headers["x-forwarded-for"];
-    const first = Array.isArray(forwarded) ? forwarded[0] : forwarded?.split(",")[0];
-    if (first?.trim()) return first.trim();
+  // Node 在双栈监听下会把回环报成 ::ffff:127.0.0.1，统一去掉前缀再比对
+  const peer = (req.socket.remoteAddress ?? "-").replace(/^::ffff:/, "");
+  if (TRUSTED_PROXIES.size > 0 && TRUSTED_PROXIES.has(peer)) {
+    const forwarded = forwardedIp(req.headers["x-forwarded-for"]);
+    if (forwarded) return forwarded;
   }
-  return req.socket.remoteAddress ?? "-";
+  return peer;
+}
+
+/**
+ * 从 X-Forwarded-For 里取真正要限流的地址。
+ *
+ * 从右往左数、跳过可信代理，取第一个不可信地址：右侧是最近一跳代理写入的，
+ * 左侧是客户端自己填的。取最左侧的话，`X-Forwarded-For: 随机IP, 真实IP`
+ * 就能让每个请求都算成一个新来源，限流形同虚设。
+ */
+function forwardedIp(value, trusted = TRUSTED_PROXIES) {
+  const list = (Array.isArray(value) ? value.join(",") : (value ?? ""))
+    .split(",")
+    .map((i) => i.trim().replace(/^::ffff:/, ""))
+    .filter(Boolean);
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (!trusted.has(list[i])) return list[i];
+  }
+  // 整条链都是可信代理：说明客户端自己就是代理，退回最左侧
+  return list[0] ?? null;
 }
 
 function failureState(ip) {
@@ -103,9 +206,27 @@ function failureState(ip) {
   return state;
 }
 
-function recordAuthFailure(ip) {
+/**
+ * 记一次无效尝试（识别码不存在或格式不对），返回是否还允许继续试。
+ *
+ * 检查和扣减必须放在同一个同步块里：中间一旦跨 await，同一批并发请求会拿着
+ * 旧计数一起通过检查，限流就被冲掉了。
+ *
+ * 只统计无效尝试。拿着有效码的正常用户完全不受计数影响——
+ * 既不会被别人刷爆限流连累（NAT 后面一个人输错就封全段），
+ * 也不会因为偶尔输错一次就被挡住。
+ */
+function chargeInvalidAttempt(ip) {
   const now = Date.now();
   const state = failureState(ip) ?? { count: 0, since: now, until: 0 };
+  if (state.until && state.until > now) {
+    // 这个来源已经被封了
+    authFailures.set(ip, state);
+    return false;
+  }
+  if (now - globalFailures.since > FAIL_WINDOW_MS) {
+    globalFailures = { count: 0, since: now };
+  }
   state.count += 1;
   if (state.count >= MAX_FAILS_PER_HOUR) {
     state.until = now + FAIL_WINDOW_MS;
@@ -121,11 +242,31 @@ function recordAuthFailure(ip) {
     }
   }
   authFailures.set(ip, state);
+  if (globalFailures.count >= MAX_GLOBAL_FAILS_PER_HOUR) {
+    // 全局预算用完：不再放行新的无效尝试，直到窗口过去
+    return false;
+  }
+  globalFailures.count += 1;
+  return true;
 }
 
-function isBlocked(ip) {
-  const state = failureState(ip);
-  return Boolean(state?.until && state.until > Date.now());
+/** 当前限流状态，给 /api/status 看 */
+function rateLimitSnapshot() {
+  const now = Date.now();
+  // 窗口已经过了但还没人来触发重置，这里按「已重置」报，不然看到的数字是过期的
+  const windowExpired = now - globalFailures.since > FAIL_WINDOW_MS;
+  let blockedIps = 0;
+  for (const state of authFailures.values()) {
+    if (state.until && state.until > now) blockedIps += 1;
+  }
+  return {
+    globalFailureCount: windowExpired ? 0 : globalFailures.count,
+    globalFailureLimit: MAX_GLOBAL_FAILS_PER_HOUR,
+    globalFailureWindowResetsAt: new Date(
+      (windowExpired ? now : globalFailures.since) + FAIL_WINDOW_MS,
+    ).toISOString(),
+    blockedIpCount: blockedIps,
+  };
 }
 
 function emptyConfig() {
@@ -138,26 +279,113 @@ function emptyConfig() {
   };
 }
 
+/** 键名排序后再序列化，用于「内容有没有真的变」这类比较 */
+function stableStringify(value) {
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  if (value && typeof value === "object") {
+    return `{${Object.keys(value)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableStringify(value[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+/** 最近一次成功读到的配置，磁盘文件坏掉时用它兜底 */
+let lastGoodConfig = null;
+
+/**
+ * 读磁盘上的配置。
+ *
+ * 文件被手改坏了（JSON 语法错误）不能让整个服务挂掉：下发接口和管理页都依赖它，
+ * 一份坏文件会让所有人都拉不到配置。这里退回上一份可用副本并记一条日志。
+ */
 async function readConfig() {
   try {
     const text = await fs.readFile(CONFIG_PATH, "utf8");
     const parsed = JSON.parse(text);
-    return { ...emptyConfig(), ...parsed };
+    lastGoodConfig = { ...emptyConfig(), ...parsed };
+    return lastGoodConfig;
   } catch (error) {
     if (error.code === "ENOENT") return emptyConfig();
-    throw error;
+    log({ level: "error", message: `配置文件读取失败，已退回上一份可用配置：${error.message}` });
+    // 深拷贝，避免调用方（bump 等）就地修改把兜底副本也改掉
+    return lastGoodConfig ? JSON.parse(JSON.stringify(lastGoodConfig)) : emptyConfig();
   }
 }
+
+/** 最近一次成功读到的用户表，磁盘文件坏掉时用它兜底（否则所有人都拉不到配置） */
+let lastGoodUsers = null;
 
 async function readUsers() {
   try {
     const text = await fs.readFile(USERS_PATH, "utf8");
     const parsed = JSON.parse(text);
-    return parsed && typeof parsed === "object" ? parsed : {};
+    lastGoodUsers = parsed && typeof parsed === "object" ? parsed : {};
+    return lastGoodUsers;
   } catch (error) {
     if (error.code === "ENOENT") return {};
-    throw error;
+    log({ level: "error", message: `用户文件读取失败，已退回上一份可用数据：${error.message}` });
+    return lastGoodUsers ? JSON.parse(JSON.stringify(lastGoodUsers)) : {};
   }
+}
+
+/**
+ * 串行写用户表：先读磁盘、再改、再写，避免两个并发请求各自基于旧快照写回，把对方的更新覆盖掉。
+ * 传进来的 mutator 就地修改用户对象，返回 false 表示没有变化、不需要落盘。
+ */
+let usersWriteChain = Promise.resolve();
+function updateUsersSerialized(mutator) {
+  usersWriteChain = usersWriteChain
+    .then(async () => {
+      const users = await readUsers();
+      if (mutator(users) !== false) await writeUsers(users);
+      lastGoodUsers = users;
+    })
+    .catch((error) => {
+      log({ level: "error", message: `用户文件写入失败：${error.message}` });
+    });
+  return usersWriteChain;
+}
+
+/** 解析用户的识别码有效期，缺失字段按「未设置」处理 */
+function codeState(user, now = Date.now()) {
+  const issuedAt = user?.codeIssuedAt ? Date.parse(user.codeIssuedAt) : null;
+  const expiresAt = user?.codeExpiresAt ? Date.parse(user.codeExpiresAt) : null;
+  return {
+    issuedAt: Number.isFinite(issuedAt) ? issuedAt : null,
+    expiresAt: Number.isFinite(expiresAt) ? expiresAt : null,
+    expired: Number.isFinite(expiresAt) && expiresAt <= now,
+  };
+}
+
+/**
+ * 续期与使用记录。
+ *
+ * 每次成功拉取调用一次：记录最后使用时间；剩余有效期不足续期窗口时把到期时间往后推，
+ * 但不超过签发起算的硬上限。返回 true 表示用户对象被改过、需要落盘。
+ */
+function touchUser(user, ip, now = Date.now()) {
+  const before = stableStringify(user);
+  const state = codeState(user, now);
+  if (state.issuedAt === null) {
+    user.codeIssuedAt = new Date(now).toISOString();
+  }
+  const issuedAt = state.issuedAt ?? now;
+  const renewThreshold = now + (CODE_TTL_DAYS - CODE_RENEW_BEFORE_DAYS) * DAY_MS;
+  if (state.expiresAt === null || state.expiresAt < renewThreshold) {
+    const hardMax = issuedAt + CODE_HARD_MAX_DAYS * DAY_MS;
+    const next = Math.min(now + CODE_TTL_DAYS * DAY_MS, hardMax);
+    if (state.expiresAt === null || next > state.expiresAt) {
+      user.codeExpiresAt = new Date(next).toISOString();
+    }
+  }
+  const lastUsed = user.lastUsedAt ? Date.parse(user.lastUsedAt) : 0;
+  if (!Number.isFinite(lastUsed) || now - lastUsed > USAGE_WRITE_INTERVAL_MS) {
+    user.lastUsedAt = new Date(now).toISOString();
+  }
+  if (ip && user.lastIp !== ip) user.lastIp = ip;
+  return stableStringify(user) !== before;
 }
 
 async function writeJsonAtomic(filePath, data) {
@@ -198,15 +426,38 @@ function applyUserOverrides(config, user) {
 
 /**
  * 生成一个没被用过的用户识别码（使用加密安全随机数）。
+ *
+ * 已经发给过人的码（包括被管理员删掉、已经作废的）都不会再发出去：
+ * 同一个码在两个用户之间流转，等于把一个人的配置送给了另一个。
  */
-function generateUserCode(users) {
+function generateUserCode(users, revoked = []) {
   const min = 10 ** (USER_CODE_LENGTH - 1);
   const max = 10 ** USER_CODE_LENGTH;
+  const used = new Set([...Object.keys(users), ...revoked]);
   for (let attempt = 0; attempt < 100; attempt++) {
     const code = String(crypto.randomInt(min, max));
-    if (!Object.hasOwn(users, code)) return code;
+    if (!used.has(code)) return code;
   }
   return null;
+}
+
+/** 读作废码列表 */
+async function readRevokedCodes() {
+  try {
+    const text = await fs.readFile(REVOKED_CODES_PATH, "utf8");
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((code) => String(code)).filter((code) => USER_CODE_PATTERN.test(code));
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    log({ level: "error", message: `作废码文件读取失败：${error.message}` });
+    return [];
+  }
+}
+
+/** 写作废码列表，只保留最近的 MAX_REVOKED_CODES 个 */
+async function writeRevokedCodes(codes) {
+  await writeJsonAtomic(REVOKED_CODES_PATH, [...new Set(codes)].slice(-MAX_REVOKED_CODES));
 }
 
 async function writeConfig(config) {
@@ -220,26 +471,31 @@ async function writeConfig(config) {
  * 留着不管会一直跟着下发，白占地方也让客户端看着莫名其妙。
  */
 function sanitize(config) {
+  // 客户端传来的字段不保证是数组/对象，这里统一兜底，避免 .map 抛异常变成 500
+  const list = (value) => (Array.isArray(value) ? value : []);
   const pick = (source, keys) =>
-    Object.fromEntries(keys.filter((key) => source[key] !== undefined).map((key) => [key, source[key]]));
+    Object.fromEntries(
+      keys
+        .filter((key) => source && typeof source === "object" && source[key] !== undefined)
+        .map((key) => [key, source[key]]),
+    );
 
-  const headers = (list) =>
-    (list ?? []).map((header) => pick(header, ["name", "value"]));
+  const headers = (value) => list(value).map((header) => pick(header, ["name", "value"]));
 
   return {
     schemaVersion: config.schemaVersion,
     version: config.version,
-    providers: (config.providers ?? []).map((provider) => ({
+    providers: list(config.providers).map((provider) => ({
       ...pick(provider, ["key", "locked", "type", "name", "enabled", "baseUrl", "apiKey"]),
       customHeaders: headers(provider.customHeaders),
-      models: (provider.models ?? []).map((model) => ({
+      models: list(provider.models).map((model) => ({
         ...pick(model, ["key", "modelId", "displayName", "enabled", "builtInSearch"]),
-        abilities: (model.abilities ?? []).filter((ability) =>
+        abilities: list(model.abilities).filter((ability) =>
           ["tool", "reasoning"].includes(ability),
         ),
       })),
     })),
-    assistants: (config.assistants ?? []).map((assistant) =>
+    assistants: list(config.assistants).map((assistant) =>
       pick(assistant, [
         "key",
         "locked",
@@ -257,7 +513,7 @@ function sanitize(config) {
         "mcpServerKeys",
       ]),
     ),
-    mcpServers: (config.mcpServers ?? []).map((mcp) => ({
+    mcpServers: list(config.mcpServers).map((mcp) => ({
       ...pick(mcp, ["key", "locked", "type", "name", "enabled", "url"]),
       headers: headers(mcp.headers),
     })),
@@ -291,6 +547,11 @@ function validate(config) {
     errors.push("version 必须是非负整数");
   }
 
+  // key 会被前端用 "." 和 "|" 拼成表单路径，也会出现在 GET /rikkahub.json?user= 之类的查询里；
+  // 含分隔符会让管理页改错地方且不报错，所以这里限制成安全字符集
+  const keyError = (at, key) =>
+    key && !KEY_PATTERN.test(key) ? `${at}.key 只能包含字母、数字、下划线和连字符：${key}` : null;
+
   const providerKeys = new Set();
   const modelKeys = new Set();
   for (const [index, provider] of (config.providers ?? []).entries()) {
@@ -298,6 +559,8 @@ function validate(config) {
     if (!provider.key) errors.push(`${at}.key 不能为空`);
     else if (providerKeys.has(provider.key)) errors.push(`${at}.key 重复：${provider.key}`);
     else providerKeys.add(provider.key);
+    const pk = keyError(at, provider.key);
+    if (pk) errors.push(pk);
     if (!PROVIDER_TYPES.includes(provider.type)) {
       errors.push(`${at}.type 只能是 ${PROVIDER_TYPES.join(" / ")}`);
     }
@@ -305,6 +568,8 @@ function validate(config) {
     for (const [modelIndex, model] of (provider.models ?? []).entries()) {
       const modelAt = `${at}.models[${modelIndex}]`;
       if (!model.key) errors.push(`${modelAt}.key 不能为空`);
+      const mk = keyError(modelAt, model.key);
+      if (mk) errors.push(mk);
       if (!model.modelId) errors.push(`${modelAt}.modelId 不能为空`);
       for (const ability of model.abilities ?? []) {
         if (!["tool", "reasoning"].includes(ability)) {
@@ -323,10 +588,15 @@ function validate(config) {
     if (!mcp.key) errors.push(`${at}.key 不能为空`);
     else if (mcpKeys.has(mcp.key)) errors.push(`${at}.key 重复：${mcp.key}`);
     else mcpKeys.add(mcp.key);
+    const mk = keyError(at, mcp.key);
+    if (mk) errors.push(mk);
     if (!MCP_TYPES.includes(mcp.type)) {
       errors.push(`${at}.type 只能是 ${MCP_TYPES.join(" / ")}`);
     }
     if (!mcp.url) errors.push(`${at}.url 不能为空`);
+    else if (!/^https?:\/\//i.test(mcp.url)) {
+      errors.push(`${at}.url 必须以 http:// 或 https:// 开头`);
+    }
   }
 
   const assistantKeys = new Set();
@@ -335,6 +605,8 @@ function validate(config) {
     if (!assistant.key) errors.push(`${at}.key 不能为空`);
     else if (assistantKeys.has(assistant.key)) errors.push(`${at}.key 重复：${assistant.key}`);
     else assistantKeys.add(assistant.key);
+    const ak = keyError(at, assistant.key);
+    if (ak) errors.push(ak);
     if (!assistant.name) errors.push(`${at}.name 不能为空`);
     if (assistant.providerKey && !providerKeys.has(assistant.providerKey)) {
       errors.push(`${at}.providerKey 指向了不存在的提供商：${assistant.providerKey}`);
@@ -513,35 +785,57 @@ const server = http.createServer(async (req, res) => {
     } else if (req.method === "GET" && url.pathname === "/rikkahub.json") {
       // 客户端拉取配置的唯一入口。必须带有效的用户识别码，否则一律拒绝：
       // 配置里有 API Key，不能谁扫到地址就能拿走
-      if (isBlocked(ip)) {
-        status = 429;
-        sendJson(res, 429, { error: "识别码试错次数过多，请稍后再试" });
-        return;
-      }
       const userCode = (url.searchParams.get("user") ?? "").trim();
       const users = await readUsers();
       // 必须严格校验格式并用 Object.hasOwn，防止传入 toString/__proto__ 等原型属性绕过鉴权
       const user =
         USER_CODE_PATTERN.test(userCode) && Object.hasOwn(users, userCode) ? users[userCode] : null;
       if (!user) {
-        recordAuthFailure(ip);
+        // 无效尝试：同步计费，超预算回 429，否则回 401
+        if (!chargeInvalidAttempt(ip)) {
+          status = 429;
+          sendJson(res, 429, { error: "识别码试错次数过多，请稍后再试" });
+          return;
+        }
         status = 401;
         sendJson(res, 401, {
           error: userCode ? "用户识别码无效" : "缺少用户识别码",
         });
         return;
       }
-      authFailures.delete(ip);
+      // 成功不清零失败计数：否则只要持有一个有效码，
+      // 交替使用「有效码 + 错误码」就能把失败计数无限清零，限流形同虚设
+      // 有效码也不看限流状态：别人刷爆预算不该连累正常用户
+
+      // 识别码到期后不再下发。码本身是对的，只是过期了，所以不计入失败次数
+      if (codeState(user).expired) {
+        status = 403;
+        sendJson(res, 403, { error: "识别码已过期，请联系管理员续期" });
+        return;
+      }
+      // 记一次使用时间并自动续期（码值不变，到期时间顺延）
+      let codeExpiresAt = null;
+      await updateUsersSerialized((all) => {
+        const target = Object.hasOwn(all, userCode) ? all[userCode] : null;
+        if (!target) return false;
+        const changed = touchUser(target, ip);
+        codeExpiresAt = codeState(target).expiresAt;
+        return changed;
+      });
       const base = await readConfig();
       const config = applyUserOverrides(base, user);
       // 基础配置和用户覆盖各自递增版本号，累加后仍然单调递增
       config.version = base.version + (Number(user.version) || 0);
+      // 顺带把有效期告诉客户端，App 里可以显示「还剩多少天」
+      if (codeExpiresAt) config.codeExpiresAt = new Date(codeExpiresAt).toISOString();
       const text = `${JSON.stringify(config, null, 2)}\n`;
       res.writeHead(200, {
         "Content-Type": "application/json; charset=utf-8",
         "Content-Length": Buffer.byteLength(text),
         ETag: `"v${config.version}"`,
         "Cache-Control": "no-store",
+        // 客户端不用它也能工作，带上是为了排查问题时能看到码什么时候到期
+        "X-Code-Expires-At": codeExpiresAt ? new Date(codeExpiresAt).toISOString() : "",
       });
       res.end(text);
     } else if (req.method === "GET" && url.pathname === "/favicon.ico") {
@@ -564,6 +858,21 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 200, await readConfig());
     } else if (req.method === "GET" && url.pathname === "/api/status") {
       const config = await readConfig();
+      const users = await readUsers();
+      const now = Date.now();
+      let expiredUserCount = 0;
+      let expiringSoonUserCount = 0;
+      for (const user of Object.values(users)) {
+        const state = codeState(user, now);
+        if (state.expired) expiredUserCount += 1;
+        else if (
+          state.expiresAt !== null &&
+          state.expiresAt < now + CODE_RENEW_BEFORE_DAYS * DAY_MS
+        ) {
+          expiringSoonUserCount += 1;
+        }
+      }
+      const revokedCodes = await readRevokedCodes();
       sendJson(res, 200, {
         configPath: CONFIG_PATH,
         version: config.version,
@@ -572,6 +881,11 @@ const server = http.createServer(async (req, res) => {
         assistants: config.assistants.length,
         mcpServers: config.mcpServers.length,
         endpoint: "/rikkahub.json",
+        userCount: Object.keys(users).length,
+        expiredUserCount,
+        expiringSoonUserCount,
+        revokedCodeCount: revokedCodes.length,
+        ...rateLimitSnapshot(),
       });
     } else if (req.method === "POST" && url.pathname === "/api/mcp/test") {
       const body = await readBody(req);
@@ -589,15 +903,75 @@ const server = http.createServer(async (req, res) => {
     } else if (req.method === "GET" && url.pathname === "/api/users") {
       const users = await readUsers();
       const base = await readConfig();
+      const revokedCodes = await readRevokedCodes();
+      const now = Date.now();
       sendJson(res, 200, {
         baseVersion: base.version,
-        users: Object.entries(users).map(([code, user]) => ({
-          code,
-          name: user.name ?? "",
-          version: Number(user.version) || 0,
-          overrides: user.overrides ?? {},
-        })),
+        revokedCodes,
+        users: Object.entries(users).map(([code, user]) => {
+          const state = codeState(user);
+          return {
+            code,
+            name: user.name ?? "",
+            version: Number(user.version) || 0,
+            overrides: user.overrides ?? {},
+            issuedAt: state.issuedAt ? new Date(state.issuedAt).toISOString() : null,
+            expiresAt: state.expiresAt ? new Date(state.expiresAt).toISOString() : null,
+            expired: state.expired,
+            lastUsedAt: user.lastUsedAt ?? null,
+            lastIp: user.lastIp ?? null,
+          };
+        }),
       });
+    } else if (req.method === "POST" && url.pathname === "/api/users/renew") {
+      // 管理员手动续期：重新计算签发时间，把硬上限的起点也一并刷新
+      const body = await readBody(req);
+      let parsed;
+      try {
+        parsed = JSON.parse(body);
+      } catch (error) {
+        status = 400;
+        sendJson(res, 400, { error: `JSON 解析失败：${error.message}` });
+        return;
+      }
+      const code = String(parsed?.code ?? "").trim();
+      const now = Date.now();
+      let renewed = false;
+      await updateUsersSerialized((users) => {
+        if (!USER_CODE_PATTERN.test(code) || !Object.hasOwn(users, code)) return false;
+        users[code].codeIssuedAt = new Date(now).toISOString();
+        users[code].codeExpiresAt = new Date(now + CODE_TTL_DAYS * DAY_MS).toISOString();
+        renewed = true;
+        return true;
+      });
+      if (!renewed) {
+        status = 404;
+        sendJson(res, 404, { error: "没有这个用户" });
+        return;
+      }
+      sendJson(res, 200, {
+        renewed: true,
+        codeExpiresAt: new Date(now + CODE_TTL_DAYS * DAY_MS).toISOString(),
+      });
+    } else if (req.method === "POST" && url.pathname === "/api/users/renew-all") {
+      // 批量续期：给已经到期或快到期的所有用户重算有效期。
+      // 这是时钟前跳、换服务器、批量集中到期时唯一的救命手段
+      const now = Date.now();
+      let renewed = 0;
+      await updateUsersSerialized((users) => {
+        for (const user of Object.values(users)) {
+          const state = codeState(user, now);
+          const soon =
+            state.expiresAt === null ||
+            state.expiresAt < now + CODE_RENEW_BEFORE_DAYS * DAY_MS;
+          if (!soon) continue;
+          user.codeIssuedAt = new Date(now).toISOString();
+          user.codeExpiresAt = new Date(now + CODE_TTL_DAYS * DAY_MS).toISOString();
+          renewed += 1;
+        }
+        return true;
+      });
+      sendJson(res, 200, { renewed });
     } else if (req.method === "PUT" && url.pathname === "/api/users") {
       const body = await readBody(req);
       let parsed;
@@ -629,42 +1003,95 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: "用户校验未通过", errors });
         return;
       }
-      const current = await readUsers();
+      const base = await readConfig();
+      const mcpByKey = new Map((base.mcpServers ?? []).map((mcp) => [mcp.key, mcp]));
       const next = {};
-      for (const user of users) {
-        const code = String(user.code).trim();
-        const previous = current[code];
-        // 请求头留空表示沿用基础配置，不算覆盖
-        const overrides = {};
-        const mcpOverrides = {};
-        for (const [mcpKey, patch] of Object.entries(user.overrides?.mcpServers ?? {})) {
-          const headers = patch?.headers ?? [];
-          if (headers.length === 0) continue;
-          mcpOverrides[mcpKey] = { headers };
+      let removed = [];
+      // 走串行写：客户端随时可能在续期（写 lastUsedAt、codeExpiresAt），
+      // 整表写回会把那些更新覆盖掉，管理员保存一次就可能让全员提前过期
+      await updateUsersSerialized((current) => {
+        for (const user of users) {
+          const code = String(user.code).trim();
+          const previous = current[code];
+          // 请求头留空表示沿用基础配置，不算覆盖
+          const overrides = {};
+          const mcpOverrides = {};
+          for (const [mcpKey, patch] of Object.entries(user.overrides?.mcpServers ?? {})) {
+            const headers = Array.isArray(patch?.headers) ? patch.headers : [];
+            if (headers.length === 0) continue;
+            mcpOverrides[mcpKey] = { headers };
+          }
+          if (Object.keys(mcpOverrides).length > 0) overrides.mcpServers = mcpOverrides;
+          // 用户专属请求头只有在对应条目 locked=true 时才会被客户端应用：
+          // locked=false 时客户端保留本地已有条目，覆盖内容会被静默丢弃。
+          // 这里提前报错，省得配好了却一直不生效还查不出来。
+          for (const mcpKey of Object.keys(mcpOverrides)) {
+            const mcp = mcpByKey.get(mcpKey);
+            if (!mcp) {
+              errors.push(`用户 ${code} 覆盖了不存在的 MCP 服务：${mcpKey}`);
+            } else if (!mcp.locked) {
+              errors.push(`用户 ${code} 覆盖的 MCP 服务 ${mcpKey} 没勾「强制覆盖」，专属请求头不会生效`);
+            }
+          }
+          // 用户配置也带版本号，用户改了自己的密钥之后版本要涨。
+          // 用排序后的 JSON 比较，避免键顺序不同被当成「改了」，白白把版本号推高一次
+          const changed =
+            stableStringify(previous?.overrides ?? {}) !== stableStringify(overrides);
+          next[code] = {
+            // 保留 previous 上管理页不认识、也不该被前端覆盖的字段（有效期、绑定关系等），
+            // 否则每次在管理页保存一次用户，这些字段就被抹掉了
+            ...previous,
+            name: String(user.name ?? "").trim(),
+            version: changed ? (Number(previous?.version) || 0) + 1 : Number(previous?.version) || 0,
+            overrides,
+          };
         }
-        if (Object.keys(mcpOverrides).length > 0) overrides.mcpServers = mcpOverrides;
-        // 用户配置也带版本号，用户改了自己的密钥之后版本要涨
-        const changed =
-          JSON.stringify(previous?.overrides ?? {}) !== JSON.stringify(overrides);
-        next[code] = {
-          name: String(user.name ?? "").trim(),
-          version: changed ? (Number(previous?.version) || 0) + 1 : Number(previous?.version) || 0,
-          overrides,
-        };
+        if (errors.length > 0) return false;
+        // 这批用户里没有的旧码 = 被管理员删掉的，作废掉：
+        // 否则它会回到空闲池，可能被重新发给另一个人，
+        // 手上还留着旧码的人就能拉到新同事的配置
+        removed = Object.keys(current).filter((code) => !Object.hasOwn(next, code));
+        for (const code of Object.keys(current)) delete current[code];
+        Object.assign(current, next);
+        return true;
+      });
+      if (errors.length > 0) {
+        status = 400;
+        failure = errors.join("; ");
+        sendJson(res, 400, { error: "用户校验未通过", errors });
+        return;
       }
-      await writeUsers(next);
-      sendJson(res, 200, { saved: true, users: Object.keys(next).length });
+      if (removed.length > 0) {
+        const revoked = await readRevokedCodes();
+        await writeRevokedCodes([...revoked, ...removed]);
+      }
+      sendJson(res, 200, { saved: true, users: Object.keys(next).length, revoked: removed });
     } else if (req.method === "POST" && url.pathname === "/api/users/generate") {
-      const users = await readUsers();
-      const code = generateUserCode(users);
+      const now = Date.now();
+      const revoked = await readRevokedCodes();
+      let code = null;
+      // 走串行写：生成码的同时可能有客户端在同步、更新 lastUsedAt，直接整表写回会丢更新
+      await updateUsersSerialized((users) => {
+        code = generateUserCode(users, revoked);
+        if (!code) return false;
+        users[code] = {
+          name: "",
+          version: 0,
+          overrides: {},
+          codeIssuedAt: new Date(now).toISOString(),
+          codeExpiresAt: new Date(now + CODE_TTL_DAYS * DAY_MS).toISOString(),
+        };
+        return true;
+      });
       if (!code) {
         status = 500;
         sendJson(res, 500, { error: "生成用户识别码失败，请重试" });
         return;
       }
-      users[code] = { name: "", version: 0, overrides: {} };
-      await writeUsers(users);
-      sendJson(res, 200, { code });
+      sendJson(res, 200, {
+        code,
+        codeExpiresAt: new Date(now + CODE_TTL_DAYS * DAY_MS).toISOString(),
+      });
     } else if (req.method === "GET" && url.pathname === "/api/logs") {
       sendJson(res, 200, logs.slice(-50).reverse());
     } else if (req.method === "PUT" && url.pathname === "/api/config") {
@@ -691,7 +1118,16 @@ const server = http.createServer(async (req, res) => {
       await writeConfig(candidate);
       sendJson(res, 200, { saved: true, version: candidate.version });
     } else if (req.method === "POST" && url.pathname === "/api/config/bump") {
-      const current = await readConfig();
+      // 手动改过 JSON 文件后调这个接口发布：必须走和 PUT /api/config 同一套
+      // sanitize + validate，否则手改坏的配置会被原样推给所有手机
+      const current = sanitize(await readConfig());
+      const errors = validate(current);
+      if (errors.length > 0) {
+        status = 400;
+        failure = errors.join("; ");
+        sendJson(res, 400, { error: "配置校验未通过，版本号未改动", errors });
+        return;
+      }
       current.version += 1;
       await writeConfig(current);
       sendJson(res, 200, { version: current.version });
@@ -715,23 +1151,56 @@ const server = http.createServer(async (req, res) => {
 });
 
 const generatedPassword = !process.env.ADMIN_PASSWORD && !adminPassword;
-await loadAdminPassword();
 
-server.listen(PORT, HOST, () => {
-  const addresses = Object.values(os.networkInterfaces())
-    .flat()
-    .filter((item) => item && item.family === "IPv4" && !item.internal)
-    .map((item) => item.address);
-  console.log("远程配置后台已启动");
-  console.log(`  管理页:   http://127.0.0.1:${PORT}/`);
-  console.log(`  登录密码: ${adminPassword}`);
-  if (generatedPassword) {
-    console.log(`            （已保存到 ${ADMIN_PASSWORD_PATH}）`);
-  }
-  console.log(`  下发地址: http://127.0.0.1:${PORT}/rikkahub.json`);
-  for (const address of addresses) {
-    console.log(`  局域网:   http://${address}:${PORT}/rikkahub.json`);
-  }
-  console.log(`  配置文件: ${CONFIG_PATH}`);
-  console.log("按 Ctrl+C 停止");
-});
+// 直接 `node server.mjs` 时才监听端口；被测试 import 时只导出纯函数，不启动服务
+const isEntryPoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isEntryPoint) {
+  await loadAdminPassword();
+  server.listen(PORT, HOST, () => {
+    const addresses = Object.values(os.networkInterfaces())
+      .flat()
+      .filter((item) => item && item.family === "IPv4" && !item.internal)
+      .map((item) => item.address);
+    console.log("远程配置后台已启动");
+    console.log(`  管理页:   http://127.0.0.1:${PORT}/`);
+    console.log(`  登录密码: ${adminPassword}`);
+    if (generatedPassword) {
+      console.log(`            （已保存到 ${ADMIN_PASSWORD_PATH}）`);
+    }
+    console.log(`  下发地址: http://127.0.0.1:${PORT}/rikkahub.json`);
+    for (const address of addresses) {
+      console.log(`  局域网:   http://${address}:${PORT}/rikkahub.json`);
+    }
+    console.log(`  配置文件: ${CONFIG_PATH}`);
+    console.log("按 Ctrl+C 停止");
+    if (process.env.TRUST_PROXY && !process.env.TRUSTED_PROXIES) {
+      console.warn(
+        "提示：TRUST_PROXY 已废弃，改为 TRUSTED_PROXIES=<代理地址>。当前只信任本机回环；" +
+          "如果代理不在本机，请显式配置，否则所有人会被算成同一个来源。",
+      );
+    }
+    if (TRUSTED_PROXIES.size === 0) {
+      console.warn("提示：没有配置 TRUSTED_PROXIES，X-Forwarded-For 不会被采信（直接暴露时这是安全的默认值）。");
+    }
+  });
+}
+
+// 供 node --test 使用的纯函数（测试只读，不碰网络与磁盘）
+export {
+  applyUserOverrides,
+  clientIp,
+  forwardedIp,
+  codeState,
+  generateUserCode,
+  chargeInvalidAttempt,
+  rateLimitSnapshot,
+  sanitize,
+  touchUser,
+  validate,
+  KEY_PATTERN,
+  MAX_GLOBAL_FAILS_PER_HOUR,
+  USER_CODE_PATTERN,
+  CODE_TTL_DAYS,
+  CODE_HARD_MAX_DAYS,
+};

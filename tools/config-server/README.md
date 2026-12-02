@@ -29,6 +29,10 @@ node tools/config-server/server.mjs
 | `USERS` | `.local/config/users.json` | 用户配置路径 |
 | `ADMIN_PASSWORD` | 自动生成 | 管理页密码，不设就生成一个随机串存到 `admin-password.txt` |
 | `ADMIN_PASSWORD_FILE` | `.local/config/admin-password.txt` | 密码文件路径 |
+| `TRUSTED_PROXIES` | 空 | 可信反向代理的地址，逗号分隔。只有请求来自这些地址时才采信 `X-Forwarded-For`；不设置就越过该请求头。旧的 `TRUST_PROXY=1` 仍兼容，等价于只信任本机回环 |
+| `CODE_TTL_DAYS` | `90` | 识别码一次续期给多久（天） |
+| `CODE_RENEW_BEFORE_DAYS` | `30` | 剩余有效期不足这么多天时自动续期 |
+| `CODE_HARD_MAX_DAYS` | `365` | 从签发算起最多续到多久，到点必须手动续期 |
 
 ## 访问控制
 
@@ -37,9 +41,22 @@ node tools/config-server/server.mjs
 1. **管理页和后台接口要密码**：HTTP Basic 认证，启动时终端会打印密码（也可以自己用 `ADMIN_PASSWORD` 指定）。
    浏览器打开管理页会弹登录框。
 2. **下发接口必须带有效识别码**：`/rikkahub.json` 不带 `user` 或码不存在一律 401，不再返回基础配置。
-3. **识别码试错限流**：同一个 IP 一小时内错 20 次就封一小时，6 位码没法被枚举。
+3. **识别码试错限流**：同一个 IP 一小时内错 20 次就封一小时；另外还有一层**全局**失败预算
+   （每小时 1000 次，不分来源）。两层都只统计**无效尝试**——拿着有效码的正常用户不受任何计数影响，
+   既不会被别人刷爆限流连累（NAT 后面一个人输错就封全段），也不会因为自己偶尔输错一次就被挡住。
+   6 位码的取值空间是 900000（首位不能是 0），按全局预算算，枚举完至少要 900 小时（37 天）以上。
 
+限流按来源计数，来源地址必须由服务端决定，所以 `X-Forwarded-For` 取的是**最右侧**那个地址
+（最近一跳代理写入的），客户端在左边填什么都无效。前提是代理自己追加或覆盖这个头
+（Nginx 用 `$proxy_add_x_forwarded_for` 追加，或 `$remote_addr` 覆盖）。取最左侧的话，
+`X-Forwarded-For: 随便填, 真实地址` 就能让每个请求都算成一个新来源，限流直接失效。
+
+注意：限流只有在 `TRUSTED_PROXIES` 配置正确时才不会被绕过。放在反向代理后面时必须把代理地址填进去，
+否则所有人都算同一个 IP，一个人输错 20 次会连累所有人；反过来，不配代理却盲目相信
+`X-Forwarded-For`，限流就形同虚设——所以这里用的是地址白名单，而不是一个「是否信任代理」的开关。
 用户码泄露了怎么办：在管理页删掉该用户、重新生成一个，旧码立即失效。
+删掉的码会被记进 `revoked-codes.json` 永久作废，不会再被生成出来发给另一个人——
+否则留着旧码的人能拉到新同事的配置。
 
 ## 用法
 
@@ -47,6 +64,19 @@ node tools/config-server/server.mjs
 2. 在「用户」里给每个人生成一个 6 位识别码，填上他专属的 MCP 密钥
 3. 点「保存并下发」。保存即发布，服务端会把 `version` 自动加一
 4. 把识别码发给对应的人，他在 App 首次启动时填进去，就会拉到自己的配置
+
+识别码有有效期（默认 90 天一续，最多续到签发后 365 天）：客户端每次同步都会自动续期，
+用户无感知；管理页会显示每个码还剩几天，到点前点那个「续期」按钮即可。
+有效期约束的是「码泄漏后还能用多久」和「离职后遗留凭据的寿命」——它不防枚举，枚举由限流兜住。
+
+有效期依赖服务端时钟。机器时间往前跳、或者一批码集中到期时，在管理页点「全部续期」一次性重算
+（`POST /api/users/renew-all`），这是那种情况下唯一的救命手段。
+
+同一个识别码可以在多台设备上同时用——这是「好记」要付的代价。识别码是凭据，
+谁拿到谁就能拉到那份配置（含明文 API Key 和 MCP Token），发码时按人头发。
+
+**已经下发到手机里的凭据不会因为码过期而失效**——那是一份已经拷到本地的 API Key。
+泄漏之后正确的做法是在管理页删掉该用户并重新签发，等过期是没有用的。
 
 App 里的下发地址写死在 `REMOTE_CONFIG_ENDPOINT`，当前是 `https://setup.xins.live/rikkahub.json`，
 用内网穿透把本服务暴露到 `setup.xins.live` 上即可，穿透配置要带上 `/rikkahub.json` 这个路径。
@@ -60,6 +90,10 @@ App 里的下发地址写死在 `REMOTE_CONFIG_ENDPOINT`，当前是 `https://se
   "123456": {
     "name": "张三",
     "version": 1,
+    "codeIssuedAt": "2026-01-01T00:00:00.000Z",
+    "codeExpiresAt": "2026-04-01T00:00:00.000Z",
+    "lastUsedAt": "2026-02-01T10:00:00.000Z",
+    "lastIp": "192.168.1.20",
     "overrides": {
       "mcpServers": {
         "internal-search": {
@@ -71,9 +105,12 @@ App 里的下发地址写死在 `REMOTE_CONFIG_ENDPOINT`，当前是 `https://se
 }
 ```
 
+被管理员删掉的码记在同目录的 `revoked-codes.json` 里（最多留 500 个），以后不会再发出去。
+
 覆盖按条目粒度生效：只替换 `internal-search` 这个 MCP 服务的请求头，其余还是基础配置。
 
 客户端请求带识别码：`GET /rikkahub.json?user=123456`。
+响应里会带 `codeExpiresAt`（这个码什么时候到期）和 `X-Code-Expires-At` 响应头，App 拿它显示剩余天数。
 下发给该用户的版本号是 `基础版本 + 用户版本`，两者都单调递增，加起来也单调递增。
 
 客户端只在 `version` 变大时才应用配置，所以改完配置只要保存，客户端下次同步就能拿到。
@@ -89,8 +126,10 @@ App 里的下发地址写死在 `REMOTE_CONFIG_ENDPOINT`，当前是 `https://se
 | `GET` | `/api/users` | 用户列表和各自的覆盖配置 |
 | `PUT` | `/api/users` | 保存用户列表，用户改了自己的密钥后版本号加一 |
 | `POST` | `/api/users/generate` | 生成一个没用过的 6 位识别码 |
+| `POST` | `/api/users/renew` | 给指定用户续期（重新计算识别码有效期） |
+| `POST` | `/api/users/renew-all` | 给所有已到期或快到期的用户批量续期 |
 | `POST` | `/api/config/bump` | 只把版本号加一（手动改过 JSON 文件时用） |
-| `GET` | `/api/status` | 当前版本和条目数 |
+| `GET` | `/api/status` | 当前版本、条目数、过期人数、限流计数 |
 | `GET` | `/api/logs` | 最近请求记录 |
 
 ## 服务端校验
@@ -98,10 +137,15 @@ App 里的下发地址写死在 `REMOTE_CONFIG_ENDPOINT`，当前是 `https://se
 保存前会按客户端协议校验，出问题直接拒绝并列出原因：
 
 - `schemaVersion` 必须是 1
-- `key` 不能为空、同一类目下不能重复
+- `key` 不能为空、同一类目下不能重复，且只能包含字母、数字、下划线和连字符（前端用 `.` 拼表单路径，key 里不能有分隔符）
 - 提供商类型只能是 `openai` / `google` / `claude`，MCP 类型只能是 `sse` / `streamable_http`
+- MCP 的 `url` 必须以 `http://` 或 `https://` 开头
 - 助手的 `providerKey` / `modelKey` / `mcpServerKeys` 必须指向真实存在的条目
+- 用户覆盖了某个 MCP 的请求头时，该 MCP 必须勾「强制覆盖」，否则客户端会保留本地条目、覆盖不生效
 - 采样参数（温度、Top P 等）不在协议里，保存时会自动剔除
+
+`POST /api/config/bump` 和 `PUT /api/config` 走同一套校验：手改 JSON 文件写坏了，bump 会被拒绝而不是把坏配置推出去。
+磁盘上的配置文件语法损坏时，下发接口会退回上一份可用配置并记日志，而不是让整个服务 500。
 
 这样一份坏配置不会被下发到所有手机上。
 

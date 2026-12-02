@@ -584,6 +584,7 @@
       let config = { schemaVersion: 1, version: 0, providers: [], assistants: [], mcpServers: [] };
       // 用户列表：每位用户一份覆盖配置（主要是自己的 MCP 密钥）
       let users = [];
+      let revokedCodes = [];
       let view = "overview";
 
       const $ = (selector) => document.querySelector(selector);
@@ -832,6 +833,14 @@
         </div>`;
       }
 
+      function expiryLabel(user) {
+        if (!user.expiresAt) return '<span class="chip">未设有效期</span>';
+        const days = Math.ceil((new Date(user.expiresAt).getTime() - Date.now()) / 86400000);
+        if (days < 0) return '<span class="chip brand">已过期</span>';
+        if (days <= 14) return `<span class="chip brand">${days} 天后过期</span>`;
+        return `<span class="chip">${days} 天后过期</span>`;
+      }
+
       function userCard(user, index) {
         const path = `users.${index}`;
         const link = `${location.origin}/rikkahub.json?user=${user.code}`;
@@ -858,7 +867,9 @@
           <div class="card-head">
             <span class="user-code">${escape(user.code)}</span>
             <span class="title">${escape(user.name || "未命名用户")}</span>
+            ${expiryLabel(user)}
             <span class="spacer"></span>
+            <button class="btn small" data-renew="${escape(user.code)}">续期</button>
             <button class="btn small" data-copy="${escape(link)}">复制专属链接</button>
             <button class="btn small ghost danger" data-remove="users.${index}">删除</button>
           </div>
@@ -902,7 +913,11 @@
                     ? logs
                         .map(
                           (entry) =>
-                            `<div><b>${entry.time.slice(11, 19)}</b> ${escape(entry.method)} ${escape(entry.path)} → ${entry.status} <span>(${escape(entry.ip)})</span></div>`,
+                            `<div><b>${entry.time.slice(11, 19)}</b> ${
+                              entry.message
+                                ? escape(entry.message)
+                                : `${escape(entry.method)} ${escape(entry.path)} → ${entry.status} <span>(${escape(entry.ip)})</span>`
+                            }</div>`,
                         )
                         .join("")
                     : "暂无请求"
@@ -954,9 +969,32 @@
             config.assistants.map(assistantCard).join("") ||
             `<div class="empty"><b>还没有默认助手</b>助手会随配置一起下发到每个用户</div>`;
         } else if (view === "users") {
-          html =
-            users.map(userCard).join("") ||
-            `<div class="empty"><b>还没有用户</b>生成识别码后填上他的 MCP 密钥即可</div>`;
+          const expired = users.filter((user) => user.expired).length;
+          html = `
+            <div class="card">
+              <div class="card-head">
+                <span class="title">有效期</span>
+                <span class="spacer"></span>
+                <button class="btn small" data-renew-all>全部续期</button>
+              </div>
+              <div class="card-body">
+                <div class="sub-head">
+                  已过期 ${expired} 人 · 已作废的码 ${revokedCodes.length} 个
+                  ${
+                    revokedCodes.length
+                      ? `（${escape(revokedCodes.join("、"))}）`
+                      : ""
+                  }
+                </div>
+                <div class="sub-head">
+                  全部续期会重算所有已到期或快到期的码，时钟前跳或批量到期时用
+                </div>
+              </div>
+            </div>
+            ${
+              users.map(userCard).join("") ||
+              `<div class="empty"><b>还没有用户</b>生成识别码后填上他的 MCP 密钥即可</div>`
+            }`;
         }
         $("#content").innerHTML = html;
       }
@@ -970,7 +1008,9 @@
         config = await response.json();
         if (!config.defaults) config.defaults = {};
         const usersResponse = await fetch("/api/users");
-        users = (await usersResponse.json()).users ?? [];
+        const usersPayload = await usersResponse.json();
+        users = usersPayload.users ?? [];
+        revokedCodes = usersPayload.revokedCodes ?? [];
         render(logs);
       }
 
@@ -1186,6 +1226,32 @@
           return;
         }
 
+        if (button.dataset.renew) {
+          const response = await fetch("/api/users/renew", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ code: button.dataset.renew }),
+          });
+          const result = await response.json();
+          if (!response.ok) {
+            toast(result.error ?? "续期失败", "err");
+            return;
+          }
+          await load();
+          toast(`已续期至 ${result.codeExpiresAt.slice(0, 10)}`, "ok");
+          return;
+        }
+        if (button.dataset.renewAll !== undefined) {
+          const response = await fetch("/api/users/renew-all", { method: "POST" });
+          const result = await response.json();
+          if (!response.ok) {
+            toast(result.error ?? "续期失败", "err");
+            return;
+          }
+          await load();
+          toast(`已续期 ${result.renewed} 人`, "ok");
+          return;
+        }
         if (button.dataset.copy) {
           await navigator.clipboard.writeText(button.dataset.copy);
           toast("专属地址已复制");
