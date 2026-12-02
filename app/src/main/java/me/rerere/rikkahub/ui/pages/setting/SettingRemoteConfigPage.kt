@@ -232,8 +232,10 @@ fun SettingRemoteConfigPage() {
                                             "请联系管理员续期"
 
                                     else -> {
-                                        val days =
-                                            (expiresAt - System.currentTimeMillis()) / 86_400_000L
+                                        // 向上取整：剩 1 小时也是「还剩 1 天」，
+                                        // 向下取整会显示成 0 天，看着像已经到期了
+                                        val remaining = expiresAt - System.currentTimeMillis()
+                                        val days = (remaining + 86_400_000L - 1) / 86_400_000L
                                         "有效期至 ${timeFormatter.format(Instant.ofEpochMilli(expiresAt))}" +
                                             "，还剩约 $days 天"
                                     }

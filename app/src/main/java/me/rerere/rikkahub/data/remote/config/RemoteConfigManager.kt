@@ -93,8 +93,9 @@ class RemoteConfigManager(
                     remoteConfigManagedKeys = merged.managedKeys,
                 )
             }
-            // 有效期每次同步都会顺延，所以版本没变时也要更新
-            if (codeExpiresAt > 0) updated.copy(remoteConfigCodeExpiresAt = codeExpiresAt) else updated
+            // 有效期每次同步都会顺延，所以版本没变时也要更新。
+            // 后台没给就写 0（未知）：留着上一个用户的到期时间会误导人
+            updated.copy(remoteConfigCodeExpiresAt = codeExpiresAt)
         }
         val merged = mergedResult ?: return@withLock RemoteSyncResult.UpToDate
         Log.i(
