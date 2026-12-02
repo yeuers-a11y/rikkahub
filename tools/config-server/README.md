@@ -34,6 +34,21 @@ node tools/config-server/server.mjs
 | `CODE_RENEW_BEFORE_DAYS` | `30` | 剩余有效期不足这么多天时自动续期 |
 | `CODE_HARD_MAX_DAYS` | `365` | 从签发算起最多续到多久，到点必须手动续期 |
 
+## 常驻运行
+
+本机用 launchd 用户级作业常驻（`~/Library/LaunchAgents/local.rikkahub.config-server.plist`）：
+登录后自动启动，进程退出自动拉起。
+
+```bash
+launchctl print gui/$(id -u)/local.rikkahub.config-server     # 看状态
+launchctl kickstart -k gui/$(id -u)/local.rikkahub.config-server  # 改完代码重启
+```
+
+- 改了 plist 要走 `launchctl bootout` + `launchctl bootstrap gui/$(id -u) <plist>`，`kickstart` 不会重读配置
+- 日志只能放 `/tmp`：launchd 打不开外置卷（`/Volumes/...`）上的日志文件，作业会以 `EX_CONFIG`(78) 启动失败，
+  表现是 `last exit code = 78` 且端口没人监听。代价是重启后日志没了
+- 输出被重定向时不打印管理密码（日志是 644 的），密码在 600 的 `admin-password.txt` 里
+
 ## 访问控制
 
 配置里有 API Key，所以服务端有三层防护：
