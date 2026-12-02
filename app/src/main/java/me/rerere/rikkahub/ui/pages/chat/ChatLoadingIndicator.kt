@@ -268,51 +268,123 @@ private fun classifyServerToolKind(toolName: String): WorkingKind {
 private fun phrasesFor(kind: WorkingKind): List<String> = when (kind) {
     WorkingKind.UNDERSTANDING -> listOf(
         "正在理解你的问题",
-        "正在梳理关键信息",
-        "正在分析你的需求",
+        "正在细读你的需求",
+        "正在捕捉关键信息",
+        "正在拆解问题要点",
+        "正在梳理上下文脉络",
+        "正在明确你的核心诉求",
+        "正在为你规划解答路径",
+        "正在定位问题切入点",
+        "正在快速进入状态",
+        "正在整理思路起点",
     )
 
     WorkingKind.THINKING -> listOf(
         "正在理清思路",
         "正在仔细推敲细节",
-        "正在权衡最佳方案",
-        "正在整理回答框架",
+        "正在权衡最优方案",
+        "正在梳理回答框架",
         "正在反复核对逻辑",
+        "正在把复杂问题拆细",
+        "正在从不同角度审视",
+        "正在筛除干扰信息",
+        "正在打磨核心观点",
+        "正在串联前后关联",
+        "正在检查有没有遗漏",
+        "正在推演几种可能",
+        "正在提炼更有用的结论",
+        "正在斟酌更清晰的表达",
+        "正在校准判断依据",
+        "正在组织更有条理的层次",
+        "正在聚焦最关键的一环",
+        "正在为结论做最后确认",
     )
 
     WorkingKind.SEARCHING -> listOf(
         "正在搜集相关资料",
         "正在查阅最新信息",
         "正在比对检索结果",
+        "正在筛查可靠来源",
+        "正在翻找一手信息",
+        "正在交叉核验资料",
+        "正在补充背景信息",
+        "正在追踪最新进展",
+        "正在挑出高相关内容",
+        "正在过滤冗余结果",
+        "正在汇总多方说法",
+        "正在确认关键事实",
     )
 
     WorkingKind.FILES -> listOf(
-        "正在查阅处理文件",
+        "正在查阅相关文件",
         "正在整理文档内容",
+        "正在逐段核对资料",
+        "正在定位文件中的关键处",
+        "正在梳理文档结构",
+        "正在提取核心内容",
+        "正在比对上下文细节",
+        "正在仔细整理改动",
+        "正在核实文件内容",
+        "正在把材料归拢清楚",
     )
 
     WorkingKind.COMPUTING -> listOf(
         "正在分析计算中",
         "正在验证推算结果",
+        "正在运行核验流程",
+        "正在反复校对数据",
+        "正在逐步推导细节",
+        "正在检验边界情况",
+        "正在做定量分析",
+        "正在比对运算输出",
+        "正在确认结果准确性",
+        "正在复核关键指标",
     )
 
     WorkingKind.RECALLING -> listOf(
         "正在翻阅相关记录",
         "正在关联上下文信息",
+        "正在回顾之前的约定",
+        "正在检索过往线索",
+        "正在衔接历史脉络",
+        "正在找回相关背景",
+        "正在对照先前讨论",
+        "正在唤醒相关记忆",
+        "正在补齐前情提要",
+        "正在确认既有偏好",
     )
 
     WorkingKind.SCHEDULING -> listOf(
         "正在核对时间信息",
         "正在查看相关安排",
+        "正在确认日程空闲",
+        "正在梳理时间节点",
+        "正在对齐日程细节",
+        "正在检查时间冲突",
+        "正在整理待办排期",
+        "正在核实具体时刻",
     )
 
     WorkingKind.CHARTING -> listOf(
         "正在准备数据图表",
+        "正在梳理可视化维度",
+        "正在校验图表数据",
+        "正在调整呈现比例",
+        "正在让数据更直观",
+        "正在生成清晰图示",
     )
 
     WorkingKind.SKILL -> listOf(
         "正在调动专业能力",
         "正在协作处理任务",
+        "正在按流程稳步推进",
+        "正在调用专项方法",
+        "正在执行细分步骤",
+        "正在精细打磨处理过程",
+        "正在配合完成当前环节",
+        "正在衔接下一步动作",
+        "正在确保每一步到位",
+        "正在有序推进任务",
     )
 
     WorkingKind.TOOL_GENERIC -> listOf(
@@ -320,25 +392,68 @@ private fun phrasesFor(kind: WorkingKind): List<String> = when (kind) {
         "正在调用能力协作",
         "正在核对外部信息",
         "正在拉取所需数据",
+        "正在获取补充信息",
+        "正在协同处理请求",
+        "正在查证相关条目",
+        "正在同步最新数据",
+        "正在核验外部反馈",
+        "正在采集关键字段",
+        "正在对接信息来源",
+        "正在整理返回结果",
     )
 
     WorkingKind.SYNTHESIZING -> listOf(
         "正在汇总已获信息",
-        "正在整合要点",
+        "正在整合关键要点",
+        "正在把线索拼成完整答案",
+        "正在去粗取精，提炼重点",
+        "正在把结论理顺",
+        "正在统一前后口径",
+        "正在梳理最终呈现顺序",
+        "正在打包整理好结果",
+        "正在为回复做最后润色",
+        "准备就绪，即将呈现",
         "马上开始组织回复",
+        "最后收口中，马上就好",
     )
 
     WorkingKind.WAITING_USER -> listOf(
         "等待你的确认",
+        "需要你帮忙决定一下",
+        "等你确认后继续",
     )
 
     WorkingKind.WRITING -> listOf(
         "正在组织回复",
         "正在继续完善内容",
+        "正在逐句落笔",
+        "正在补充关键细节",
+        "正在顺畅展开说明",
+        "正在把要点写清楚",
+        "正在细化表达",
+        "正在收尾润色",
     )
 }
 
-private const val PHRASE_ROTATE_INTERVAL_MS = 3800L
+private val IdleSubtitles = listOf(
+    "正在认真处理",
+    "为你仔细把关中",
+    "正在全力准备中",
+    "耐心打磨更准确的回答",
+    "好答案值得多推敲一会",
+    "马上就好，请稍候",
+)
+
+private val StepProgressTails = listOf(
+    "正在衔接下一步",
+    "思路越来越清晰",
+    "正在深入核对",
+    "全力整理中",
+    "稳步推进中",
+    "马上接近终点",
+)
+
+private const val PHRASE_ROTATE_INTERVAL_MS = 3000L
 
 /**
  * 无外框、左对齐锚定的聊天加载指示器：
@@ -352,7 +467,8 @@ internal fun ChatLoadingIndicator(
     modifier: Modifier = Modifier,
 ) {
     val motionScheme = MaterialTheme.motionScheme
-    val phrases = remember(activity.kind) { phrasesFor(activity.kind) }
+    val phrases = remember(activity.kind) { phrasesFor(activity.kind).shuffled() }
+    val idleSubtitles = remember { IdleSubtitles.shuffled() }
     var phraseIndex by remember(activity.kind) { mutableIntStateOf(0) }
 
     // 长时间停留在同一阶段时平滑轮换提示语，减少等待枯燥感
@@ -369,8 +485,12 @@ internal fun ChatLoadingIndicator(
     val headline = activity.overrideStatus ?: phrases[phraseIndex % phrases.size]
     val subtitle = when {
         activity.kind == WorkingKind.WAITING_USER -> "请先处理上方卡片"
-        activity.completedSteps > 0 -> "已推进 ${activity.completedSteps} 步"
-        else -> "正在认真处理"
+        activity.completedSteps > 0 -> {
+            val tail = StepProgressTails[(activity.completedSteps - 1) % StepProgressTails.size]
+            "已推进 ${activity.completedSteps} 步 · $tail"
+        }
+
+        else -> idleSubtitles[(phraseIndex / 2) % idleSubtitles.size]
     }
 
     Row(
