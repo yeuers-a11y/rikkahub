@@ -202,7 +202,7 @@ function sanitize(config) {
       ...pick(provider, ["key", "locked", "type", "name", "enabled", "baseUrl", "apiKey"]),
       customHeaders: headers(provider.customHeaders),
       models: (provider.models ?? []).map((model) => ({
-        ...pick(model, ["key", "modelId", "displayName", "contextLength", "enabled"]),
+        ...pick(model, ["key", "modelId", "displayName", "enabled"]),
         abilities: (model.abilities ?? []).filter((ability) =>
           ["tool", "reasoning"].includes(ability),
         ),
@@ -230,7 +230,19 @@ function sanitize(config) {
       ...pick(mcp, ["key", "locked", "type", "name", "enabled", "url"]),
       headers: headers(mcp.headers),
     })),
+    defaults: sanitizeDefaults(config.defaults),
   };
+}
+
+function sanitizeDefaults(defaults) {
+  const result = {};
+  for (const slot of ["chatModel", "fastModel", "translateModel", "ocrModel"]) {
+    const ref = defaults?.[slot];
+    if (ref && ref.providerKey && ref.modelKey) {
+      result[slot] = { providerKey: ref.providerKey, modelKey: ref.modelKey };
+    }
+  }
+  return result;
 }
 
 /**
@@ -263,9 +275,6 @@ function validate(config) {
       const modelAt = `${at}.models[${modelIndex}]`;
       if (!model.key) errors.push(`${modelAt}.key 不能为空`);
       if (!model.modelId) errors.push(`${modelAt}.modelId 不能为空`);
-      if (!Number.isInteger(model.contextLength) || model.contextLength <= 0) {
-        errors.push(`${modelAt}.contextLength 必须是正整数`);
-      }
       for (const ability of model.abilities ?? []) {
         if (!["tool", "reasoning"].includes(ability)) {
           errors.push(`${modelAt}.abilities 只能是 tool / reasoning`);
@@ -330,7 +339,96 @@ function validate(config) {
     }
   }
 
+  // 默认模型槽位指向的提供商和模型必须存在
+  for (const [slot, ref] of Object.entries(config.defaults ?? {})) {
+    const provider = (config.providers ?? []).find((item) => item.key === ref?.providerKey);
+    if (!provider) {
+      errors.push(`defaults.${slot} 指向了不存在的提供商：${ref?.providerKey}`);
+      continue;
+    }
+    if (!(provider.models ?? []).some((model) => model.key === ref.modelKey)) {
+      errors.push(`defaults.${slot} 指向了 ${provider.key} 下不存在的模型：${ref.modelKey}`);
+    }
+  }
+
   return errors;
+}
+
+/**
+ * 探测一个 MCP 服务是否可用。
+ *
+ * streamable_http：发一个 MCP initialize，能拿到 JSON-RPC 结果就算通。
+ * sse：建立 SSE 连接，拿到 event-stream 响应头就算通。
+ */
+async function probeMcp({ type, url, headers }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  const headerMap = { Accept: "application/json, text/event-stream" };
+  for (const header of headers ?? []) {
+    if (header?.name) headerMap[header.name] = header.value ?? "";
+  }
+  try {
+    if (!url) return { ok: false, error: "没有填写地址" };
+    if (type === "sse") {
+      const response = await fetch(url, { headers: headerMap, signal: controller.signal });
+      const contentType = response.headers.get("content-type") ?? "";
+      if (!response.ok) {
+        return { ok: false, status: response.status, error: `HTTP ${response.status}` };
+      }
+      if (!contentType.includes("text/event-stream")) {
+        return { ok: false, status: response.status, error: `响应不是 SSE：${contentType || "未知类型"}` };
+      }
+      return { ok: true, status: response.status, detail: "SSE 连接已建立" };
+    }
+
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { ...headerMap, "Content-Type": "application/json" },
+      signal: controller.signal,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "rikkahub-config-server", version: "1.0.0" },
+        },
+      }),
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      return { ok: false, status: response.status, error: `HTTP ${response.status}：${text.slice(0, 200)}` };
+    }
+    // 响应可能是 JSON，也可能是 SSE 里的 data 行
+    const payload = text
+      .split("\n")
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trim())
+      .find(Boolean) ?? text;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      return { ok: false, status: response.status, error: `响应不是 JSON：${text.slice(0, 200)}` };
+    }
+    if (parsed?.error) {
+      return { ok: false, status: response.status, error: parsed.error.message ?? "MCP 返回错误" };
+    }
+    const server = parsed?.result?.serverInfo;
+    return {
+      ok: true,
+      status: response.status,
+      detail: server ? `${server.name ?? "MCP"} ${server.version ?? ""}`.trim() : "initialize 成功",
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      error: error.name === "AbortError" ? "连接超时" : error.message,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function sendJson(res, status, body) {
@@ -452,6 +550,19 @@ const server = http.createServer(async (req, res) => {
         mcpServers: config.mcpServers.length,
         endpoint: "/rikkahub.json",
       });
+    } else if (req.method === "POST" && url.pathname === "/api/mcp/test") {
+      const body = await readBody(req);
+      let parsed;
+      try {
+        parsed = JSON.parse(body);
+      } catch (error) {
+        status = 400;
+        sendJson(res, 400, { error: `JSON 解析失败：${error.message}` });
+        return;
+      }
+      const result = await probeMcp(parsed ?? {});
+      status = result.ok ? 200 : 502;
+      sendJson(res, status, result);
     } else if (req.method === "GET" && url.pathname === "/api/users") {
       const users = await readUsers();
       const base = await readConfig();

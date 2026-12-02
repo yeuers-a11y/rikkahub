@@ -1,11 +1,14 @@
 package me.rerere.rikkahub.data.remote.config
 
+import me.rerere.ai.provider.ClaudePromptCacheTtl
 import me.rerere.ai.provider.CustomHeader
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
+import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.data.ai.mcp.McpCommonOptions
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
+import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANTS
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
 import kotlin.uuid.Uuid
@@ -35,6 +38,9 @@ data class RemoteMergeResult(
  *
  * 纯函数，不碰存储，方便单测。
  */
+/** 下发的模型统一按这个上下文长度处理 */
+private const val REMOTE_MODEL_CONTEXT_LENGTH = 200_000
+
 object RemoteConfigMerger {
 
     fun merge(settings: Settings, config: RemoteConfig): RemoteMergeResult {
@@ -87,8 +93,15 @@ object RemoteConfigMerger {
         }
 
         // ---- 助手 ----
-        // 助手引用的提供商/模型/MCP 只能来自远程配置声明的那几项，本地自己加的不算
-        val assistants = config.assistants.fold(settings.assistants) { acc, remote ->
+        // 助手引用的提供商/模型/MCP 只能来自远程配置声明的那几项，本地自己加的不算。
+        // 下发了助手就把内置的默认助手去掉：自维护版本只用公司下发的那套，留着内置的只会多出几个空助手
+        val baseAssistants = if (config.assistants.isNotEmpty()) {
+            val builtInIds = DEFAULT_ASSISTANTS.mapTo(HashSet()) { it.id }
+            settings.assistants.filterNot { it.id in builtInIds }
+        } else {
+            settings.assistants
+        }
+        val assistants = config.assistants.fold(baseAssistants) { acc, remote ->
             val id = RemoteConfigIds.of(remote.key)
             val local = acc.firstOrNull { it.id == id }
             when {
@@ -108,11 +121,19 @@ object RemoteConfigMerger {
             }
         }
 
+        // 默认模型槽位：只认配置里声明过的提供商和模型，解析不出来就保留本地原来的
+        fun resolveModel(ref: RemoteModelRef?): Uuid? =
+            ref?.let { resolveModelId(it.providerKey, it.modelKey, config) }
+
         return RemoteMergeResult(
             settings = settings.copy(
                 providers = providers,
                 mcpServers = mcpServers,
                 assistants = assistants,
+                chatModelId = resolveModel(config.defaults.chatModel) ?: settings.chatModelId,
+                fastModelId = resolveModel(config.defaults.fastModel) ?: settings.fastModelId,
+                translateModeId = resolveModel(config.defaults.translateModel) ?: settings.translateModeId,
+                ocrModelId = resolveModel(config.defaults.ocrModel) ?: settings.ocrModelId,
             ),
             managedKeys = managedKeys,
             addedProviders = addedProviders,
@@ -155,6 +176,9 @@ object RemoteConfigMerger {
                 customHeaders = headerList,
                 apiKey = apiKey,
                 baseUrl = baseUrl,
+                // 下发的 Claude 提供商默认开启提示缓存，时长 5 分钟
+                promptCaching = true,
+                promptCacheTtl = ClaudePromptCacheTtl.FIVE_MINUTES,
             )
         }
     }
@@ -163,6 +187,9 @@ object RemoteConfigMerger {
         id = RemoteConfigIds.modelOf(providerKey, key),
         modelId = modelId,
         displayName = displayName.ifBlank { modelId },
+        // 下发的模型统一按 200k 上下文、支持图片输入处理
+        contextLength = REMOTE_MODEL_CONTEXT_LENGTH,
+        inputModalities = listOf(Modality.TEXT, Modality.IMAGE),
         abilities = abilities.map {
             when (it) {
                 RemoteModelAbility.TOOL -> ModelAbility.TOOL

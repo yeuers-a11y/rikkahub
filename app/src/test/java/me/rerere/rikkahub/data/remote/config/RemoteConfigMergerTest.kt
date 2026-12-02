@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.remote.config
 
 import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.ClaudePromptCacheTtl
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.datastore.Settings
@@ -226,5 +227,19 @@ class RemoteConfigMergerTest {
         assertNotNull(result.settings.providers.firstOrNull { it.id == RemoteConfigIds.of("mine") })
         assertNotNull(result.settings.assistants.firstOrNull { it.id == RemoteConfigIds.of("my-assistant") })
         assertEquals(1, result.addedProviders)
+    }
+
+    @Test
+    fun `下发的 Claude 提供商默认开启提示缓存且时长为五分钟`() {
+        val provider = remoteProvider("gateway").copy(type = RemoteProviderType.CLAUDE)
+        val result = RemoteConfigMerger.merge(
+            Settings(),
+            RemoteConfig(version = 1, providers = listOf(provider))
+        )
+
+        val claude = result.settings.providers.first { it.id == RemoteConfigIds.of("gateway") }
+            as ProviderSetting.Claude
+        assertTrue(claude.promptCaching)
+        assertEquals(ClaudePromptCacheTtl.FIVE_MINUTES, claude.promptCacheTtl)
     }
 }

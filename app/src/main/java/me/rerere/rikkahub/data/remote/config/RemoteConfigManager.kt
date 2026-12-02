@@ -52,11 +52,16 @@ class RemoteConfigManager(
      * 拉取并应用远程配置。
      *
      * @param force 版本没变也重新应用一次（用户在界面上点了「立即同步」时用）
+     * @param userCodeOverride 用这个识别码同步，不读设置里的。引导页刚输入完码就用它，
+     *        省得等设置写完再读一遍
      */
-    suspend fun sync(force: Boolean = false): RemoteSyncResult {
+    suspend fun sync(
+        force: Boolean = false,
+        userCodeOverride: String? = null,
+    ): RemoteSyncResult {
         val settings = settingsStore.awaitLoaded()
         if (!settings.remoteConfigEnabled) return RemoteSyncResult.NotConfigured
-        val userCode = settings.remoteConfigUserCode.trim()
+        val userCode = (userCodeOverride ?: settings.remoteConfigUserCode).trim()
         if (userCode.isEmpty()) return RemoteSyncResult.Failed("还没有填写用户识别码")
 
         val config = fetchRemoteConfig(httpClient, json, buildEndpoint(userCode))

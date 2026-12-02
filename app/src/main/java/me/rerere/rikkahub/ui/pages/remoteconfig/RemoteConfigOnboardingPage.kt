@@ -89,11 +89,15 @@ fun RemoteConfigOnboardingPage(modifier: Modifier = Modifier) {
                     if (syncing || code.length < 6) return@Button
                     syncing = true
                     scope.launch {
-                        settingsStore.update { it.copy(remoteConfigUserCode = code) }
-                        val result = remoteConfigSync.syncNow()
+                        // 先拿这个码同步，成功才写进设置：写早了引导页会立刻消失，
+                        // 同步失败的提示用户根本看不到
+                        val result = remoteConfigSync.syncNow(userCodeOverride = code)
+                        if (result is RemoteSyncResult.Success || result is RemoteSyncResult.UpToDate) {
+                            settingsStore.update { it.copy(remoteConfigUserCode = code) }
+                        }
                         syncing = false
                         message = when (result) {
-                            is RemoteSyncResult.Success -> "配置已下发"
+                            is RemoteSyncResult.Success -> "配置已下发，正在进入应用"
                             is RemoteSyncResult.Failed -> "同步失败：${result.reason}"
                             RemoteSyncResult.UpToDate -> "配置已是最新"
                             RemoteSyncResult.NotConfigured -> "还没有开启配置下发"

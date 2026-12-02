@@ -88,7 +88,6 @@ https://setup.xins.live/rikkahub.json
       "key": "glm-4.6",
       "modelId": "glm-4.6",
       "displayName": "GLM 4.6",
-      "contextLength": 200000,
       "abilities": ["tool", "reasoning"]
     }
   ]
@@ -98,6 +97,7 @@ https://setup.xins.live/rikkahub.json
 - `type`：`openai` / `google` / `claude`。绑定账号登录的提供商（ChatGPT、Grok）没法靠下发配置获得凭据，不支持
 - `models[].key` 在同一个提供商内唯一，助手用它引用模型
 - `models[].abilities`：`tool` / `reasoning`
+- 上下文长度和输入模态不用配：下发的模型统一按 **200k 上下文、支持图片输入** 处理
 - `apiKey` 会明文发到设备上，配置地址必须走 HTTPS
 
 ### mcpServers

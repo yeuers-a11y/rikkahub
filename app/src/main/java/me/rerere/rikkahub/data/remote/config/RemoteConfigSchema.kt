@@ -30,6 +30,24 @@ data class RemoteConfig(
     val providers: List<RemoteProvider> = emptyList(),
     val assistants: List<RemoteAssistant> = emptyList(),
     val mcpServers: List<RemoteMcpServer> = emptyList(),
+    // 设置页「默认模型和提示词」里那几个槽位默认用哪个模型
+    val defaults: RemoteDefaults = RemoteDefaults(),
+)
+
+/** 默认模型槽位，不填就保留用户原来的选择 */
+@Serializable
+data class RemoteDefaults(
+    val chatModel: RemoteModelRef? = null,
+    val fastModel: RemoteModelRef? = null,
+    val translateModel: RemoteModelRef? = null,
+    val ocrModel: RemoteModelRef? = null,
+)
+
+/** 指向某个提供商下的某个模型 */
+@Serializable
+data class RemoteModelRef(
+    val providerKey: String,
+    val modelKey: String,
 )
 
 /** 提供商类型，只支持用 API Key 鉴权的三类，OAuth 账号类没法靠下发配置获得凭据 */
@@ -58,12 +76,17 @@ data class RemoteProvider(
     val models: List<RemoteModel> = emptyList(),
 )
 
+/**
+ * 模型。
+ *
+ * 上下文长度和输入模态不下发：统一按应用默认值处理（200k 上下文、支持图片输入），
+ * 后台少配一项，也不会因为某个模型写错数字导致长对话被截断。
+ */
 @Serializable
 data class RemoteModel(
     val key: String,
     val modelId: String,
     val displayName: String = "",
-    val contextLength: Int = 1_000_000,
     val enabled: Boolean = true,
     val abilities: List<RemoteModelAbility> = emptyList(),
 )

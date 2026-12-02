@@ -21,6 +21,7 @@ import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -65,6 +66,7 @@ fun SettingRemoteConfigPage() {
     }
     var syncing by remember { mutableStateOf(false) }
 
+
     fun syncNow() {
         if (syncing) return
         syncing = true
@@ -84,6 +86,14 @@ fun SettingRemoteConfigPage() {
                 RemoteSyncResult.NotConfigured -> "请先开启开关并填写用户识别码"
             }
             toaster.show(message)
+        }
+    }
+
+    // 填满 6 位就自动同步一次，省得用户还要再点「立即同步」
+    LaunchedEffect(userCodeText) {
+        if (userCodeText.length == 6 && userCodeText != settings.remoteConfigUserCode) {
+            kotlinx.coroutines.delay(500)
+            syncNow()
         }
     }
 

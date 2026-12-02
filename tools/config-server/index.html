@@ -547,6 +547,7 @@
         <nav class="nav" id="nav">
           <button data-view="overview">概览</button>
           <button data-view="providers">AI 提供商 <span class="count" id="n-providers">0</span></button>
+          <button data-view="defaults">默认模型</button>
           <button data-view="mcp">MCP 服务 <span class="count" id="n-mcp">0</span></button>
           <button data-view="assistants">默认助手 <span class="count" id="n-assistants">0</span></button>
           <button data-view="users">用户 <span class="count" id="n-users">0</span></button>
@@ -683,7 +684,6 @@
                 ${textField("标识", `${path}.models.${modelIndex}.key`, model.key)}
                 ${textField("模型 ID", `${path}.models.${modelIndex}.modelId`, model.modelId, "如 glm-4.6")}
                 ${textField("显示名", `${path}.models.${modelIndex}.displayName`, model.displayName)}
-                ${numberField("上下文长度", `${path}.models.${modelIndex}.contextLength`, model.contextLength)}
                 <button class="btn small ghost danger" data-remove="${path}.models.${modelIndex}">移除</button>
               </div>
               <div class="switches">
@@ -731,6 +731,7 @@
             <span class="chip">${escape(mcp.type || "streamable_http")}</span>
             ${mcp.locked ? '<span class="chip brand">强制覆盖</span>' : ""}
             <span class="spacer"></span>
+            <button class="btn small" data-test-mcp="${index}">测试连接</button>
             <button class="btn small ghost danger" data-remove="mcpServers.${index}">删除</button>
           </div>
           <div class="card-body">
@@ -745,6 +746,39 @@
               ${switchField("强制覆盖本地同名配置", `${path}.locked`, mcp.locked)}
             </div>
             ${headersEditor(`${path}.headers`, mcp.headers)}
+          </div>
+        </div>`;
+      }
+
+      function modelSelect(label, path, ref) {
+        const current = ref ? `${ref.providerKey}/${ref.modelKey}` : "";
+        const options = ["<option value=\"\">（保留用户原来的选择）</option>"];
+        for (const provider of config.providers) {
+          for (const model of provider.models ?? []) {
+            const value = `${provider.key}/${model.key}`;
+            const text = `${provider.name || provider.key} / ${model.displayName || model.modelId}`;
+            options.push(
+              `<option value="${escape(value)}"${value === current ? " selected" : ""}>${escape(text)}</option>`,
+            );
+          }
+        }
+        return `<label class="field"><span>${label}</span><select data-path="${path}" data-ref="true">${options.join("")}</select></label>`;
+      }
+
+      function defaultsCard() {
+        const defaults = config.defaults ?? {};
+        return `<div class="card">
+          <div class="card-head"><span class="title">默认模型</span><span class="chip">下发到设置页</span></div>
+          <div class="card-body">
+            <div class="grid">
+              ${modelSelect("默认模型", "defaults.chatModel", defaults.chatModel)}
+              ${modelSelect("快速模型", "defaults.fastModel", defaults.fastModel)}
+              ${modelSelect("翻译模型", "defaults.translateModel", defaults.translateModel)}
+              ${modelSelect("OCR 模型", "defaults.ocrModel", defaults.ocrModel)}
+            </div>
+            <div class="divider">
+              <div class="sub-head">留空的槽位保留用户原来的选择。助手的系统提示词在「默认助手」里配。</div>
+            </div>
           </div>
         </div>`;
       }
@@ -838,6 +872,7 @@
       const VIEWS = {
         overview: { title: "概览", desc: "配置当前状态与下发情况" },
         providers: { title: "AI 提供商", desc: "公司统一的模型接口与可用模型", add: ["provider", "+ 添加提供商"] },
+        defaults: { title: "默认模型", desc: "设置页「默认模型和提示词」里各槽位的模型" },
         mcp: { title: "MCP 服务", desc: "所有用户默认接入的 MCP 服务", add: ["mcp", "+ 添加 MCP 服务"] },
         assistants: { title: "默认助手", desc: "下发给所有用户的默认助手", add: ["assistant", "+ 添加助手"] },
         users: { title: "用户", desc: "按用户隔离 MCP 密钥等专属配置", add: ["user", "+ 生成识别码"] },
@@ -903,6 +938,8 @@
           html =
             config.providers.map(providerCard).join("") ||
             `<div class="empty"><b>还没有 AI 提供商</b>用右下角的按钮添加第一个</div>`;
+        } else if (view === "defaults") {
+          html = defaultsCard();
         } else if (view === "mcp") {
           html =
             config.mcpServers.map(mcpCard).join("") ||
@@ -926,6 +963,7 @@
           throw new Error("unauthorized");
         }
         config = await response.json();
+        if (!config.defaults) config.defaults = {};
         const usersResponse = await fetch("/api/users");
         users = (await usersResponse.json()).users ?? [];
         render(logs);
@@ -985,7 +1023,10 @@
         else if (target.tagName === "SELECT") value = target.value === "" ? null : target.value;
         else value = target.value;
 
-        if (target.dataset.value) {
+        if (target.dataset.ref) {
+          const value = target.value;
+          setPath(target.dataset.path, value ? { providerKey: value.split("/")[0], modelKey: value.split("/")[1] } : null);
+        } else if (target.dataset.value) {
           // 多选（MCP 服务列表）
           const list = setPathTarget(target.dataset.path);
           const key = target.dataset.value;
@@ -1084,7 +1125,6 @@
             key: "model",
             modelId: "",
             displayName: "",
-            contextLength: 1000000,
             enabled: true,
             abilities: [],
           });
@@ -1100,6 +1140,32 @@
           render(logs);
           return;
         }
+        if (button.dataset.testMcp !== undefined) {
+          const mcp = config.mcpServers[Number(button.dataset.testMcp)];
+          button.disabled = true;
+          const original = button.textContent;
+          button.textContent = "测试中…";
+          try {
+            const response = await fetch("/api/mcp/test", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ type: mcp.type, url: mcp.url, headers: mcp.headers ?? [] }),
+            });
+            const result = await response.json();
+            if (result.ok) {
+              toast(`连接成功：${result.detail ?? "OK"}`, "ok");
+            } else {
+              toast(`连接失败：${result.error ?? "未知错误"}`, "err");
+            }
+          } catch (error) {
+            toast(`测试失败：${error.message}`, "err");
+          } finally {
+            button.disabled = false;
+            button.textContent = original;
+          }
+          return;
+        }
+
         if (button.dataset.copy) {
           await navigator.clipboard.writeText(button.dataset.copy);
           toast("专属地址已复制");

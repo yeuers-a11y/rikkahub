@@ -21,7 +21,6 @@
           "key": "glm-4.6",
           "modelId": "glm-4.6",
           "displayName": "GLM 4.6",
-          "contextLength": 200000,
           "abilities": [
             "tool",
             "reasoning"

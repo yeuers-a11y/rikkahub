@@ -191,7 +191,8 @@ sealed class ProviderSetting {
         @Transient override val shortDescription: @Composable (() -> Unit) = {},
         override var apiKey: String = "",
         override var baseUrl: String = "https://api.anthropic.com/v1",
-        var promptCaching: Boolean = false,
+        // 默认开启提示缓存，缓存时长 5 分钟
+        var promptCaching: Boolean = true,
         var promptCacheTtl: ClaudePromptCacheTtl = ClaudePromptCacheTtl.FIVE_MINUTES,
     ) : ApiKey() {
         override fun withQuotaQuery(query: QuotaQuery): ApiKey = copy(quotaQuery = query)

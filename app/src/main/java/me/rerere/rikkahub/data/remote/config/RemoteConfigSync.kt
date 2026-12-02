@@ -36,8 +36,11 @@ class RemoteConfigSync(
     }
 
     /** 手动同步：忽略间隔限制 */
-    suspend fun syncNow(force: Boolean = true): RemoteSyncResult {
-        val result = manager.sync(force)
+    suspend fun syncNow(
+        force: Boolean = true,
+        userCodeOverride: String? = null,
+    ): RemoteSyncResult {
+        val result = manager.sync(force, userCodeOverride)
         logResult(result, forced = true)
         return result
     }
