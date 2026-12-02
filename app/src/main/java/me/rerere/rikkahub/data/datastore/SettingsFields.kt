@@ -2,8 +2,12 @@ package me.rerere.rikkahub.data.datastore
 
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.Preferences
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.decodeFromJsonElement
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.rikkahub.utils.JsonInstant
+import me.rerere.search.SearchServiceOptions
 import kotlin.reflect.KProperty1
 import kotlin.uuid.Uuid
 
@@ -76,6 +80,29 @@ private fun reasoningLevel(
     decode = { name -> ReasoningLevel.entries.find { it.name == name } ?: ReasoningLevel.AUTO },
 )
 
+/** 存搜索服务列表；兼容老版本遗留的已移除子类（如 bing_local），逐项解码并跳过无法识别的条目。 */
+private fun searchServicesField(
+    key: Preferences.Key<String>,
+    property: KProperty1<Settings, List<SearchServiceOptions>>,
+    set: Settings.(List<SearchServiceOptions>) -> Settings,
+) = SettingsField(
+    key,
+    property,
+    set,
+    encode = { JsonInstant.encodeToString(it) },
+    decode = { raw ->
+        val array = JsonInstant.parseToJsonElement(raw) as? JsonArray
+            ?: throw SerializationException("search_services is not a JSON array")
+        array.mapNotNull { element ->
+            try {
+                JsonInstant.decodeFromJsonElement<SearchServiceOptions>(element)
+            } catch (_: SerializationException) {
+                null
+            }
+        }
+    },
+)
+
 internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
     listOf(
         // UI设置
@@ -129,7 +156,7 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
         json(ASSISTANT_TAGS, Settings::assistantTags) { copy(assistantTags = it) },
 
         // 搜索
-        json(SEARCH_SERVICES, Settings::searchServices) { copy(searchServices = it) },
+        searchServicesField(SEARCH_SERVICES, Settings::searchServices) { copy(searchServices = it) },
         json(SEARCH_COMMON, Settings::searchCommonOptions) { copy(searchCommonOptions = it) },
         plain(SEARCH_SELECTED, Settings::searchServiceSelected) { copy(searchServiceSelected = it) },
 

@@ -280,12 +280,14 @@ private fun McpBasicSettingsTab(
                 expanded = expanded,
                 colors = CustomColors.floatingToolbarColors,
                 leadingContent = {
-                    IconButton(
-                        onClick = {
-                            showDeleteDialog = true
-                        },
-                    ) {
-                        Icon(HugeIcons.Delete01, stringResource(R.string.delete))
+                    if (!managed) {
+                        IconButton(
+                            onClick = {
+                                showDeleteDialog = true
+                            },
+                        ) {
+                            Icon(HugeIcons.Delete01, stringResource(R.string.delete))
+                        }
                     }
                 },
             ) {

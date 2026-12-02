@@ -57,7 +57,6 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
-import androidx.compose.ui.util.fastAll
 import androidx.compose.ui.util.fastForEach
 import androidx.compose.ui.util.fastForEachIndexed
 import kotlinx.coroutines.FlowPreview
@@ -293,8 +292,6 @@ fun ChatMessage(
         )
     }
 }
-
-// 思考链折叠时默认保留的尾部步骤数
 
 @OptIn(FlowPreview::class)
 @Composable

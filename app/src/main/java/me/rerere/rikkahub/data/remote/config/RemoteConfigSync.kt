@@ -7,6 +7,7 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import kotlinx.coroutines.launch
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "RemoteConfigSync"
 
@@ -24,8 +25,12 @@ class RemoteConfigSync(
     private val manager: RemoteConfigManager,
     private val scope: AppScope,
 ) {
+    private val started = AtomicBoolean(false)
+
     fun start() {
-        scope.launch { syncIfDue() }
+        if (!started.compareAndSet(false, true)) return
+        // ProcessLifecycleOwner 在应用已处于前台时会立即回调一次 ON_START，
+        // 既覆盖冷启动又覆盖后续回前台，无需再额外 launch 导致重复请求
         ProcessLifecycleOwner.get().lifecycle.addObserver(
             LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_START) {

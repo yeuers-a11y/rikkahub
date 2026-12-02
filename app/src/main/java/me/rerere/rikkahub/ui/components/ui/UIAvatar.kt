@@ -99,6 +99,7 @@ fun UIAvatar(
     modifier: Modifier = Modifier,
     loading: Boolean = false,
     shape: Shape = rememberAvatarShape(loading),
+    defaultAvatar: Avatar = Avatar.Dummy,
     onUpdate: ((Avatar) -> Unit)? = null,
     onClick: (() -> Unit)? = null
 ) {
@@ -252,9 +253,7 @@ fun UIAvatar(
                         onClick = {
                             showPickOption = false
                             // 助手头像重置回内置默认图，其它场景回到程序化头像
-                            onUpdate?.invoke(
-                                if (value is Avatar.Builtin) Avatar.Builtin else Avatar.Dummy
-                            )
+                            onUpdate?.invoke(defaultAvatar)
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {

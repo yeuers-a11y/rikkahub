@@ -817,7 +817,7 @@
             <div class="switches">
               ${switchField("强制覆盖本地同名配置", `${path}.locked`, assistant.locked)}
               ${switchField("允许会话级系统提示词", `${path}.allowConversationSystemPrompt`, assistant.allowConversationSystemPrompt)}
-              ${switchField("开启内置网页搜索", `${path}.enableWebSearch`, assistant.enableWebSearch)}
+              ${switchField("开启内置网页搜索", `${path}.enableWebSearch`, assistant.enableWebSearch !== false)}
               ${switchField("流式输出", `${path}.streamOutput`, assistant.streamOutput !== false)}
             </div>
             <div class="divider">
@@ -1025,8 +1025,12 @@
         else value = target.value;
 
         if (target.dataset.ref) {
-          const value = target.value;
-          setPath(target.dataset.path, value ? { providerKey: value.split("/")[0], modelKey: value.split("/")[1] } : null);
+          const raw = target.value;
+          const slash = raw.indexOf("/");
+          setPath(
+            target.dataset.path,
+            slash > 0 ? { providerKey: raw.slice(0, slash), modelKey: raw.slice(slash + 1) } : null,
+          );
         } else if (target.dataset.value) {
           // 多选（MCP 服务列表）
           const list = setPathTarget(target.dataset.path);
@@ -1036,6 +1040,16 @@
           if (!target.checked && index >= 0) list.splice(index, 1);
         } else {
           setPath(target.dataset.path, value);
+          // 切换助手的提供商时同步重置不匹配的模型并重绘模型下拉框
+          if (view === "assistants" && target.dataset.path.endsWith(".providerKey")) {
+            const assistantIndex = Number(target.dataset.path.split(".")[1]);
+            const assistant = config.assistants[assistantIndex];
+            const provider = config.providers.find((item) => item.key === assistant?.providerKey);
+            if (assistant && !(provider?.models ?? []).some((model) => model.key === assistant.modelKey)) {
+              assistant.modelKey = null;
+            }
+            render(logs);
+          }
         }
         if (view === "overview") render(logs);
       });
@@ -1123,7 +1137,7 @@
         }
         if (button.dataset.addModel !== undefined) {
           config.providers[Number(button.dataset.addModel)].models.push({
-            key: "model",
+            key: `model-${Date.now() % 100000}`,
             modelId: "",
             displayName: "",
             enabled: true,

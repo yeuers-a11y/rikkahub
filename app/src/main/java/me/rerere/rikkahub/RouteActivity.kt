@@ -223,15 +223,27 @@ class RouteActivity : ComponentActivity() {
             }
         }
         // 首帧绘制完成时打点，和 Application 的耗时一起看冷启动卡在哪一段
-        window.decorView.viewTreeObserver.addOnDrawListener(
-            object : ViewTreeObserver.OnDrawListener {
-                override fun onDraw() {
-                    StartupTrace.mark("首帧")
-                    StartupTrace.dump()
-                    window.decorView.viewTreeObserver.removeOnDrawListener(this)
+        if (BuildConfig.DEBUG && savedInstanceState == null) {
+            val decorView = window.decorView
+            decorView.viewTreeObserver.addOnDrawListener(
+                object : ViewTreeObserver.OnDrawListener {
+                    private var reported = false
+
+                    override fun onDraw() {
+                        if (reported) return
+                        reported = true
+                        StartupTrace.mark("首帧")
+                        StartupTrace.dump()
+                        // onDraw 回调中不能同步移除 OnDrawListener（Android O+ 会抛 IllegalStateException）
+                        decorView.post {
+                            if (decorView.viewTreeObserver.isAlive) {
+                                decorView.viewTreeObserver.removeOnDrawListener(this)
+                            }
+                        }
+                    }
                 }
-            }
-        )
+            )
+        }
     }
 
     private fun disableNavigationBarContrast() {

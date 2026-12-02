@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
@@ -30,7 +31,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Refresh
@@ -66,12 +69,11 @@ fun SettingRemoteConfigPage() {
     }
     var syncing by remember { mutableStateOf(false) }
 
-
-    fun syncNow() {
+    fun syncNow(codeOverride: String? = null) {
         if (syncing) return
         syncing = true
         scope.launch {
-            val result = remoteConfigSync.syncNow()
+            val result = remoteConfigSync.syncNow(userCodeOverride = codeOverride ?: userCodeText)
             syncing = false
             val message = when (result) {
                 is RemoteSyncResult.Success -> {
@@ -89,11 +91,15 @@ fun SettingRemoteConfigPage() {
         }
     }
 
-    // 填满 6 位就自动同步一次，省得用户还要再点「立即同步」
-    LaunchedEffect(userCodeText) {
-        if (userCodeText.length == 6 && userCodeText != settings.remoteConfigUserCode) {
-            kotlinx.coroutines.delay(500)
-            syncNow()
+    // 填满 6 位且与上次同步的识别码不同时自动同步一次，省得用户还要再点「立即同步」
+    LaunchedEffect(userCodeText, settings.remoteConfigEnabled) {
+        if (
+            settings.remoteConfigEnabled &&
+            userCodeText.length == 6 &&
+            userCodeText != settings.remoteConfigLastUserCode
+        ) {
+            delay(500)
+            syncNow(userCodeText)
         }
     }
 
@@ -176,6 +182,7 @@ fun SettingRemoteConfigPage() {
                                     }
                                 },
                                 singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                 modifier = Modifier.width(160.dp),
                                 shape = CircleShape,
                                 colors = TextFieldDefaults.colors(

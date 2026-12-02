@@ -107,6 +107,22 @@ class SettingsFieldsTest {
         assertEquals("changed", preferences[SettingsStore.THEME_ID])
         assertEquals("on disk", preferences[SettingsStore.TITLE_PROMPT])
     }
+
+    @Test
+    fun `removed bing_local search service is skipped safely on upgrade`() {
+        val preferences = mutablePreferencesOf(
+            SettingsStore.SEARCH_SERVICES to """
+                [
+                  {"type":"bing_local","id":"00000000-0000-0000-0000-000000000001"},
+                  {"type":"exa","id":"00000000-0000-0000-0000-000000000021","apiKey":"k"}
+                ]
+            """.trimIndent(),
+        )
+
+        val services = preferences.toSettings().searchServices
+        assertEquals(1, services.size)
+        assertEquals(id(21), services.single().id)
+    }
 }
 
 private fun id(n: Int) = Uuid.parse("00000000-0000-0000-0000-%012d".format(n))

@@ -1,6 +1,5 @@
 package me.rerere.rikkahub.data.remote.config
 
-import kotlinx.serialization.json.Json
 import me.rerere.rikkahub.utils.JsonInstant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue

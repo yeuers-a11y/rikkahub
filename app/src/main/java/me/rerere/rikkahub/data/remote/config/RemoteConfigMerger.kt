@@ -147,7 +147,7 @@ object RemoteConfigMerger {
     private fun RemoteProvider.toProviderSetting(): ProviderSetting {
         val id = RemoteConfigIds.of(key)
         val headerList = customHeaders.map { CustomHeader(it.name, it.value) }
-        val modelList = models.map { it.toModel(key) }
+        val modelList = models.filter { it.enabled }.map { it.toModel(key) }
         return when (type) {
             RemoteProviderType.OPENAI -> ProviderSetting.OpenAI(
                 id = id,
@@ -263,7 +263,7 @@ object RemoteConfigMerger {
     ): Uuid? {
         if (providerKey == null || modelKey == null) return null
         val provider = config.providers.firstOrNull { it.key == providerKey } ?: return null
-        if (provider.models.none { it.key == modelKey }) return null
+        if (provider.models.none { it.key == modelKey && it.enabled }) return null
         return RemoteConfigIds.modelOf(providerKey, modelKey)
     }
 }

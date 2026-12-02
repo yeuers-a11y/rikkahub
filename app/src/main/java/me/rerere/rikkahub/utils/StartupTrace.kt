@@ -16,12 +16,15 @@ object StartupTrace {
 
     private val marks = mutableListOf<Pair<String, Long>>()
 
+    @Synchronized
     fun mark(label: String) {
         if (!BuildConfig.DEBUG) return
-        marks += label to SystemClock.uptimeMillis()
-        Log.i(TAG, "$label: +${SystemClock.uptimeMillis() - appStartUptime}ms (process start)")
+        val now = SystemClock.uptimeMillis()
+        marks += label to now
+        Log.i(TAG, "$label: +${now - appStartUptime}ms (process start)")
     }
 
+    @Synchronized
     fun dump() {
         if (!BuildConfig.DEBUG) return
         val report = buildString {

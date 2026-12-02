@@ -2,13 +2,14 @@ package me.rerere.rikkahub.data.remote.config
 
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.net.URLEncoder
-import kotlin.uuid.Uuid
 
 private const val TAG = "RemoteConfigManager"
 
@@ -48,6 +49,8 @@ class RemoteConfigManager(
     private val httpClient: OkHttpClient,
     private val json: Json,
 ) {
+    private val syncMutex = Mutex()
+
     /**
      * 拉取并应用远程配置。
      *
@@ -58,40 +61,45 @@ class RemoteConfigManager(
     suspend fun sync(
         force: Boolean = false,
         userCodeOverride: String? = null,
-    ): RemoteSyncResult {
+    ): RemoteSyncResult = syncMutex.withLock {
         val settings = settingsStore.awaitLoaded()
-        if (!settings.remoteConfigEnabled) return RemoteSyncResult.NotConfigured
+        if (!settings.remoteConfigEnabled) return@withLock RemoteSyncResult.NotConfigured
         val userCode = (userCodeOverride ?: settings.remoteConfigUserCode).trim()
-        if (userCode.isEmpty()) return RemoteSyncResult.Failed("还没有填写用户识别码")
+        if (userCode.isEmpty()) return@withLock RemoteSyncResult.Failed("还没有填写用户识别码")
 
         val config = fetchRemoteConfig(httpClient, json, buildEndpoint(userCode))
-            .getOrElse { error -> return RemoteSyncResult.Failed(error.message ?: "配置拉取失败") }
+            .getOrElse { error -> return@withLock RemoteSyncResult.Failed(error.message ?: "配置拉取失败") }
         if (config.schemaVersion != REMOTE_CONFIG_SCHEMA_VERSION) {
-            return RemoteSyncResult.Failed("配置协议版本不匹配：${config.schemaVersion}")
+            return@withLock RemoteSyncResult.Failed("配置协议版本不匹配：${config.schemaVersion}")
         }
-        // 换了用户就换了一套配置，版本号不能接着上次算
-        val userChanged = userCode != settings.remoteConfigLastUserCode
-        val lastVersion = if (userChanged) 0 else settings.remoteConfigLastVersion
-        if (!force && config.version <= lastVersion) {
-            return RemoteSyncResult.UpToDate
+        val now = System.currentTimeMillis()
+        var mergedResult: RemoteMergeResult? = null
+        settingsStore.update { latest ->
+            // 换了用户就换了一套配置，版本号不能接着上次算
+            val userChanged = userCode != latest.remoteConfigLastUserCode
+            val lastVersion = if (userChanged) 0 else latest.remoteConfigLastVersion
+            if (!force && config.version <= lastVersion) {
+                // 版本未变化时也要刷新同步时间，避免超过周期后每次回前台都重复请求
+                latest.copy(remoteConfigLastSyncAt = now)
+            } else {
+                val merged = RemoteConfigMerger.merge(latest, config)
+                mergedResult = merged
+                merged.settings.copy(
+                    remoteConfigLastVersion = config.version,
+                    remoteConfigLastUserCode = userCode,
+                    remoteConfigLastSyncAt = now,
+                    remoteConfigManagedKeys = merged.managedKeys,
+                )
+            }
         }
-
-        val merged = RemoteConfigMerger.merge(settings, config)
-        settingsStore.update {
-            merged.settings.copy(
-                remoteConfigLastVersion = config.version,
-                remoteConfigLastUserCode = userCode,
-                remoteConfigLastSyncAt = System.currentTimeMillis(),
-                remoteConfigManagedKeys = merged.managedKeys,
-            )
-        }
+        val merged = mergedResult ?: return@withLock RemoteSyncResult.UpToDate
         Log.i(
             TAG,
             "Applied remote config v${config.version}: " +
                 "+${merged.addedProviders} providers, +${merged.addedAssistants} assistants, " +
                 "+${merged.addedMcpServers} mcp servers, ${merged.overwrittenItems} overwritten"
         )
-        return RemoteSyncResult.Success(
+        RemoteSyncResult.Success(
             version = config.version,
             addedProviders = merged.addedProviders,
             addedAssistants = merged.addedAssistants,
@@ -131,11 +139,13 @@ internal suspend fun fetchRemoteConfig(
                 response.code == 429 -> error("尝试次数过多，请稍后再试")
                 !response.isSuccessful -> error("配置拉取失败（HTTP ${response.code}）")
             }
-            val body = response.body?.string() ?: error("配置拉取失败：空响应")
+            val body = response.body.string()
+            if (body.isBlank()) error("配置拉取失败：空响应")
             json.decodeFromString<RemoteConfig>(body)
         }
     }.onFailure {
-        // 日志本身失败不能盖掉拉取失败的原因
-        runCatching { Log.w(TAG, "Failed to fetch remote config from $endpoint", it) }
+        // 日志本身失败不能盖掉拉取失败的原因；去掉查询参数避免把用户识别码打进日志
+        val safeEndpoint = endpoint.substringBefore('?')
+        runCatching { Log.w(TAG, "Failed to fetch remote config from $safeEndpoint", it) }
     }
 }

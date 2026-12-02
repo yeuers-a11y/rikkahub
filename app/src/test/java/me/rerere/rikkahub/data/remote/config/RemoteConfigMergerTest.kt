@@ -254,4 +254,29 @@ class RemoteConfigMergerTest {
         val model = result.settings.providers.flatMap { it.models }.first()
         assertTrue(BuiltInTools.Search in model.tools)
     }
+
+    @Test
+    fun `下发配置中禁用的模型不会合并进本地且不能被助手引用`() {
+        val provider = remoteProvider("gateway").copy(
+            models = listOf(
+                RemoteModel(key = "active", modelId = "glm-4.6", enabled = true),
+                RemoteModel(key = "disabled", modelId = "old-model", enabled = false),
+            )
+        )
+        val result = RemoteConfigMerger.merge(
+            Settings(),
+            RemoteConfig(
+                version = 1,
+                providers = listOf(provider),
+                assistants = listOf(
+                    remoteAssistant("default", providerKey = "gateway", modelKey = "disabled")
+                ),
+            )
+        )
+
+        val models = result.settings.providers.first { it.id == RemoteConfigIds.of("gateway") }.models
+        assertEquals(listOf("glm-4.6"), models.map { it.modelId })
+        val assistant = result.settings.assistants.first { it.id == RemoteConfigIds.of("default") }
+        assertNull(assistant.chatModelId)
+    }
 }

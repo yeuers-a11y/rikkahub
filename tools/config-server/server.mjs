@@ -35,6 +35,8 @@ const MCP_TYPES = ["sse", "streamable_http"];
 const MAX_LOG = 200;
 /** 用户识别码位数 */
 const USER_CODE_LENGTH = 6;
+const USER_CODE_PATTERN = new RegExp(`^\\d{${USER_CODE_LENGTH}}$`);
+const TRUST_PROXY = process.env.TRUST_PROXY === "1" || process.env.TRUST_PROXY === "true";
 
 const ADMIN_PASSWORD_PATH = path.resolve(
   process.env.ADMIN_PASSWORD_FILE ?? path.join(path.dirname(CONFIG_PATH), "admin-password.txt"),
@@ -47,6 +49,7 @@ let adminPassword = process.env.ADMIN_PASSWORD ?? null;
 const authFailures = new Map();
 const MAX_FAILS_PER_HOUR = 20;
 const FAIL_WINDOW_MS = 60 * 60 * 1000;
+const MAX_FAILURE_ENTRIES = 5000;
 
 /** 最近请求日志，给管理页看谁在下发 */
 const logs = [];
@@ -80,10 +83,20 @@ function isAuthorized(req) {
   return given.length === expected.length && crypto.timingSafeEqual(given, expected);
 }
 
+function clientIp(req) {
+  if (TRUST_PROXY) {
+    const forwarded = req.headers["x-forwarded-for"];
+    const first = Array.isArray(forwarded) ? forwarded[0] : forwarded?.split(",")[0];
+    if (first?.trim()) return first.trim();
+  }
+  return req.socket.remoteAddress ?? "-";
+}
+
 function failureState(ip) {
   const state = authFailures.get(ip);
   if (!state) return null;
-  if (state.until && state.until < Date.now()) {
+  const now = Date.now();
+  if ((state.until && state.until < now) || (!state.until && now - state.since > FAIL_WINDOW_MS)) {
     authFailures.delete(ip);
     return null;
   }
@@ -91,10 +104,21 @@ function failureState(ip) {
 }
 
 function recordAuthFailure(ip) {
-  const state = failureState(ip) ?? { count: 0, since: Date.now(), until: 0 };
+  const now = Date.now();
+  const state = failureState(ip) ?? { count: 0, since: now, until: 0 };
   state.count += 1;
   if (state.count >= MAX_FAILS_PER_HOUR) {
-    state.until = Date.now() + FAIL_WINDOW_MS;
+    state.until = now + FAIL_WINDOW_MS;
+  }
+  if (authFailures.size >= MAX_FAILURE_ENTRIES && !authFailures.has(ip)) {
+    for (const [key, value] of authFailures) {
+      if ((value.until && value.until < now) || (!value.until && now - value.since > FAIL_WINDOW_MS)) {
+        authFailures.delete(key);
+      }
+    }
+    if (authFailures.size >= MAX_FAILURE_ENTRIES) {
+      authFailures.delete(authFailures.keys().next().value);
+    }
   }
   authFailures.set(ip, state);
 }
@@ -136,12 +160,21 @@ async function readUsers() {
   }
 }
 
+async function writeJsonAtomic(filePath, data) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  // 使用唯一临时文件名避免并发写入互相覆盖，权限 0600 保护其中的 API Key 和 MCP 密钥
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  try {
+    await fs.writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+    await fs.rename(tmp, filePath);
+  } catch (error) {
+    await fs.unlink(tmp).catch(() => {});
+    throw error;
+  }
+}
+
 async function writeUsers(users) {
-  await fs.mkdir(path.dirname(USERS_PATH), { recursive: true });
-  const tmp = `${USERS_PATH}.tmp`;
-  await fs.writeFile(tmp, `${JSON.stringify(users, null, 2)}
-`, "utf8");
-  await fs.rename(tmp, USERS_PATH);
+  await writeJsonAtomic(USERS_PATH, users);
 }
 
 /**
@@ -164,22 +197,20 @@ function applyUserOverrides(config, user) {
 }
 
 /**
- * 生成一个没被用过的用户识别码。
+ * 生成一个没被用过的用户识别码（使用加密安全随机数）。
  */
 function generateUserCode(users) {
+  const min = 10 ** (USER_CODE_LENGTH - 1);
+  const max = 10 ** USER_CODE_LENGTH;
   for (let attempt = 0; attempt < 100; attempt++) {
-    const code = String(Math.floor(Math.random() * 900000) + 100000);
-    if (!users[code]) return code;
+    const code = String(crypto.randomInt(min, max));
+    if (!Object.hasOwn(users, code)) return code;
   }
   return null;
 }
 
 async function writeConfig(config) {
-  await fs.mkdir(path.dirname(CONFIG_PATH), { recursive: true });
-  // 先写临时文件再改名，避免客户端拉到写了一半的内容
-  const tmp = `${CONFIG_PATH}.tmp`;
-  await fs.writeFile(tmp, `${JSON.stringify(config, null, 2)}\n`, "utf8");
-  await fs.rename(tmp, CONFIG_PATH);
+  await writeJsonAtomic(CONFIG_PATH, config);
 }
 
 /**
@@ -305,18 +336,6 @@ function validate(config) {
     else if (assistantKeys.has(assistant.key)) errors.push(`${at}.key 重复：${assistant.key}`);
     else assistantKeys.add(assistant.key);
     if (!assistant.name) errors.push(`${at}.name 不能为空`);
-    for (const field of ["temperature", "topP"]) {
-      const value = assistant[field];
-      if (value != null && typeof value !== "number") {
-        errors.push(`${at}.${field} 必须是数字`);
-      }
-    }
-    for (const field of ["maxTokens"]) {
-      const value = assistant[field];
-      if (value != null && !Number.isInteger(value)) {
-        errors.push(`${at}.${field} 必须是整数`);
-      }
-    }
     if (assistant.providerKey && !providerKeys.has(assistant.providerKey)) {
       errors.push(`${at}.providerKey 指向了不存在的提供商：${assistant.providerKey}`);
     }
@@ -372,6 +391,8 @@ async function probeMcp({ type, url, headers }) {
     if (type === "sse") {
       const response = await fetch(url, { headers: headerMap, signal: controller.signal });
       const contentType = response.headers.get("content-type") ?? "";
+      // 只校验响应头，立即释放 SSE 长连接避免连接泄漏
+      response.body?.cancel().catch(() => {});
       if (!response.ok) {
         return { ok: false, status: response.status, error: `HTTP ${response.status}` };
       }
@@ -462,7 +483,7 @@ function readBody(req) {
 const server = http.createServer(async (req, res) => {
   const started = Date.now();
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
-  const ip = req.socket.remoteAddress ?? "-";
+  const ip = clientIp(req);
   let status = 200;
   let failure = null;
 
@@ -499,7 +520,9 @@ const server = http.createServer(async (req, res) => {
       }
       const userCode = (url.searchParams.get("user") ?? "").trim();
       const users = await readUsers();
-      const user = userCode ? users[userCode] : null;
+      // 必须严格校验格式并用 Object.hasOwn，防止传入 toString/__proto__ 等原型属性绕过鉴权
+      const user =
+        USER_CODE_PATTERN.test(userCode) && Object.hasOwn(users, userCode) ? users[userCode] : null;
       if (!user) {
         recordAuthFailure(ip);
         status = 401;
@@ -590,8 +613,8 @@ const server = http.createServer(async (req, res) => {
       const codes = new Set();
       for (const [index, user] of users.entries()) {
         const code = String(user.code ?? "").trim();
-        if (!/^\d{6}$/.test(code)) {
-          errors.push(`users[${index}].code 必须是 6 位数字`);
+        if (!USER_CODE_PATTERN.test(code)) {
+          errors.push(`users[${index}].code 必须是 ${USER_CODE_LENGTH} 位数字`);
           continue;
         }
         if (codes.has(code)) {

@@ -368,6 +368,7 @@ private fun McpServerItem(
                         text = stringResource(R.string.delete),
                         icon = HugeIcons.Delete01,
                         destructive = true,
+                        enabled = !managed,
                         onClick = { showDeleteDialog = true },
                     ),
                 )
