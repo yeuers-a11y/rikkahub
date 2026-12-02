@@ -33,7 +33,8 @@ jobs:
 
   build:
     needs: check
-    if: needs.check.outputs.should_build == 'true'
+    # fork 只做本地维护，不在 fork 上跑自动构建（缺签名密钥和 Secret 也会失败）
+    if: github.repository == 'rikkahub/rikkahub' && needs.check.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write   # 发布 Release 需要写权限

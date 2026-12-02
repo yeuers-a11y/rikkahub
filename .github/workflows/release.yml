@@ -14,6 +14,8 @@ env:
 
 jobs:
   release:
+    # fork 只做本地维护，不在 fork 上跑发布流水线（缺签名密钥和 Secret 也会失败）
+    if: github.repository == 'rikkahub/rikkahub'
     runs-on: ubuntu-latest
     permissions:
       contents: write   # 创建 Release 需要写权限
