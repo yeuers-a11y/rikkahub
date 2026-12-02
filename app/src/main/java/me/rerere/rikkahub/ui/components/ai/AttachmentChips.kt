@@ -137,26 +137,9 @@ internal fun MediaFileInputRow(
             when (part) {
                 is UIMessagePart.Image -> {
                     AttachmentChip(
-                        title = attachmentNameFromUrl(
-                            url = part.url,
-                            fallback = "image",
-                            displayNameByRelativePath = displayNameByRelativePath,
-                            displayNameByFileName = displayNameByFileName
-                        ),
-                        leading = {
-                            Surface(
-                                modifier = Modifier.size(34.dp),
-                                shape = RoundedCornerShape(10.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            ) {
-                                AsyncImage(
-                                    model = part.url,
-                                    contentDescription = null,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            }
-                        },
+                        // 已经有缩略图预览，不再重复显示文件名
+                        title = null,
+                        leading = { AttachmentThumbnail(url = part.url) },
                         onRemove = { removePart(part, part.url) },
                         onClick = { previewing = part },
                     )
@@ -189,16 +172,25 @@ internal fun MediaFileInputRow(
                 }
 
                 is UIMessagePart.Document -> {
-                    AttachmentChip(
-                        title = attachmentNameFromUrl(
-                            url = part.url,
-                            fallback = part.fileName,
-                            displayNameByRelativePath = displayNameByRelativePath,
-                            displayNameByFileName = displayNameByFileName
-                        ),
-                        leading = { AttachmentLeadingIcon(icon = HugeIcons.Files02) },
-                        onRemove = { removePart(part, part.url) }
-                    )
+                    if (part.isImage()) {
+                        // 图片已经有缩略图预览，不再重复显示文件名
+                        AttachmentChip(
+                            title = null,
+                            leading = { AttachmentThumbnail(url = part.url) },
+                            onRemove = { removePart(part, part.url) }
+                        )
+                    } else {
+                        AttachmentChip(
+                            title = attachmentNameFromUrl(
+                                url = part.url,
+                                fallback = part.fileName,
+                                displayNameByRelativePath = displayNameByRelativePath,
+                                displayNameByFileName = displayNameByFileName
+                            ),
+                            leading = { AttachmentLeadingIcon(icon = HugeIcons.Files02) },
+                            onRemove = { removePart(part, part.url) }
+                        )
+                    }
                 }
 
                 else -> Unit
@@ -209,7 +201,7 @@ internal fun MediaFileInputRow(
 
 @Composable
 private fun AttachmentChip(
-    title: String,
+    title: String?,
     leading: @Composable () -> Unit,
     onRemove: () -> Unit,
     onClick: (() -> Unit)? = null,
@@ -232,13 +224,15 @@ private fun AttachmentChip(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             leading()
-            Text(
-                text = title,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.widthIn(min = 40.dp, max = 180.dp),
-            )
+            if (title != null) {
+                Text(
+                    text = title,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.widthIn(min = 40.dp, max = 180.dp),
+                )
+            }
             Box(
                 modifier = Modifier
                     .clip(CircleShape)
@@ -254,6 +248,24 @@ private fun AttachmentChip(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun AttachmentThumbnail(
+    url: String,
+) {
+    Surface(
+        modifier = Modifier.size(34.dp),
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+    ) {
+        AsyncImage(
+            model = url,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
     }
 }
 
@@ -279,6 +291,12 @@ private fun AttachmentLeadingIcon(
     }
 }
 
+private fun UIMessagePart.Document.isImage(): Boolean {
+    if (mime.startsWith("image/")) return true
+    val extension = fileName.substringAfterLast('.', "").lowercase()
+    return extension in IMAGE_FILE_EXTENSIONS
+}
+
 private fun attachmentNameFromUrl(
     url: String,
     fallback: String,
@@ -299,3 +317,7 @@ private fun attachmentNameFromUrl(
 
     return fallback
 }
+
+private val IMAGE_FILE_EXTENSIONS = setOf(
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif", "svg"
+)
