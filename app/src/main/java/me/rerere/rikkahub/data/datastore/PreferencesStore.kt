@@ -40,6 +40,7 @@ import me.rerere.rikkahub.data.datastore.migration.PreferenceStoreV2Migration
 import me.rerere.rikkahub.data.datastore.migration.PreferenceStoreV3Migration
 import me.rerere.rikkahub.data.datastore.migration.PreferenceStoreV4Migration
 import me.rerere.rikkahub.data.datastore.migration.PreferenceStoreV5Migration
+import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.model.Assistant
 import java.io.File
 import kotlin.time.Duration.Companion.milliseconds
@@ -355,6 +356,27 @@ class SettingsStore internal constructor(
     suspend fun updateAssistantMcpServers(assistantId: Uuid, mcpServers: Set<Uuid>) {
         updateAssistant(assistantId) { it.copy(mcpServers = mcpServers) }
     }
+
+    /**
+     * 添加 MCP 服务，并默认关联到所有助手。
+     *
+     * 助手默认启用全部 MCP 服务：新加的服务不用再去每个助手里逐个勾选。
+     * 用户之后在某个助手里关掉的，不会被这里重新打开。
+     */
+    suspend fun addMcpServers(configs: List<McpServerConfig>) {
+        if (configs.isEmpty()) return
+        val newIds = configs.mapTo(HashSet()) { it.id }
+        update { settings ->
+            settings.copy(
+                mcpServers = settings.mcpServers + configs,
+                assistants = settings.assistants.map { assistant ->
+                    assistant.copy(mcpServers = assistant.mcpServers + newIds)
+                },
+            )
+        }
+    }
+
+    suspend fun addMcpServer(config: McpServerConfig) = addMcpServers(listOf(config))
 
     suspend fun updateAssistantInjections(
         assistantId: Uuid,

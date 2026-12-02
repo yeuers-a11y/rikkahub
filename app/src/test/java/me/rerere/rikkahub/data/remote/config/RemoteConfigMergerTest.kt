@@ -167,6 +167,26 @@ class RemoteConfigMergerTest {
     }
 
     @Test
+    fun `助手没指定 MCP 时默认启用全部下发的 MCP 服务`() {
+        val result = RemoteConfigMerger.merge(
+            Settings(),
+            RemoteConfig(
+                version = 1,
+                mcpServers = listOf(remoteMcp("search"), remoteMcp("docs")),
+                assistants = listOf(
+                    RemoteAssistant(key = "default", name = "公司助手", mcpServerKeys = emptyList())
+                ),
+            )
+        )
+
+        val assistant = result.settings.assistants.first { it.id == RemoteConfigIds.of("default") }
+        assertEquals(
+            setOf(RemoteConfigIds.of("search"), RemoteConfigIds.of("docs")),
+            assistant.mcpServers,
+        )
+    }
+
+    @Test
     fun `MCP 服务按类型映射到对应的传输方式`() {
         val result = RemoteConfigMerger.merge(
             Settings(),

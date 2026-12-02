@@ -6,9 +6,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import me.rerere.rikkahub.data.ai.mcp.McpManager
+import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
-import me.rerere.rikkahub.data.ai.mcp.McpManager
 
 class SettingVM(
     private val settingsStore: SettingsStore,
@@ -32,5 +33,14 @@ class SettingVM(
         viewModelScope.launch {
             settingsStore.update(fn)
         }
+    }
+
+    /** 添加 MCP 服务，默认关联到所有助手 */
+    fun addMcpServer(config: McpServerConfig) {
+        viewModelScope.launch { settingsStore.addMcpServer(config) }
+    }
+
+    fun addMcpServers(configs: List<McpServerConfig>) {
+        viewModelScope.launch { settingsStore.addMcpServers(configs) }
     }
 }

@@ -119,7 +119,7 @@ https://config.example.com/rikkahub.json
 ```
 
 - `providerKey` + `modelKey` 指定用哪个提供商的哪个模型；填了但配置里不存在时，助手退回全局默认模型
-- `mcpServerKeys` 列出这个助手能用的 MCP 服务
+- `mcpServerKeys` 列出这个助手能用的 MCP 服务；不填时默认启用全部下发的 MCP 服务
 - `reasoningLevel`：`auto` / `off` / `low` / `medium` / `high` / `xhigh` / `max`
 
 ## 改配置的流程

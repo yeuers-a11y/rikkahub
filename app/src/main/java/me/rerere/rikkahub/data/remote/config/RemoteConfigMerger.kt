@@ -198,7 +198,12 @@ object RemoteConfigMerger {
         config: RemoteConfig,
     ): Assistant {
         val chatModelId = resolveModelId(providerKey, modelKey, config)
-        val mcpServerIds = mcpServerKeys.map { RemoteConfigIds.of(it) }.toSet()
+        // 没指定用哪些 MCP 服务时默认全启用，和本地新建助手的默认行为保持一致
+        val mcpServerIds = if (mcpServerKeys.isEmpty()) {
+            config.mcpServers.mapTo(HashSet()) { RemoteConfigIds.of(it.key) }
+        } else {
+            mcpServerKeys.mapTo(HashSet()) { RemoteConfigIds.of(it) }
+        }
         return Assistant(
             id = RemoteConfigIds.of(key),
             name = name,

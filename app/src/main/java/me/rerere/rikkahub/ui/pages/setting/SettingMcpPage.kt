@@ -115,9 +115,7 @@ fun SettingMcpPage(vm: SettingVM = koinViewModel()) {
                         onClick = {
                             // 名称为空的配置不会连接，先加进列表，具体配置到详情页里填
                             val config = McpServerConfig.StreamableHTTPServer()
-                            vm.updateSettings { latest ->
-                                latest.copy(mcpServers = latest.mcpServers + config)
-                            }
+                            vm.addMcpServer(config)
                             navController.navigate(Screen.SettingMcpDetail(serverId = config.id.toString()))
                         }
                     ) {
@@ -198,7 +196,7 @@ fun SettingMcpPage(vm: SettingVM = koinViewModel()) {
             onImport = { newConfigs ->
                 val existingIds = mcpConfigs.map { it.commonOptions.name }.toSet()
                 val toAdd = newConfigs.filter { it.commonOptions.name.isNotBlank() && it.commonOptions.name !in existingIds }
-                vm.updateSettings { it.copy(mcpServers = it.mcpServers + toAdd) }
+                vm.addMcpServers(toAdd)
                 showImportDialog = false
             }
         )

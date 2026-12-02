@@ -35,7 +35,16 @@ class AssistantVM(
 
     fun addAssistant(assistant: Assistant) {
         viewModelScope.launch {
-            settingsStore.update { it.copy(assistants = it.assistants.plus(assistant)) }
+            settingsStore.update { settings ->
+                // 助手默认启用全部 MCP 服务，新建时不用再手动勾选
+                settings.copy(
+                    assistants = settings.assistants.plus(
+                        assistant.copy(
+                            mcpServers = settings.mcpServers.mapTo(HashSet()) { it.id }
+                        )
+                    )
+                )
+            }
         }
     }
 
