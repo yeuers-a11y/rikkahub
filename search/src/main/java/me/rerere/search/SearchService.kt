@@ -56,7 +56,8 @@ interface SearchService<T : SearchServiceOptions> {
                 is SearchServiceOptions.ExaOptions -> ExaSearchService
                 is SearchServiceOptions.ZhipuOptions -> ZhipuSearchService
                 is SearchServiceOptions.DoubaoOptions -> DoubaoSearchService
-                is SearchServiceOptions.BingLocalOptions -> BingSearchService
+                // 内置 Bing 搜索已移除，搜索服务改由 MCP 提供
+                is SearchServiceOptions.BingLocalOptions -> error("Bing search service has been removed")
                 is SearchServiceOptions.SearXNGOptions -> SearXNGService
                 is SearchServiceOptions.LinkUpOptions -> LinkUpService
                 is SearchServiceOptions.BraveOptions -> BraveSearchService
@@ -155,10 +156,7 @@ sealed class SearchServiceOptions {
         get() = TYPES[this::class] ?: "Unknown"
 
     companion object {
-        val DEFAULT = BingLocalOptions()
-
         val TYPES = mapOf(
-            BingLocalOptions::class to "Bing",
             RikkaHubOptions::class to "RikkaHub",
             ZhipuOptions::class to "智谱",
             DoubaoOptions::class to "豆包",
@@ -182,7 +180,6 @@ sealed class SearchServiceOptions {
 
         /** 新建各类型的默认配置，避免依赖 kotlin-reflect 调用构造函数 */
         val FACTORIES: Map<KClass<out SearchServiceOptions>, () -> SearchServiceOptions> = mapOf(
-            BingLocalOptions::class to { BingLocalOptions() },
             RikkaHubOptions::class to { RikkaHubOptions() },
             ZhipuOptions::class to { ZhipuOptions() },
             DoubaoOptions::class to { DoubaoOptions() },
@@ -205,6 +202,13 @@ sealed class SearchServiceOptions {
         )
     }
 
+    /**
+     * 内置 Bing 搜索，已移除。
+     *
+     * 只保留这个类型是为了还能解析老设备上存的 bing_local 配置 —— sealed class 的类型
+     * 解析不了会让整份设置读不出来，应用会直接崩。读盘时会把这些条目过滤掉，
+     * 搜索改由 MCP 提供。
+     */
     @Serializable
     @SerialName("bing_local")
     data class BingLocalOptions(

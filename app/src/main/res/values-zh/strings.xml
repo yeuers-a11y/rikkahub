@@ -1906,7 +1906,7 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="quick_start_page_model_locked">完成上一步、添加了模型之后就能在这里选择。</string>
   <string name="quick_start_page_optional_features">可选功能</string>
   <string name="quick_start_page_search_title">联网搜索</string>
-  <string name="quick_start_page_search_desc">让模型在回答前搜索网页，获取最新信息。默认使用无需 API Key 的 Bing，需要更稳定的结果时可以换成 Exa、Tavily、智谱等服务。</string>
+  <string name="quick_start_page_search_desc">让模型在回答前搜索网页，获取最新信息。内置搜索服务已移除，连接搜索 MCP 服务后即可使用。</string>
   <string name="quick_start_page_tts_title">语音朗读 (TTS)</string>
   <string name="quick_start_page_tts_desc">朗读 AI 的回复。默认使用系统自带的 TTS，也可以配置 OpenAI、Gemini、MiniMax 等在线语音，音色更自然。</string>
   <string name="quick_start_page_current_service">当前：%1$s</string>

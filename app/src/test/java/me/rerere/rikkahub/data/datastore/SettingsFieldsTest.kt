@@ -143,8 +143,8 @@ private val SAMPLE = Settings(
     assistants = listOf(Assistant(id = id(20), name = "Assistant")),
     assistantTags = listOf(Tag(id = id(7), name = "tag")),
     searchServices = listOf(
-        SearchServiceOptions.BingLocalOptions(id = id(21)),
-        SearchServiceOptions.BingLocalOptions(id = id(22)),
+        SearchServiceOptions.ExaOptions(id = id(21)),
+        SearchServiceOptions.ExaOptions(id = id(22)),
     ),
     searchCommonOptions = SearchCommonOptions(resultSize = 3),
     searchServiceSelected = 1,

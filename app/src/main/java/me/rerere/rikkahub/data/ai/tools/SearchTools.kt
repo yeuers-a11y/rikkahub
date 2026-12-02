@@ -12,12 +12,14 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.utils.JsonInstantPretty
 import me.rerere.rikkahub.utils.toLocalString
 import me.rerere.search.SearchService
-import me.rerere.search.SearchServiceOptions
 import java.time.LocalDate
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
 fun createSearchTools(settings: Settings): Set<Tool> {
+    // 没有配置搜索服务就不提供内置搜索工具：搜索改由 MCP 提供
+    val options = settings.searchServices.getOrNull(settings.searchServiceSelected) ?: return emptySet()
+    val service = SearchService.getService(options)
     return buildSet {
         add(
             Tool(
@@ -51,19 +53,11 @@ fun createSearchTools(settings: Settings): Set<Tool> {
                     Example:
                     The capital of France is Paris. [citation,example.com](abc123)
                     The population is about 2.1 million. [citation,example.com](abc123) [citation,example2.com](def456)
-                    """.trimIndent(),
+                """.trimIndent(),
                 parameters = {
-                    val options = settings.searchServices.getOrElse(
-                        index = settings.searchServiceSelected,
-                        defaultValue = { SearchServiceOptions.DEFAULT })
-                    val service = SearchService.getService(options)
                     service.parameters(options)
                 },
                 execute = {
-                    val options = settings.searchServices.getOrElse(
-                        index = settings.searchServiceSelected,
-                        defaultValue = { SearchServiceOptions.DEFAULT })
-                    val service = SearchService.getService(options)
                     val result = service.search(
                         params = it.jsonObject,
                         commonOptions = settings.searchCommonOptions,
@@ -86,41 +80,28 @@ fun createSearchTools(settings: Settings): Set<Tool> {
             )
         )
 
-        val options = settings.searchServices.getOrElse(
-            index = settings.searchServiceSelected,
-            defaultValue = { SearchServiceOptions.DEFAULT })
-        val service = SearchService.getService(options)
         if (service.scrapingParameters(options) != null) {
-            add(
-                Tool(
-                    name = "scrape_web",
-                    description = """
+            add(Tool(
+                name = "scrape_web",
+                description = """
                         Scrape a URL for detailed page content.
                         Use this when the user requests content from a specific page, when search snippets are insufficient,
                         or when a current claim needs verification against a specific source.
                         Avoid using it for common questions unless the user asks.
-                        """.trimIndent(),
-                    parameters = {
-                        val options = settings.searchServices.getOrElse(
-                            index = settings.searchServiceSelected,
-                            defaultValue = { SearchServiceOptions.DEFAULT })
-                        val service = SearchService.getService(options)
-                        service.scrapingParameters(options)
-                    },
-                    execute = {
-                        val options = settings.searchServices.getOrElse(
-                            index = settings.searchServiceSelected,
-                            defaultValue = { SearchServiceOptions.DEFAULT })
-                        val service = SearchService.getService(options)
-                        val result = service.scrape(
-                            params = it.jsonObject,
-                            commonOptions = settings.searchCommonOptions,
-                            serviceOptions = options,
-                        ).getOrThrow().copy(retrievedAt = Clock.System.now().toString())
-                        val payload = JsonInstantPretty.encodeToJsonElement(result).jsonObject
-                        listOf(UIMessagePart.Text(payload.toString()))
-                    }
-                ))
+                """.trimIndent(),
+                parameters = {
+                    service.scrapingParameters(options)
+                },
+                execute = {
+                    val result = service.scrape(
+                        params = it.jsonObject,
+                        commonOptions = settings.searchCommonOptions,
+                        serviceOptions = options,
+                    ).getOrThrow().copy(retrievedAt = Clock.System.now().toString())
+                    val payload = JsonInstantPretty.encodeToJsonElement(result).jsonObject
+                    listOf(UIMessagePart.Text(payload.toString()))
+                }
+            ))
         }
     }
 }

@@ -1907,7 +1907,7 @@
   <string name="quick_start_page_model_locked">Available here after you finish the previous step and add models.</string>
   <string name="quick_start_page_optional_features">Optional features</string>
   <string name="quick_start_page_search_title">Web search</string>
-  <string name="quick_start_page_search_desc">Let the model search the web before answering to get up-to-date information. Bing is used by default and needs no API key. For more reliable results, switch to services such as Exa, Tavily or Zhipu.</string>
+  <string name="quick_start_page_search_desc">Let the model search the web before answering to get up-to-date information. Built-in search services have been removed; connect a search MCP server to enable it.</string>
   <string name="quick_start_page_tts_title">Text-to-speech (TTS)</string>
   <string name="quick_start_page_tts_desc">Read AI replies aloud. The system TTS is used by default. You can also set up online voices such as OpenAI, Gemini or MiniMax for more natural speech.</string>
   <string name="quick_start_page_current_service">Current: %1$s</string>
