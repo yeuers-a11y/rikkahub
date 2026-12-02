@@ -1232,7 +1232,10 @@ if (isEntryPoint) {
       .map((item) => item.address);
     console.log("远程配置后台已启动");
     console.log(`  管理页:   http://127.0.0.1:${PORT}/`);
-    console.log(`  登录密码: ${adminPassword}`);
+    // 输出重定向到文件（launchd、nohup）时不打密码：日志文件是 644 的，密码只留在 600 的密码文件里
+    console.log(
+      process.stdout.isTTY ? `  登录密码: ${adminPassword}` : `  登录密码: 见 ${ADMIN_PASSWORD_PATH}`,
+    );
     if (generatedPassword) {
       console.log(`            （已保存到 ${ADMIN_PASSWORD_PATH}）`);
     }
