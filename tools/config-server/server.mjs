@@ -324,7 +324,13 @@ async function readUsers() {
     lastGoodUsers = parsed && typeof parsed === "object" ? parsed : {};
     return lastGoodUsers;
   } catch (error) {
-    if (error.code === "ENOENT") return {};
+    if (error.code === "ENOENT") {
+      // 文件整个不见了（比如被误删）：继续用上一份，别让所有人瞬间拿到 401
+      // 还把失败次数打满，把自己锁在外面
+      if (!lastGoodUsers) return {};
+      log({ level: "error", message: "用户文件不存在，继续使用内存里的上一份" });
+      return JSON.parse(JSON.stringify(lastGoodUsers));
+    }
     log({ level: "error", message: `用户文件读取失败，已退回上一份可用数据：${error.message}` });
     return lastGoodUsers ? JSON.parse(JSON.stringify(lastGoodUsers)) : {};
   }
@@ -336,16 +342,25 @@ async function readUsers() {
  */
 let usersWriteChain = Promise.resolve();
 function updateUsersSerialized(mutator) {
-  usersWriteChain = usersWriteChain
-    .then(async () => {
-      const users = await readUsers();
-      if (mutator(users) !== false) await writeUsers(users);
-      lastGoodUsers = users;
-    })
-    .catch((error) => {
-      log({ level: "error", message: `用户文件写入失败：${error.message}` });
-    });
-  return usersWriteChain;
+  const run = usersWriteChain.then(async () => {
+    const users = await readUsers();
+    // mutator 可以是异步的：作废表要在链里读，才能和删除操作排在同一条序列上
+    const outcome = await mutator(users);
+    if (outcome === false) return;
+    // 作废记录和用户表在同一条链里写：两个并发删除不会互相覆盖作废记录
+    if (outcome && Array.isArray(outcome.revoked) && outcome.revoked.length > 0) {
+      const revoked = await readRevokedCodes();
+      await writeRevokedCodes([...revoked, ...outcome.revoked]);
+    }
+    await writeUsers(users);
+    lastGoodUsers = users;
+  });
+  // 链本身要能继续跑，但这次失败必须交给调用方：
+  // 默默吞掉的话，保存失败也会回一句「保存成功」，用户还以为改好了
+  usersWriteChain = run.catch((error) => {
+    log({ level: "error", message: `用户文件写入失败：${error.message}` });
+  });
+  return run;
 }
 
 /** 解析用户的识别码有效期，缺失字段按「未设置」处理 */
@@ -372,7 +387,9 @@ function touchUser(user, ip, now = Date.now()) {
     user.codeIssuedAt = new Date(now).toISOString();
   }
   const issuedAt = state.issuedAt ?? now;
-  const renewThreshold = now + (CODE_TTL_DAYS - CODE_RENEW_BEFORE_DAYS) * DAY_MS;
+  // 剩余不足 CODE_RENEW_BEFORE_DAYS 天才续期。
+  // 写错成 (TTL - RENEW_BEFORE) 的话，实际是剩余不足 60 天就续，和文档说的 30 天对不上
+  const renewThreshold = now + CODE_RENEW_BEFORE_DAYS * DAY_MS;
   if (state.expiresAt === null || state.expiresAt < renewThreshold) {
     const hardMax = issuedAt + CODE_HARD_MAX_DAYS * DAY_MS;
     const next = Math.min(now + CODE_TTL_DAYS * DAY_MS, hardMax);
@@ -982,7 +999,14 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: `JSON 解析失败：${error.message}` });
         return;
       }
-      const users = Array.isArray(parsed.users) ? parsed.users : [];
+      // 空列表一律拒绝：整表语义下一个空 body 就是「把用户全删了」，
+      // 而这只要有人手滑发一次就会发生
+      if (!Array.isArray(parsed.users) || parsed.users.length === 0) {
+        status = 400;
+        sendJson(res, 400, { error: "users 不能为空" });
+        return;
+      }
+      const users = parsed.users;
       const errors = [];
       const codes = new Set();
       for (const [index, user] of users.entries()) {
@@ -1005,13 +1029,23 @@ const server = http.createServer(async (req, res) => {
       }
       const base = await readConfig();
       const mcpByKey = new Map((base.mcpServers ?? []).map((mcp) => [mcp.key, mcp]));
-      const next = {};
-      let removed = [];
+      let saved = 0;
+      // 只更新这次提交的这些用户，不整表替换。
+      // 整表替换的话，一个标签页打开太久、别人刚建的用户就会在保存时被删掉，
+      // 连它的码一起作废——那种情况下用户是没法自己恢复的
       // 走串行写：客户端随时可能在续期（写 lastUsedAt、codeExpiresAt），
       // 整表写回会把那些更新覆盖掉，管理员保存一次就可能让全员提前过期
-      await updateUsersSerialized((current) => {
+      await updateUsersSerialized(async (current) => {
+        // 作废表在链里读：删除和保存排在同一条序列上，不会用到过期的快照
+        const revokedCodes = await readRevokedCodes();
         for (const user of users) {
           const code = String(user.code).trim();
+          if (revokedCodes.includes(code)) {
+            // 作废过的码不能再被写回来：否则「删除」只是把码从用户表里摘掉，
+            // 一次带着旧码的保存就能让它复活
+            errors.push(`用户 ${code} 已经作废过，请生成新的识别码`);
+            continue;
+          }
           const previous = current[code];
           // 请求头留空表示沿用基础配置，不算覆盖
           const overrides = {};
@@ -1037,7 +1071,7 @@ const server = http.createServer(async (req, res) => {
           // 用排序后的 JSON 比较，避免键顺序不同被当成「改了」，白白把版本号推高一次
           const changed =
             stableStringify(previous?.overrides ?? {}) !== stableStringify(overrides);
-          next[code] = {
+          current[code] = {
             // 保留 previous 上管理页不认识、也不该被前端覆盖的字段（有效期、绑定关系等），
             // 否则每次在管理页保存一次用户，这些字段就被抹掉了
             ...previous,
@@ -1045,14 +1079,9 @@ const server = http.createServer(async (req, res) => {
             version: changed ? (Number(previous?.version) || 0) + 1 : Number(previous?.version) || 0,
             overrides,
           };
+          saved += 1;
         }
         if (errors.length > 0) return false;
-        // 这批用户里没有的旧码 = 被管理员删掉的，作废掉：
-        // 否则它会回到空闲池，可能被重新发给另一个人，
-        // 手上还留着旧码的人就能拉到新同事的配置
-        removed = Object.keys(current).filter((code) => !Object.hasOwn(next, code));
-        for (const code of Object.keys(current)) delete current[code];
-        Object.assign(current, next);
         return true;
       });
       if (errors.length > 0) {
@@ -1061,17 +1090,44 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: "用户校验未通过", errors });
         return;
       }
-      if (removed.length > 0) {
-        const revoked = await readRevokedCodes();
-        await writeRevokedCodes([...revoked, ...removed]);
+      sendJson(res, 200, { saved: true, users: saved });
+    } else if (req.method === "DELETE" && url.pathname.startsWith("/api/users/")) {
+      // 删掉用户，并把它的码作废。
+      // 作废是必须的：这个码不能再被生成出来发给另一个人，
+      // 否则手上还留着旧码的人就能拉到新同事的配置（含对方的 MCP 密钥）
+      const code = decodeURIComponent(url.pathname.slice("/api/users/".length)).trim();
+      if (!USER_CODE_PATTERN.test(code)) {
+        status = 400;
+        sendJson(res, 400, { error: `识别码必须是 ${USER_CODE_LENGTH} 位数字` });
+        return;
       }
-      sendJson(res, 200, { saved: true, users: Object.keys(next).length, revoked: removed });
+      let deleted = false;
+      try {
+        await updateUsersSerialized((users) => {
+          if (!Object.hasOwn(users, code)) return false;
+          delete users[code];
+          deleted = true;
+          // 作废记录和用户表在同一条链里写，不会出现「删了但没作废」的中间态
+          return { revoked: [code] };
+        });
+      } catch (error) {
+        status = 500;
+        sendJson(res, 500, { error: `删除失败：${error.message}` });
+        return;
+      }
+      if (!deleted) {
+        status = 404;
+        sendJson(res, 404, { error: "没有这个用户" });
+        return;
+      }
+      sendJson(res, 200, { deleted: true, code, revoked: [code] });
     } else if (req.method === "POST" && url.pathname === "/api/users/generate") {
       const now = Date.now();
-      const revoked = await readRevokedCodes();
       let code = null;
-      // 走串行写：生成码的同时可能有客户端在同步、更新 lastUsedAt，直接整表写回会丢更新
-      await updateUsersSerialized((users) => {
+      // 走串行写：生成码的同时可能有客户端在同步、更新 lastUsedAt，直接整表写回会丢更新。
+      // 作废表也在链里读：否则刚被删掉的码可能在这一刻又被发给新人
+      await updateUsersSerialized(async (users) => {
+        const revoked = await readRevokedCodes();
         code = generateUserCode(users, revoked);
         if (!code) return false;
         users[code] = {

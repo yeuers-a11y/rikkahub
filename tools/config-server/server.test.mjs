@@ -12,6 +12,7 @@ import {
   CODE_TTL_DAYS,
   codeState,
   forwardedIp,
+  generateUserCode,
   KEY_PATTERN,
   MAX_GLOBAL_FAILS_PER_HOUR,
   chargeInvalidAttempt,
@@ -188,6 +189,20 @@ test("X-Forwarded-For 取右侧真实地址，客户端伪造的左侧不起作�
   // 没有代理写入时退回 socket 地址，而不是空
   assert.equal(forwardedIp(undefined, trusted), null);
   assert.equal(forwardedIp("", trusted), null);
+});
+
+test("生成识别码时跳过已作废的码", () => {
+  // 把 6 位码空间占满（含已作废的那些），就一个也生成不出来
+  const taken = [];
+  for (let i = 100000; i < 1000000; i++) taken.push(String(i));
+  assert.equal(generateUserCode({}, taken), null);
+  // 只占用一部分时，生成出来的码不会落在已占用的那批里
+  const used = { "123456": {} };
+  for (let i = 0; i < 50; i++) {
+    const code = generateUserCode(used, ["654321"]);
+    assert.ok(code);
+    assert.equal(Object.hasOwn(used, code), false);
+  }
 });
 
 // 放在最后：会把全局失败预算打满
