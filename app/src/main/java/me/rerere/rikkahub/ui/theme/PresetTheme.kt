@@ -5,7 +5,10 @@ import androidx.compose.runtime.Composable
 import me.rerere.rikkahub.ui.theme.presets.AutumnThemePreset
 import me.rerere.rikkahub.ui.theme.presets.BlackThemePreset
 import me.rerere.rikkahub.ui.theme.presets.ClaudeThemePreset
+import me.rerere.rikkahub.ui.theme.presets.FrostCyanThemePreset
+import me.rerere.rikkahub.ui.theme.presets.GlacierSlateThemePreset
 import me.rerere.rikkahub.ui.theme.presets.MinimalThemePreset
+import me.rerere.rikkahub.ui.theme.presets.NordicGraphiteThemePreset
 import me.rerere.rikkahub.ui.theme.presets.OceanThemePreset
 import me.rerere.rikkahub.ui.theme.presets.SakuraThemePreset
 import me.rerere.rikkahub.ui.theme.presets.SpringThemePreset
@@ -23,18 +26,21 @@ data class PresetTheme(
 
 val PresetThemes by lazy {
     listOf(
-        SakuraThemePreset,
+        GlacierSlateThemePreset,
+        NordicGraphiteThemePreset,
+        FrostCyanThemePreset,
+        MinimalThemePreset,
         OceanThemePreset,
+        BlackThemePreset,
+        SakuraThemePreset,
         SpringThemePreset,
         AutumnThemePreset,
-        BlackThemePreset,
-        MinimalThemePreset,
         ClaudeThemePreset,
     )
 }
 
 fun findPresetTheme(id: String): PresetTheme {
-    return PresetThemes.find { it.id == id } ?: SakuraThemePreset
+    return PresetThemes.find { it.id == id } ?: GlacierSlateThemePreset
 }
 
 fun findThemeById(id: String, customThemes: List<CustomTheme>): PresetTheme? {
