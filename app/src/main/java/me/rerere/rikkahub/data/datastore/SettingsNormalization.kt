@@ -43,6 +43,8 @@ internal fun Settings.withBuiltInDefaults(): Settings {
         providers = providers,
         assistants = assistants,
         ttsProviders = ttsProviders,
+        // 聊天建议在公司版本里停用，盘上遗留的旧值一律按关闭处理
+        enableSuggestion = false,
     )
 }
 
