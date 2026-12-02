@@ -220,6 +220,27 @@ fun SettingRemoteConfigPage() {
                             )
                         },
                     )
+                    item(
+                        headlineContent = { Text("识别码有效期") },
+                        supportingContent = {
+                            val expiresAt = settings.remoteConfigCodeExpiresAt
+                            Text(
+                                when {
+                                    expiresAt <= 0 -> "后台还没有下发有效期，同步一次就能看到"
+                                    expiresAt < System.currentTimeMillis() ->
+                                        "已于 ${timeFormatter.format(Instant.ofEpochMilli(expiresAt))} 过期，" +
+                                            "请联系管理员续期"
+
+                                    else -> {
+                                        val days =
+                                            (expiresAt - System.currentTimeMillis()) / 86_400_000L
+                                        "有效期至 ${timeFormatter.format(Instant.ofEpochMilli(expiresAt))}" +
+                                            "，还剩约 $days 天"
+                                    }
+                                }
+                            )
+                        },
+                    )
                     if (settings.remoteConfigManagedKeys.isNotEmpty()) {
                         item(
                             headlineContent = { Text("由后台管理的配置") },

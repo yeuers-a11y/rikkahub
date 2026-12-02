@@ -73,12 +73,14 @@ class RemoteConfigManager(
             return@withLock RemoteSyncResult.Failed("配置协议版本不匹配：${config.schemaVersion}")
         }
         val now = System.currentTimeMillis()
+        // 后台顺带下发识别码的到期时间，存下来让界面能显示「还剩多少天」
+        val codeExpiresAt = config.codeExpiresAt?.let { parseEpochMillis(it) } ?: 0L
         var mergedResult: RemoteMergeResult? = null
         settingsStore.update { latest ->
             // 换了用户就换了一套配置，版本号不能接着上次算
             val userChanged = userCode != latest.remoteConfigLastUserCode
             val lastVersion = if (userChanged) 0 else latest.remoteConfigLastVersion
-            if (!force && config.version <= lastVersion) {
+            val updated = if (!force && config.version <= lastVersion) {
                 // 版本未变化时也要刷新同步时间，避免超过周期后每次回前台都重复请求
                 latest.copy(remoteConfigLastSyncAt = now)
             } else {
@@ -91,6 +93,8 @@ class RemoteConfigManager(
                     remoteConfigManagedKeys = merged.managedKeys,
                 )
             }
+            // 有效期每次同步都会顺延，所以版本没变时也要更新
+            if (codeExpiresAt > 0) updated.copy(remoteConfigCodeExpiresAt = codeExpiresAt) else updated
         }
         val merged = mergedResult ?: return@withLock RemoteSyncResult.UpToDate
         Log.i(
@@ -109,6 +113,10 @@ class RemoteConfigManager(
         )
     }
 }
+
+/** 把后台给的 ISO-8601 时间转成毫秒时间戳，认不出来就返回 null */
+internal fun parseEpochMillis(iso: String): Long? =
+    runCatching { java.time.Instant.parse(iso).toEpochMilli() }.getOrNull()
 
 /**
  * 拼出带用户识别码的下发地址。
@@ -136,6 +144,7 @@ internal suspend fun fetchRemoteConfig(
         httpClient.newCall(request).execute().use { response ->
             when {
                 response.code == 401 -> error("用户识别码无效，请向管理员确认")
+                response.code == 403 -> error("用户识别码已过期，请联系管理员续期")
                 response.code == 429 -> error("尝试次数过多，请稍后再试")
                 !response.isSuccessful -> error("配置拉取失败（HTTP ${response.code}）")
             }

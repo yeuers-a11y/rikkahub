@@ -116,6 +116,41 @@ class RemoteConfigFetchTest {
     }
 
     @Test
+    fun `识别码过期按过期提示，而不是笼统的拉取失败`() = runBlocking {
+        responseCode = 403
+        responseBody = """{"error":"识别码已过期，请联系管理员续期"}"""
+
+        val error = fetchRemoteConfig(OkHttpClient(), json, url()).exceptionOrNull()
+        assertNotNull(error)
+        assertTrue(error!!.message.orEmpty().contains("过期"))
+    }
+
+    @Test
+    fun `后台下发的识别码有效期能被解析`() = runBlocking {
+        responseBody = """
+            {
+              "schemaVersion": 1,
+              "version": 1,
+              "codeExpiresAt": "2027-03-02T10:00:00.000Z",
+              "providers": []
+            }
+        """.trimIndent()
+
+        val config = fetchRemoteConfig(OkHttpClient(), json, url()).getOrNull()
+        assertNotNull(config)
+        assertEquals(1803981600000L, parseEpochMillis(config!!.codeExpiresAt!!))
+    }
+
+    @Test
+    fun `老后台不返回有效期时按未知处理`() = runBlocking {
+        responseBody = """{"schemaVersion": 1, "version": 1, "providers": []}"""
+
+        val config = fetchRemoteConfig(OkHttpClient(), json, url()).getOrNull()
+        assertNotNull(config)
+        assertNull(config!!.codeExpiresAt)
+    }
+
+    @Test
     fun `地址不可达时拉取失败`() = runBlocking {
         val unreachable = "http://127.0.0.1:1/rikkahub.json"
         assertTrue(fetchRemoteConfig(OkHttpClient(), json, unreachable).isFailure)

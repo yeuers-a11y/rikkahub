@@ -32,6 +32,8 @@ data class RemoteConfig(
     val mcpServers: List<RemoteMcpServer> = emptyList(),
     // 设置页「默认模型和提示词」里那几个槽位默认用哪个模型
     val defaults: RemoteDefaults = RemoteDefaults(),
+    // 用户识别码的到期时间（ISO-8601）。老后台不返回这个字段，就是 null
+    val codeExpiresAt: String? = null,
 )
 
 /** 默认模型槽位，不填就保留用户原来的选择 */

@@ -102,6 +102,8 @@ data class Settings(
     val remoteConfigLastSyncAt: Long = 0,
     // 被后台锁定（强制覆盖）的条目 key，界面据此提示这些配置由后台管理
     val remoteConfigManagedKeys: Set<String> = emptySet(),
+    // 用户识别码的到期时间（毫秒），0 表示还不知道。过期后要联系管理员续期
+    val remoteConfigCodeExpiresAt: Long = 0L,
 ) {
     companion object {
         // 构造一个用于初始化的settings, 但它不能用于保存，防止使用初始值存储

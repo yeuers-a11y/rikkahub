@@ -194,6 +194,7 @@ class SettingsStore internal constructor(
         val REMOTE_CONFIG_LAST_VERSION = intPreferencesKey("remote_config_last_version")
         val REMOTE_CONFIG_LAST_SYNC_AT = longPreferencesKey("remote_config_last_sync_at")
         val REMOTE_CONFIG_MANAGED_KEYS = stringPreferencesKey("remote_config_managed_keys")
+        val REMOTE_CONFIG_CODE_EXPIRES_AT = longPreferencesKey("remote_config_code_expires_at")
 
         // Uses the same DataStore singleton without starting settings flows or requiring Koin.
         internal suspend fun restoreBeforeInitialization(context: Context, settings: Settings, launchCount: Int) {
