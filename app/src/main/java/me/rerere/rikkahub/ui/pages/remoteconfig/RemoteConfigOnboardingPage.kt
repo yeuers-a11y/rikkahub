@@ -60,16 +60,8 @@ fun RemoteConfigOnboardingPage(modifier: Modifier = Modifier) {
             verticalArrangement = Arrangement.Center,
         ) {
             Text(
-                text = "配置你的账号",
+                text = "请输入用户识别码",
                 style = MaterialTheme.typography.headlineSmall,
-            )
-            Spacer(Modifier.height(12.dp))
-            Text(
-                text = "向管理员领取一个 6 位数字的用户识别码，" +
-                    "填好后会自动拉取公司给你准备好的助手、模型和 MCP 服务。",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
             )
             Spacer(Modifier.height(28.dp))
             OutlinedTextField(
@@ -125,22 +117,6 @@ fun RemoteConfigOnboardingPage(modifier: Modifier = Modifier) {
                     textAlign = TextAlign.Center,
                 )
             }
-            Spacer(Modifier.height(10.dp))
-            TextButton(
-                onClick = {
-                    scope.launch {
-                        settingsStore.update { it.copy(remoteConfigOnboardingSkipped = true) }
-                    }
-                },
-            ) {
-                Text("稍后再说")
-            }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = "也可以随时在「设置 → 配置下发」里填写",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 }
