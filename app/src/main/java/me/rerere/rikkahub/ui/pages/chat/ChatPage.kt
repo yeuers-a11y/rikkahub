@@ -3,6 +3,11 @@ package me.rerere.rikkahub.ui.pages.chat
 import android.net.Uri
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -20,7 +25,6 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.DropdownMenuPopup
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.ModalBottomSheet
@@ -55,7 +59,6 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ui.components.RikkaConfirmDialog
 import me.rerere.ui.toast.ToastType
@@ -386,7 +389,6 @@ private fun ChatPageContent(
                     loading = loadingJob != null,
                     settings = setting,
                     assistant = assistant,
-                    chatModel = currentChatModel,
                     hazeState = hazeState,
                     completionProviders = completionProviders,
                     onCancelClick = {
@@ -420,8 +422,6 @@ private fun ChatPageContent(
                         }
                         inputState.clearInput()
                     },
-                    onUpdateChatModel = vm::setChatModel,
-                    onUpdateAssistant = vm::updateAssistant,
                     onMoreClick = {
                         showFilesSheet = true
                     },
@@ -622,7 +622,6 @@ private fun TopBar(
     onUpdateTitle: (String) -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    val toaster = LocalToaster.current
     val titleState = useEditState<String> {
         onUpdateTitle(it)
     }
@@ -648,59 +647,66 @@ private fun TopBar(
             }
         },
         title = {
-            val editTitleWarning = stringResource(R.string.chat_page_edit_title_warning)
+            val hasMessages = conversation.messageNodes.isNotEmpty()
             Surface(
-                onClick = {
-                    if (conversation.messageNodes.isNotEmpty()) {
-                        titleState.open(conversation.title)
-                    } else {
-                        toaster.show(editTitleWarning, type = ToastType.Warning)
-                    }
-                },
+                onClick = { titleState.open(conversation.title) },
+                enabled = hasMessages,
+                shape = MaterialTheme.shapes.medium,
                 color = Color.Transparent,
             ) {
-                Column {
-                    val provider = chatModel?.findProvider(providers = settings.providers, checkOverwrite = false)
+                Column(
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                ) {
                     Text(
                         text = conversation.title.ifBlank { stringResource(R.string.chat_page_new_chat) },
                         maxLines = 1,
-                        style = MaterialTheme.typography.bodyMedium,
+                        style = MaterialTheme.typography.titleMediumEmphasized,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (chatModel != null && provider != null) {
+                    if (hasMessages && chatModel != null) {
+                        val subtitle = if (assistant.name.isNotBlank()) {
+                            "${assistant.name} · ${chatModel.displayName}"
+                        } else {
+                            chatModel.displayName
+                        }
                         Text(
-                            text = "${assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) }} / ${chatModel.displayName} (${provider.name})",
+                            text = subtitle,
                             overflow = TextOverflow.Ellipsis,
                             maxLines = 1,
-                            color = LocalContentColor.current.copy(0.65f),
-                            style = MaterialTheme.typography.labelSmall.copy(
-                                fontSize = 8.sp,
-                            )
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelSmall,
                         )
                     }
                 }
             }
         },
         actions = {
-            ChatTopBarCapsule(
-                hazeState = hazeState,
-                displaySetting = settings.displaySetting,
-                showBackground = showCapsuleBackground,
-                modifier = Modifier.padding(start = 4.dp, end = 8.dp),
+            val hasMessages = conversation.messageNodes.isNotEmpty()
+            AnimatedVisibility(
+                visible = hasMessages,
+                enter = fadeIn() + scaleIn(),
+                exit = fadeOut() + scaleOut(),
             ) {
-                IconButton(
-                    onClick = {
-                        onNewChat()
-                    }
+                ChatTopBarCapsule(
+                    hazeState = hazeState,
+                    displaySetting = settings.displaySetting,
+                    showBackground = showCapsuleBackground,
+                    modifier = Modifier.padding(start = 4.dp, end = 8.dp),
                 ) {
-                    Icon(HugeIcons.MessageAdd01, "New Message")
+                    IconButton(
+                        onClick = {
+                            onNewChat()
+                        }
+                    ) {
+                        Icon(HugeIcons.MessageAdd01, "New Message")
+                    }
+                    ChatPageMenu(
+                        enabled = hasMessages,
+                        onShowOverview = onShowOverview,
+                        onExport = onExport,
+                        onDelete = onDelete,
+                    )
                 }
-                ChatPageMenu(
-                    enabled = conversation.messageNodes.isNotEmpty(),
-                    onShowOverview = onShowOverview,
-                    onExport = onExport,
-                    onDelete = onDelete,
-                )
             }
         },
     )

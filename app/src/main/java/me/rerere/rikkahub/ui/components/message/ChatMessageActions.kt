@@ -139,7 +139,7 @@ fun ColumnScope.ChatMessageActionButtons(
                     modifier = Modifier.size(IconButtonDefaults.extraSmallContainerSize()),
                     enabled = isAvailable,
                     colors = IconButtonDefaults.iconToggleButtonColors(
-                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
                         checkedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
                         checkedContentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                     ),
@@ -235,7 +235,7 @@ internal fun ChatMessageActionButton(
             modifier = modifier.size(IconButtonDefaults.extraSmallContainerSize()),
             enabled = enabled,
             colors = IconButtonDefaults.iconButtonColors(
-                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                contentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
             ),
         ) {
             Icon(

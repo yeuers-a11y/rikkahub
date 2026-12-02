@@ -28,7 +28,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MotionScheme
 import androidx.compose.material3.Surface
@@ -66,7 +65,7 @@ internal fun AsrButton(
         ASRStatus.Error -> MaterialTheme.colorScheme.errorContainer
     }
     val targetContentColor = when (state.status) {
-        ASRStatus.Idle -> LocalContentColor.current
+        ASRStatus.Idle -> MaterialTheme.colorScheme.onSurfaceVariant
         ASRStatus.Connecting -> MaterialTheme.colorScheme.onSecondaryContainer
         ASRStatus.Listening -> MaterialTheme.colorScheme.onPrimaryContainer
         ASRStatus.Stopping -> MaterialTheme.colorScheme.onTertiaryContainer
@@ -92,8 +91,8 @@ internal fun AsrButton(
     Surface(
         onClick = onClick,
         modifier = Modifier
-            .height(36.dp)
-            .widthIn(min = 36.dp)
+            .height(38.dp)
+            .widthIn(min = 38.dp)
             .animateContentSize(animationSpec = MotionScheme.expressive().defaultSpatialSpec()),
         shape = CircleShape,
         tonalElevation = if (isIdle) 0.dp else 2.dp,
@@ -110,20 +109,21 @@ internal fun AsrButton(
             when (display) {
                 AsrDisplayState.Idle -> {
                     Box(
-                        modifier = Modifier.size(36.dp),
+                        modifier = Modifier.size(38.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = HugeIcons.Voice,
                             contentDescription = stringResource(R.string.asr_button_content_description),
-                            tint = contentColor
+                            tint = contentColor,
+                            modifier = Modifier.size(20.dp),
                         )
                     }
                 }
 
                 AsrDisplayState.Connecting -> {
                     Box(
-                        modifier = Modifier.size(36.dp),
+                        modifier = Modifier.size(38.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         val infiniteTransition = rememberInfiniteTransition(label = "asr_pulse")
