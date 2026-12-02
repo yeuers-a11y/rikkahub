@@ -96,7 +96,10 @@ class RemoteConfigMergerTest {
                 )
             )
         )
-        val result = RemoteConfigMerger.merge(local, RemoteConfig(version = 1, providers = listOf(remoteProvider("gateway"))))
+        val result = RemoteConfigMerger.merge(
+            local,
+            RemoteConfig(version = 1, providers = listOf(remoteProvider("gateway")))
+        )
 
         val provider = result.settings.providers.first { it.id == id } as ProviderSetting.OpenAI
         assertEquals("我自己改的名字", provider.name)

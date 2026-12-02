@@ -145,4 +145,3 @@ enum class RemoteReasoningLevel {
     @SerialName("max")
     MAX,
 }
-

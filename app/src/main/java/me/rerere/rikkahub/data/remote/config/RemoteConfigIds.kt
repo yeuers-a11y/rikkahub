@@ -27,4 +27,3 @@ object RemoteConfigIds {
  * 受管的条目由后台统一维护，界面上要提示用户并禁止修改。
  */
 fun Set<String>.managesRemoteItem(id: Uuid): Boolean = any { RemoteConfigIds.of(it) == id }
-

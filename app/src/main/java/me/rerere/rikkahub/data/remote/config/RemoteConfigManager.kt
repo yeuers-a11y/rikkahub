@@ -50,7 +50,7 @@ class RemoteConfigManager(
     /**
      * 拉取并应用远程配置。
      *
- * @param force 版本没变也重新应用一次（用户在界面上点了「立即同步」时用）
+     * @param force 版本没变也重新应用一次（用户在界面上点了「立即同步」时用）
      */
     suspend fun sync(force: Boolean = false): RemoteSyncResult {
         val settings = settingsStore.awaitLoaded()
@@ -89,7 +89,6 @@ class RemoteConfigManager(
             managedKeys = merged.managedKeys,
         )
     }
-
 }
 
 /**
@@ -116,4 +115,3 @@ internal suspend fun fetchRemoteConfig(
         runCatching { Log.w(TAG, "Failed to fetch remote config from $endpoint", it) }
     }.getOrNull()
 }
-
