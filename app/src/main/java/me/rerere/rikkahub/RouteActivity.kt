@@ -6,6 +6,7 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
+import android.view.ViewTreeObserver
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -143,6 +144,7 @@ import me.rerere.rikkahub.ui.pages.translator.TranslatorPage
 import me.rerere.rikkahub.ui.pages.webview.WebViewPage
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
 import me.rerere.rikkahub.utils.CrashHandler
+import me.rerere.rikkahub.utils.StartupTrace
 import me.rerere.rikkahub.utils.openUsageAccessSettings
 import okhttp3.OkHttpClient
 import org.koin.android.ext.android.inject
@@ -220,6 +222,16 @@ class RouteActivity : ComponentActivity() {
                 AppRoutes()
             }
         }
+        // 首帧绘制完成时打点，和 Application 的耗时一起看冷启动卡在哪一段
+        window.decorView.viewTreeObserver.addOnDrawListener(
+            object : ViewTreeObserver.OnDrawListener {
+                override fun onDraw() {
+                    StartupTrace.mark("首帧")
+                    StartupTrace.dump()
+                    window.decorView.viewTreeObserver.removeOnDrawListener(this)
+                }
+            }
+        )
     }
 
     private fun disableNavigationBarContrast() {

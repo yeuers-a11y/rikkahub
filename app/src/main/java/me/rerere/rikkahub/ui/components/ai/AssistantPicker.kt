@@ -57,7 +57,6 @@ fun AssistantPicker(
     settings: Settings,
     onSelectAssistant: (Assistant) -> Unit,
     modifier: Modifier = Modifier,
-    onClickSetting: () -> Unit,
 ) {
     val state = rememberAssistantState(settings, onSelectAssistant)
     val defaultAssistantName = stringResource(R.string.assistant_page_default_assistant)
@@ -82,7 +81,6 @@ fun AssistantPicker(
                 UIAvatar(
                     name = state.currentAssistant.name.ifEmpty { defaultAssistantName },
                     value = state.currentAssistant.avatar,
-                    onClick = onClickSetting
                 )
             }
         },

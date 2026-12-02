@@ -344,10 +344,6 @@ fun ChatDrawerContent(
                     }
                 },
                 modifier = Modifier.fillMaxWidth(),
-                onClickSetting = {
-                    val currentAssistantId = settings.assistantId
-                    navController.navigate(Screen.AssistantDetail(id = currentAssistantId.toString()))
-                }
             )
 
             Row(

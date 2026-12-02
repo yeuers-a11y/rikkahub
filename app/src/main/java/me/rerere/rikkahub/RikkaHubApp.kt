@@ -25,6 +25,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import me.rerere.common.android.appTempFolder
+import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.files.ChatDraftStore
@@ -46,6 +47,7 @@ import me.rerere.rikkahub.service.WebServerService
 import me.rerere.rikkahub.utils.CrashHandler
 import me.rerere.rikkahub.utils.DatabaseUtil
 import me.rerere.rikkahub.utils.JsonInstant
+import me.rerere.rikkahub.utils.StartupTrace
 import me.rerere.workspace.WorkspaceManager
 import org.koin.android.ext.android.get
 import org.koin.android.ext.koin.androidContext
@@ -65,6 +67,7 @@ const val MEMORY_DREAM_NOTIFICATION_CHANNEL_ID = "memory_dream"
 class RikkaHubApp : Application() {
     override fun onCreate() {
         super.onCreate()
+        StartupTrace.mark("onCreate 开始")
         // Restore files and settings before eager Koin singletons or workers can access them.
         try {
             val restored = runBlocking(Dispatchers.IO) {
@@ -78,12 +81,18 @@ class RikkaHubApp : Application() {
             Toast.makeText(this, "备份恢复失败，已保留原数据。请重新导入备份。", Toast.LENGTH_LONG).show()
         }
         startKoin {
-            androidLogger()
+            // release 包里不打 Koin 的初始化日志
+            if (BuildConfig.DEBUG) androidLogger()
             androidContext(this@RikkaHubApp)
             workManagerFactory()
             modules(appModule, viewModelModule, dataSourceModule, repositoryModule)
         }
-        this.createNotificationChannel()
+        StartupTrace.mark("Koin 启动完成")
+
+        // 通知渠道是多次系统调用，放后台建，别占用冷启动主线程
+        get<AppScope>().launch(Dispatchers.IO) {
+            createNotificationChannel()
+        }
 
         // set cursor window size to 32MB
         DatabaseUtil.setCursorWindowSize(32 * 1024 * 1024)
@@ -127,6 +136,9 @@ class RikkaHubApp : Application() {
 
         // Increment launch count
         incrementLaunchCount()
+
+        StartupTrace.mark("onCreate 结束")
+        StartupTrace.dump()
 
         // Composer.setDiagnosticStackTraceMode(ComposeStackTraceMode.Auto)
     }
@@ -226,13 +238,17 @@ class RikkaHubApp : Application() {
     }
 
     private fun updateModelsDev() {
-        get<AppScope>().launch {
+        // assets 里 1.5MB 的 catalog 解析很吃 CPU，延到首帧之后再跑
+        get<AppScope>().launch(Dispatchers.Default) {
+            delay(1_000)
             get<ModelsDevUpdater>().start()
         }
     }
 
     private fun startRemoteConfigSync() {
         get<AppScope>().launch {
+            // 首帧之后再同步，避免网络请求和设置写入跟冷启动抢 CPU
+            delay(2_000)
             runCatching {
                 get<RemoteConfigSync>().start()
             }.onFailure {
