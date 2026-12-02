@@ -7,6 +7,7 @@ import kotlinx.serialization.json.Json
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.net.URLEncoder
 import kotlin.uuid.Uuid
 
 private const val TAG = "RemoteConfigManager"
@@ -55,14 +56,18 @@ class RemoteConfigManager(
     suspend fun sync(force: Boolean = false): RemoteSyncResult {
         val settings = settingsStore.awaitLoaded()
         if (!settings.remoteConfigEnabled) return RemoteSyncResult.NotConfigured
-        val endpoint = settings.remoteConfigEndpoint.trim()
-        if (endpoint.isEmpty()) return RemoteSyncResult.NotConfigured
+        val userCode = settings.remoteConfigUserCode.trim()
+        if (userCode.isEmpty()) return RemoteSyncResult.Failed("还没有填写用户识别码")
 
-        val config = fetchRemoteConfig(httpClient, json, endpoint) ?: return RemoteSyncResult.Failed("配置拉取失败")
+        val config = fetchRemoteConfig(httpClient, json, buildEndpoint(userCode))
+            ?: return RemoteSyncResult.Failed("配置拉取失败")
         if (config.schemaVersion != REMOTE_CONFIG_SCHEMA_VERSION) {
             return RemoteSyncResult.Failed("配置协议版本不匹配：${config.schemaVersion}")
         }
-        if (!force && config.version <= settings.remoteConfigLastVersion) {
+        // 换了用户就换了一套配置，版本号不能接着上次算
+        val userChanged = userCode != settings.remoteConfigLastUserCode
+        val lastVersion = if (userChanged) 0 else settings.remoteConfigLastVersion
+        if (!force && config.version <= lastVersion) {
             return RemoteSyncResult.UpToDate
         }
 
@@ -70,6 +75,7 @@ class RemoteConfigManager(
         settingsStore.update {
             merged.settings.copy(
                 remoteConfigLastVersion = config.version,
+                remoteConfigLastUserCode = userCode,
                 remoteConfigLastSyncAt = System.currentTimeMillis(),
                 remoteConfigManagedKeys = merged.managedKeys,
             )
@@ -89,6 +95,17 @@ class RemoteConfigManager(
             managedKeys = merged.managedKeys,
         )
     }
+}
+
+/**
+ * 拼出带用户识别码的下发地址。
+ *
+ * 后台按识别码返回该用户专属的配置，不同用户的 MCP 密钥就是在这里区分开的。
+ */
+internal fun buildEndpoint(userCode: String): String {
+    val base = REMOTE_CONFIG_ENDPOINT.trim()
+    val separator = if (base.contains('?')) "&" else "?"
+    return "$base$separator" + "user=" + URLEncoder.encode(userCode, "UTF-8")
 }
 
 /**

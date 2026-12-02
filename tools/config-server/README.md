@@ -30,9 +30,37 @@ node tools/config-server/server.mjs
 ## 用法
 
 1. 浏览器打开 `http://127.0.0.1:3726/`，用表单维护 AI 提供商、MCP 服务和默认助手
-2. 点「保存并下发」。保存即发布，服务端会把 `version` 自动加一
-3. 手机上打开 App，进入「设置 → 企业配置下发」，打开开关，填入下发地址
-   （电脑的局域网 IP，例如 `http://192.168.66.66:3726/rikkahub.json`），点「立即同步」
+2. 在「用户」里给每个人生成一个 6 位识别码，填上他专属的 MCP 密钥
+3. 点「保存并下发」。保存即发布，服务端会把 `version` 自动加一
+4. 把识别码发给对应的人，他在 App 首次启动时填进去，就会拉到自己的配置
+
+App 里的下发地址写死在 `REMOTE_CONFIG_ENDPOINT`，当前是 `https://setup.xins.live/rikkahub.json`，
+用内网穿透把本服务暴露到 `setup.xins.live` 上即可，穿透配置要带上 `/rikkahub.json` 这个路径。
+
+## 用户隔离
+
+每个用户一份覆盖配置，存在 `.local/config/users.json`：
+
+```json
+{
+  "123456": {
+    "name": "张三",
+    "version": 1,
+    "overrides": {
+      "mcpServers": {
+        "internal-search": {
+          "headers": [{ "name": "Authorization", "value": "Bearer 张三的Token" }]
+        }
+      }
+    }
+  }
+}
+```
+
+覆盖按条目粒度生效：只替换 `internal-search` 这个 MCP 服务的请求头，其余还是基础配置。
+
+客户端请求带识别码：`GET /rikkahub.json?user=123456`。
+下发给该用户的版本号是 `基础版本 + 用户版本`，两者都单调递增，加起来也单调递增。
 
 客户端只在 `version` 变大时才应用配置，所以改完配置只要保存，客户端下次同步就能拿到。
 
@@ -44,6 +72,9 @@ node tools/config-server/server.mjs
 | `GET` | `/rikkahub.json` | 下发用的配置，客户端拉这个 |
 | `GET` | `/api/config` | 当前配置（管理页用） |
 | `PUT` | `/api/config` | 保存配置，服务端校验并把版本号加一 |
+| `GET` | `/api/users` | 用户列表和各自的覆盖配置 |
+| `PUT` | `/api/users` | 保存用户列表，用户改了自己的密钥后版本号加一 |
+| `POST` | `/api/users/generate` | 生成一个没用过的 6 位识别码 |
 | `POST` | `/api/config/bump` | 只把版本号加一（手动改过 JSON 文件时用） |
 | `GET` | `/api/status` | 当前版本和条目数 |
 | `GET` | `/api/logs` | 最近请求记录 |
@@ -56,6 +87,7 @@ node tools/config-server/server.mjs
 - `key` 不能为空、同一类目下不能重复
 - 提供商类型只能是 `openai` / `google` / `claude`，MCP 类型只能是 `sse` / `streamable_http`
 - 助手的 `providerKey` / `modelKey` / `mcpServerKeys` 必须指向真实存在的条目
+- 采样参数（温度、Top P 等）不在协议里，保存时会自动剔除
 
 这样一份坏配置不会被下发到所有手机上。
 

@@ -45,6 +45,8 @@ class RemoteConfigSync(
     private suspend fun syncIfDue() {
         val settings = settingsStore.awaitLoaded()
         if (!settings.remoteConfigEnabled) return
+        // 还没填用户识别码，同步不了，等用户填了再说
+        if (settings.remoteConfigUserCode.isBlank()) return
         val lastSyncAt = settings.remoteConfigLastSyncAt
         if (lastSyncAt > 0 && System.currentTimeMillis() - lastSyncAt < SYNC_INTERVAL_MILLIS) return
         val result = manager.sync()

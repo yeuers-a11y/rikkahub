@@ -1,6 +1,5 @@
 package me.rerere.rikkahub.data.remote.config
 
-import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.CustomHeader
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelAbility
@@ -208,12 +207,8 @@ object RemoteConfigMerger {
             id = RemoteConfigIds.of(key),
             name = name,
             systemPrompt = systemPrompt,
-            temperature = temperature,
-            topP = topP,
-            maxTokens = maxTokens,
-            reasoningLevel = reasoningLevel?.toReasoningLevel() ?: ReasoningLevel.AUTO,
+            // 采样参数不下发，统一用应用里的默认值
             enableWebSearch = enableWebSearch,
-            contextMessageLimit = contextMessageLimit,
             messageTemplate = messageTemplate,
             streamOutput = streamOutput,
             background = background,
@@ -240,15 +235,5 @@ object RemoteConfigMerger {
         val provider = config.providers.firstOrNull { it.key == providerKey } ?: return null
         if (provider.models.none { it.key == modelKey }) return null
         return RemoteConfigIds.modelOf(providerKey, modelKey)
-    }
-
-    private fun RemoteReasoningLevel.toReasoningLevel(): ReasoningLevel = when (this) {
-        RemoteReasoningLevel.AUTO -> ReasoningLevel.AUTO
-        RemoteReasoningLevel.OFF -> ReasoningLevel.OFF
-        RemoteReasoningLevel.LOW -> ReasoningLevel.LOW
-        RemoteReasoningLevel.MEDIUM -> ReasoningLevel.MEDIUM
-        RemoteReasoningLevel.HIGH -> ReasoningLevel.HIGH
-        RemoteReasoningLevel.XHIGH -> ReasoningLevel.XHIGH
-        RemoteReasoningLevel.MAX -> ReasoningLevel.MAX
     }
 }

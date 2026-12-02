@@ -6,343 +6,584 @@
     <title>RikkaHub 配置下发后台</title>
     <style>
       :root {
-        --bg: #14161a;
-        --panel: #1c1f26;
-        --panel-2: #232730;
-        --line: #333844;
-        --text: #e7e9ee;
-        --muted: #949bab;
-        --accent: #c3463f;
-        --accent-soft: rgba(195, 70, 63, 0.16);
-        --ok: #4ea172;
-        --warn: #d9a441;
-        --err: #d4574f;
+        --brand: #c3463f;
+        --brand-strong: #a53a34;
+        --brand-weak: #fdf1f0;
+        --bg: #f5f5f7;
+        --surface: #ffffff;
+        --surface-2: #fafafb;
+        --line: #e6e6ea;
+        --line-strong: #d6d6dc;
+        --text: #16181d;
+        --muted: #6d7480;
+        --ok: #17936b;
+        --ok-weak: #e8f6f0;
+        --radius: 14px;
+        --shadow: 0 1px 2px rgba(16, 18, 23, 0.04), 0 8px 24px rgba(16, 18, 23, 0.06);
+        --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --brand-weak: #2a1c1b;
+          --bg: #0e1014;
+          --surface: #171a20;
+          --surface-2: #1c2027;
+          --line: #272b34;
+          --line-strong: #333844;
+          --text: #e9ebef;
+          --muted: #98a0ad;
+          --ok: #3fbd8f;
+          --ok-weak: #16281f;
+          --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 8px 24px rgba(0, 0, 0, 0.35);
+        }
       }
       * {
         box-sizing: border-box;
+      }
+      html,
+      body {
+        height: 100%;
       }
       body {
         margin: 0;
         background: var(--bg);
         color: var(--text);
-        font:
-          14px/1.55 -apple-system,
-          "PingFang SC",
-          "Microsoft YaHei",
-          sans-serif;
+        font: 14px/1.6 -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+        -webkit-font-smoothing: antialiased;
       }
-      header {
+      .app {
+        display: grid;
+        grid-template-columns: 248px minmax(0, 1fr);
+        min-height: 100vh;
+      }
+
+      /* ---------- 侧边栏 ---------- */
+      .sidebar {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 20px 14px;
+        background: var(--surface);
+        border-right: 1px solid var(--line);
         position: sticky;
         top: 0;
-        z-index: 10;
+        height: 100vh;
+      }
+      .brand {
         display: flex;
-        flex-wrap: wrap;
-        gap: 12px;
         align-items: center;
-        padding: 14px 20px;
-        background: var(--panel);
-        border-bottom: 1px solid var(--line);
+        gap: 11px;
+        padding: 4px 8px 18px;
       }
-      header h1 {
-        margin: 0;
-        font-size: 17px;
-        font-weight: 600;
+      .brand-mark {
+        width: 38px;
+        height: 38px;
+        border-radius: 11px;
+        object-fit: cover;
+        flex: none;
+        box-shadow: 0 3px 10px rgba(195, 70, 63, 0.3);
       }
-      .meta {
-        display: flex;
-        gap: 14px;
-        flex-wrap: wrap;
-        color: var(--muted);
+      .brand-text b {
+        display: block;
+        font-size: 14.5px;
+        font-weight: 650;
+        letter-spacing: 0.2px;
+      }
+      .brand-text span {
         font-size: 12px;
-      }
-      .meta b {
-        color: var(--text);
-        font-weight: 500;
-      }
-      .spacer {
-        flex: 1;
-      }
-      button {
-        padding: 7px 14px;
-        border: 1px solid var(--line);
-        border-radius: 8px;
-        background: var(--panel-2);
-        color: var(--text);
-        font-size: 13px;
-        cursor: pointer;
-      }
-      button:hover {
-        border-color: #4a5060;
-      }
-      button.primary {
-        border-color: var(--accent);
-        background: var(--accent);
-        color: #fff;
-        font-weight: 600;
-      }
-      button.ghost {
-        border-color: transparent;
-        background: transparent;
         color: var(--muted);
-        padding: 4px 8px;
       }
-      button.ghost:hover {
-        color: var(--text);
-        background: var(--panel-2);
+      .nav {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
       }
-      main {
-        display: grid;
-        grid-template-columns: minmax(0, 1fr) 380px;
-        gap: 18px;
-        padding: 18px 20px 60px;
-        align-items: start;
-      }
-      @media (max-width: 1100px) {
-        main {
-          grid-template-columns: minmax(0, 1fr);
-        }
-      }
-      section {
-        margin-bottom: 18px;
-      }
-      .section-head {
+      .nav button {
         display: flex;
         align-items: center;
         gap: 10px;
-        margin-bottom: 10px;
+        width: 100%;
+        padding: 9px 11px;
+        border: 0;
+        border-radius: 10px;
+        background: transparent;
+        color: var(--muted);
+        font: inherit;
+        font-size: 13.5px;
+        text-align: left;
+        cursor: pointer;
       }
-      .section-head h2 {
-        margin: 0;
-        font-size: 15px;
+      .nav button:hover {
+        background: var(--surface-2);
+        color: var(--text);
+      }
+      .nav button.active {
+        background: var(--brand-weak);
+        color: var(--brand);
         font-weight: 600;
       }
-      .section-head .count {
-        color: var(--muted);
-        font-size: 12px;
-      }
-      .card {
-        background: var(--panel);
+      .nav .count {
+        margin-left: auto;
+        padding: 1px 7px;
+        border-radius: 20px;
+        background: var(--surface-2);
         border: 1px solid var(--line);
+        font-size: 11px;
+        font-variant-numeric: tabular-nums;
+      }
+      .nav button.active .count {
+        background: var(--brand);
+        border-color: var(--brand);
+        color: #fff;
+      }
+      .sidebar-foot {
+        margin-top: auto;
+        padding: 12px;
         border-radius: 12px;
-        padding: 14px;
-        margin-bottom: 12px;
+        background: var(--surface-2);
+        border: 1px solid var(--line);
+      }
+      .sidebar-foot h4 {
+        margin: 0 0 6px;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--muted);
+        letter-spacing: 0.4px;
+      }
+      .sidebar-foot code {
+        display: block;
+        font: 11.5px/1.6 var(--mono);
+        word-break: break-all;
+        color: var(--text);
+      }
+      .sidebar-foot .row {
+        display: flex;
+        gap: 6px;
+        margin-top: 10px;
+      }
+
+      /* ---------- 主区域 ---------- */
+      main {
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+      }
+      .topbar {
+        position: sticky;
+        top: 0;
+        z-index: 5;
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        padding: 18px 30px;
+        background: color-mix(in srgb, var(--bg) 88%, transparent);
+        backdrop-filter: blur(8px);
+        border-bottom: 1px solid var(--line);
+      }
+      .topbar h1 {
+        margin: 0;
+        font-size: 19px;
+        font-weight: 650;
+        letter-spacing: -0.2px;
+      }
+      .topbar p {
+        margin: 2px 0 0;
+        font-size: 13px;
+        color: var(--muted);
+      }
+      .topbar .actions {
+        margin-left: auto;
+        display: flex;
+        gap: 8px;
+      }
+      .content {
+        padding: 24px 30px 64px;
+        max-width: 1180px;
+        width: 100%;
+      }
+
+      /* ---------- 控件 ---------- */
+      button {
+        font: inherit;
+        cursor: pointer;
+      }
+      .btn {
+        padding: 8px 14px;
+        border: 1px solid var(--line-strong);
+        border-radius: 10px;
+        background: var(--surface);
+        color: var(--text);
+        font-size: 13px;
+        transition: 0.15s;
+      }
+      .btn:hover {
+        border-color: var(--brand);
+        color: var(--brand);
+      }
+      .btn.primary {
+        border-color: var(--brand);
+        background: var(--brand);
+        color: #fff;
+        font-weight: 600;
+      }
+      .btn.primary:hover {
+        background: var(--brand-strong);
+        border-color: var(--brand-strong);
+        color: #fff;
+      }
+      .btn.primary:disabled {
+        opacity: 0.5;
+        cursor: not-allowed;
+      }
+      .btn.small {
+        padding: 5px 10px;
+        font-size: 12.5px;
+        border-radius: 8px;
+      }
+      .btn.ghost {
+        border-color: transparent;
+        background: transparent;
+        color: var(--muted);
+      }
+      .btn.ghost:hover {
+        background: var(--surface-2);
+        color: var(--text);
+        border-color: transparent;
+      }
+      .btn.danger:hover {
+        border-color: var(--brand);
+        color: var(--brand);
+      }
+      input[type="text"],
+      input[type="number"],
+      input[type="password"],
+      select,
+      textarea {
+        width: 100%;
+        padding: 8px 11px;
+        border: 1px solid var(--line-strong);
+        border-radius: 9px;
+        background: var(--surface);
+        color: var(--text);
+        font: inherit;
+        font-size: 13.5px;
+        transition: 0.15s;
+      }
+      input:focus,
+      select:focus,
+      textarea:focus {
+        outline: none;
+        border-color: var(--brand);
+        box-shadow: 0 0 0 3px color-mix(in srgb, var(--brand) 14%, transparent);
+      }
+      input[readonly] {
+        background: var(--surface-2);
+        color: var(--muted);
+        font-family: var(--mono);
+      }
+      textarea {
+        min-height: 78px;
+        resize: vertical;
+        line-height: 1.6;
+      }
+      .field {
+        display: block;
+      }
+      .field > span {
+        display: block;
+        margin-bottom: 5px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .field > span b {
+        color: var(--text);
+        font-weight: 500;
+      }
+      .switch {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 13px;
+        cursor: pointer;
+        user-select: none;
+      }
+      .switch input {
+        appearance: none;
+        width: 34px;
+        height: 20px;
+        border-radius: 20px;
+        background: var(--line-strong);
+        position: relative;
+        transition: 0.18s;
+        cursor: pointer;
+        margin: 0;
+        flex: none;
+      }
+      .switch input::after {
+        content: "";
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 16px;
+        height: 16px;
+        border-radius: 50%;
+        background: #fff;
+        transition: 0.18s;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+      }
+      .switch input:checked {
+        background: var(--brand);
+      }
+      .switch input:checked::after {
+        transform: translateX(14px);
+      }
+
+      /* ---------- 卡片 ---------- */
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--line);
+        border-radius: var(--radius);
+        box-shadow: var(--shadow);
+        margin-bottom: 14px;
+        overflow: hidden;
       }
       .card-head {
         display: flex;
         align-items: center;
-        gap: 8px;
-        margin-bottom: 10px;
+        gap: 10px;
+        padding: 14px 18px;
+        border-bottom: 1px solid var(--line);
+        background: var(--surface-2);
       }
       .card-head .title {
         font-weight: 600;
+        font-size: 14.5px;
       }
-      .card-head .tag {
-        padding: 1px 7px;
+      .card-head .spacer {
+        flex: 1;
+      }
+      .card-body {
+        padding: 16px 18px;
+      }
+      .chip {
+        padding: 2px 9px;
         border-radius: 20px;
-        background: var(--panel-2);
+        background: var(--surface);
+        border: 1px solid var(--line);
+        font-size: 11.5px;
         color: var(--muted);
-        font-size: 11px;
+        font-family: var(--mono);
       }
-      .card-head .tag.locked {
-        background: var(--accent-soft);
-        color: #e58f89;
+      .chip.brand {
+        background: var(--brand-weak);
+        border-color: transparent;
+        color: var(--brand);
+        font-weight: 600;
+      }
+      .chip.ok {
+        background: var(--ok-weak);
+        border-color: transparent;
+        color: var(--ok);
+        font-weight: 600;
       }
       .grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-        gap: 10px;
+        grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+        gap: 12px 14px;
       }
-      label {
-        display: block;
-        color: var(--muted);
-        font-size: 12px;
-      }
-      label > input,
-      label > select,
-      label > textarea {
-        width: 100%;
-        margin-top: 4px;
-        padding: 7px 9px;
-        border: 1px solid var(--line);
-        border-radius: 8px;
-        background: var(--panel-2);
-        color: var(--text);
-        font: inherit;
-      }
-      label > textarea {
-        min-height: 74px;
-        resize: vertical;
-      }
-      label > input:focus,
-      label > select:focus,
-      label > textarea:focus {
-        outline: none;
-        border-color: var(--accent);
-      }
-      .check {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        color: var(--text);
-        font-size: 13px;
-      }
-      .check input {
-        accent-color: var(--accent);
-      }
-      .sub {
-        margin-top: 12px;
-        padding-top: 12px;
+      .divider {
+        margin: 16px 0 12px;
+        padding-top: 14px;
         border-top: 1px dashed var(--line);
       }
       .sub-head {
         display: flex;
         align-items: center;
-        gap: 8px;
-        margin-bottom: 8px;
+        gap: 10px;
+        margin-bottom: 10px;
+        font-size: 12.5px;
         color: var(--muted);
-        font-size: 12px;
+      }
+      .sub-head b {
+        color: var(--text);
+        font-size: 13px;
       }
       .row {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-        gap: 8px;
-        align-items: end;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        align-items: flex-end;
         margin-bottom: 8px;
       }
-      aside {
-        position: sticky;
-        top: 76px;
+      .row > * {
+        flex: 1 1 130px;
+        min-width: 0;
       }
-      .panel {
-        background: var(--panel);
+      .row > button {
+        flex: 0 0 auto;
+      }
+      .switches {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 16px;
+        margin-top: 14px;
+      }
+      .empty {
+        padding: 44px 20px;
+        border: 1px dashed var(--line-strong);
+        border-radius: var(--radius);
+        background: var(--surface);
+        text-align: center;
+        color: var(--muted);
+      }
+      .empty b {
+        display: block;
+        color: var(--text);
+        font-size: 15px;
+        margin-bottom: 4px;
+      }
+
+      /* ---------- 概览 ---------- */
+      .stats {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+        gap: 12px;
+        margin-bottom: 16px;
+      }
+      .stat {
+        padding: 16px 18px;
+        background: var(--surface);
         border: 1px solid var(--line);
-        border-radius: 12px;
-        padding: 14px;
-        margin-bottom: 14px;
+        border-radius: var(--radius);
+        box-shadow: var(--shadow);
       }
-      .panel h3 {
-        margin: 0 0 10px;
-        font-size: 13px;
-        font-weight: 600;
+      .stat span {
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .stat b {
+        display: block;
+        margin-top: 4px;
+        font-size: 25px;
+        font-weight: 650;
+        letter-spacing: -0.5px;
+        font-variant-numeric: tabular-nums;
+      }
+      .two-col {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        gap: 14px;
+      }
+      @media (max-width: 980px) {
+        .two-col {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        .app {
+          grid-template-columns: 1fr;
+        }
+        .sidebar {
+          position: static;
+          height: auto;
+        }
       }
       pre {
         margin: 0;
-        padding: 10px;
-        max-height: 340px;
+        padding: 14px;
+        max-height: 420px;
         overflow: auto;
-        border-radius: 8px;
-        background: #101216;
-        color: #c9d1d9;
-        font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+        border-radius: 10px;
+        background: var(--surface-2);
+        border: 1px solid var(--line);
+        font: 12px/1.65 var(--mono);
         white-space: pre-wrap;
         word-break: break-all;
       }
+      .logs {
+        max-height: 320px;
+        overflow: auto;
+        font: 12px/1.9 var(--mono);
+        color: var(--muted);
+      }
+      .logs b {
+        color: var(--text);
+        font-weight: 500;
+      }
+      .user-code {
+        font: 600 22px/1 var(--mono);
+        letter-spacing: 4px;
+        color: var(--brand);
+      }
       .toast {
         position: fixed;
-        right: 20px;
-        bottom: 20px;
+        right: 24px;
+        bottom: 24px;
         max-width: 460px;
-        padding: 12px 16px;
-        border-radius: 10px;
-        background: var(--panel-2);
+        padding: 13px 17px;
+        border-radius: 12px;
+        background: var(--surface);
         border: 1px solid var(--line);
-        box-shadow: 0 8px 30px rgba(0, 0, 0, 0.45);
+        box-shadow: 0 10px 40px rgba(0, 0, 0, 0.18);
         white-space: pre-wrap;
+        font-size: 13.5px;
       }
       .toast.ok {
-        border-color: var(--ok);
+        border-left: 3px solid var(--ok);
       }
       .toast.err {
-        border-color: var(--err);
-      }
-      .logs {
-        max-height: 240px;
-        overflow: auto;
-        font: 12px/1.7 ui-monospace, SFMono-Regular, Menlo, monospace;
-        color: var(--muted);
-      }
-      .logs div {
-        white-space: nowrap;
-      }
-      .empty {
-        padding: 18px;
-        border: 1px dashed var(--line);
-        border-radius: 12px;
-        color: var(--muted);
-        text-align: center;
+        border-left: 3px solid var(--brand);
       }
     </style>
   </head>
   <body>
-    <header>
-      <h1>RikkaHub 配置下发后台</h1>
-      <div class="meta">
-        <span>版本 <b id="m-version">-</b></span>
-        <span>提供商 <b id="m-providers">-</b></span>
-        <span>MCP <b id="m-mcp">-</b></span>
-        <span>助手 <b id="m-assistants">-</b></span>
-      </div>
-      <div class="spacer"></div>
-      <button id="btn-reload">重新加载</button>
-      <button id="btn-save" class="primary">保存并下发</button>
-    </header>
-
-    <main>
-      <div>
-        <section>
-          <div class="section-head">
-            <h2>AI 提供商</h2>
-            <span class="count" id="c-providers"></span>
-            <div class="spacer"></div>
-            <button data-add="provider">+ 添加提供商</button>
+    <div class="app">
+      <aside class="sidebar">
+        <div class="brand">
+          <img class="brand-mark" src="/logo.png" alt="" />
+          <div class="brand-text">
+            <b>RikkaHub</b>
+            <span>配置下发后台</span>
           </div>
-          <div id="list-providers"></div>
-        </section>
-
-        <section>
-          <div class="section-head">
-            <h2>MCP 服务</h2>
-            <span class="count" id="c-mcp"></span>
-            <div class="spacer"></div>
-            <button data-add="mcp">+ 添加 MCP 服务</button>
-          </div>
-          <div id="list-mcp"></div>
-        </section>
-
-        <section>
-          <div class="section-head">
-            <h2>默认助手</h2>
-            <span class="count" id="c-assistants"></span>
-            <div class="spacer"></div>
-            <button data-add="assistant">+ 添加助手</button>
-          </div>
-          <div id="list-assistants"></div>
-        </section>
-      </div>
-
-      <aside>
-        <div class="panel">
-          <h3>下发地址</h3>
-          <pre id="endpoint"></pre>
-          <button id="btn-copy" class="ghost">复制地址</button>
         </div>
-        <div class="panel">
-          <h3>配置预览</h3>
-          <pre id="preview"></pre>
-        </div>
-        <div class="panel">
-          <h3>最近请求</h3>
-          <div class="logs" id="logs">-</div>
+        <nav class="nav" id="nav">
+          <button data-view="overview">概览</button>
+          <button data-view="providers">AI 提供商 <span class="count" id="n-providers">0</span></button>
+          <button data-view="mcp">MCP 服务 <span class="count" id="n-mcp">0</span></button>
+          <button data-view="assistants">默认助手 <span class="count" id="n-assistants">0</span></button>
+          <button data-view="users">用户 <span class="count" id="n-users">0</span></button>
+        </nav>
+        <div class="sidebar-foot">
+          <h4>下发地址</h4>
+          <code id="endpoint"></code>
+          <div class="row">
+            <button class="btn small" id="btn-copy">复制</button>
+          </div>
         </div>
       </aside>
-    </main>
+
+      <main>
+        <header class="topbar">
+          <div>
+            <h1 id="view-title">概览</h1>
+            <p id="view-desc">配置当前状态与下发情况</p>
+          </div>
+          <div class="actions">
+            <button class="btn" id="btn-add" hidden></button>
+            <button class="btn" id="btn-reload">重新加载</button>
+            <button class="btn primary" id="btn-save">保存并下发</button>
+          </div>
+        </header>
+        <div class="content" id="content"></div>
+      </main>
+    </div>
 
     <script>
       const PROVIDER_TYPES = ["openai", "google", "claude"];
       const MCP_TYPES = ["sse", "streamable_http"];
-      const REASONING_LEVELS = ["auto", "off", "low", "medium", "high", "xhigh", "max"];
 
       let config = { schemaVersion: 1, version: 0, providers: [], assistants: [], mcpServers: [] };
+      // 用户列表：每位用户一份覆盖配置（主要是自己的 MCP 密钥）
+      let users = [];
+      let view = "overview";
 
       const $ = (selector) => document.querySelector(selector);
       const escape = (value) =>
@@ -350,12 +591,19 @@
           ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
         );
 
-      function setPath(target, path, value) {
+      // users 是独立于 config 的一份数据，路径以 users. 开头时从 users 里取
+      function resolve(path) {
         const parts = path.split(".");
-        let node = target;
+        if (parts[0] === "users") return { root: users, parts: parts.slice(1) };
+        return { root: config, parts };
+      }
+
+      function setPath(path, value) {
+        const { root, parts } = resolve(path);
+        let node = root;
         for (let i = 0; i < parts.length - 1; i++) {
           const key = /^\d+$/.test(parts[i]) ? Number(parts[i]) : parts[i];
-          if (node[key] == null) node[key] = {};
+          if (node[key] == null) node[key] = /^\d+$/.test(parts[i + 1]) ? [] : {};
           node = node[key];
         }
         const last = /^\d+$/.test(parts[parts.length - 1])
@@ -364,36 +612,48 @@
         node[last] = value;
       }
 
+      // 多选字段（MCP 服务列表）的路径指向数组本身，取出来就地改
+      function setPathTarget(path) {
+        const { root, parts } = resolve(path);
+        let node = root;
+        for (let i = 0; i < parts.length - 1; i++) {
+          const key = /^\d+$/.test(parts[i]) ? Number(parts[i]) : parts[i];
+          if (node[key] == null) node[key] = [];
+          node = node[key];
+        }
+        const last = parts[parts.length - 1];
+        if (!Array.isArray(node[last])) node[last] = [];
+        return node[last];
+      }
+
       function toast(message, kind = "") {
         document.querySelectorAll(".toast").forEach((node) => node.remove());
         const box = document.createElement("div");
         box.className = `toast ${kind}`;
         box.textContent = message;
         document.body.appendChild(box);
-        setTimeout(() => box.remove(), kind === "err" ? 8000 : 3000);
+        setTimeout(() => box.remove(), kind === "err" ? 9000 : 3200);
       }
 
+      /* ---------- 表单片段 ---------- */
       function textField(label, path, value, placeholder = "") {
-        return `<label>${label}<input type="text" data-path="${path}" value="${escape(value)}" placeholder="${escape(placeholder)}" /></label>`;
+        return `<label class="field"><span>${label}</span><input type="text" data-path="${path}" value="${escape(value)}" placeholder="${escape(placeholder)}" /></label>`;
       }
-
       function numberField(label, path, value, step = "1") {
-        return `<label>${label}<input type="number" data-path="${path}" value="${escape(value)}" step="${step}" /></label>`;
+        return `<label class="field"><span>${label}</span><input type="number" data-path="${path}" value="${escape(value)}" step="${step}" /></label>`;
       }
-
       function selectField(label, path, value, options) {
         const items = options
           .map(
             (option) =>
-              `<option value="${escape(option)}"${option === value ? " selected" : ""}>${escape(option)}</option>`,
+              `<option value="${escape(option)}"${option === value ? " selected" : ""}>${escape(option || "（不指定）")}</option>`,
           )
           .join("");
-        return `<label>${label}<select data-path="${path}">${items}</select></label>`;
+        return `<label class="field"><span>${label}</span><select data-path="${path}">${items}</select></label>`;
       }
-
-      function checkField(label, path, value, option) {
+      function switchField(label, path, value, option) {
         const extra = option ? ` data-value="${escape(option)}"` : "";
-        return `<label class="check"><input type="checkbox" data-path="${path}"${extra}${value ? " checked" : ""} />${label}</label>`;
+        return `<label class="switch"><input type="checkbox" data-path="${path}"${extra}${value ? " checked" : ""} />${label}</label>`;
       }
 
       function headersEditor(path, headers) {
@@ -403,16 +663,17 @@
               <div class="row">
                 ${textField("名称", `${path}.${index}.name`, header.name)}
                 ${textField("值", `${path}.${index}.value`, header.value)}
-                <button class="ghost" data-remove="${path}.${index}">移除</button>
+                <button class="btn small ghost danger" data-remove="${path}.${index}">移除</button>
               </div>`,
           )
           .join("");
-        return `<div class="sub">
-          <div class="sub-head"><span>请求头</span><button class="ghost" data-add-header="${path}">+ 添加</button></div>
-          ${rows || '<div class="count">没有请求头</div>'}
+        return `<div class="divider">
+          <div class="sub-head"><b>请求头</b><button class="btn small ghost" data-add-header="${path}">+ 添加</button></div>
+          ${rows || '<div class="sub-head">没有请求头</div>'}
         </div>`;
       }
 
+      /* ---------- 各分区卡片 ---------- */
       function providerCard(provider, index) {
         const path = `providers.${index}`;
         const models = (provider.models ?? [])
@@ -423,38 +684,41 @@
                 ${textField("模型 ID", `${path}.models.${modelIndex}.modelId`, model.modelId, "如 glm-4.6")}
                 ${textField("显示名", `${path}.models.${modelIndex}.displayName`, model.displayName)}
                 ${numberField("上下文长度", `${path}.models.${modelIndex}.contextLength`, model.contextLength)}
-                <button class="ghost" data-remove="${path}.models.${modelIndex}">移除</button>
+                <button class="btn small ghost danger" data-remove="${path}.models.${modelIndex}">移除</button>
               </div>
-              <div class="row">
-                ${checkField("启用", `${path}.models.${modelIndex}.enabled`, model.enabled !== false)}
-                ${checkField("工具调用", `${path}.models.${modelIndex}.abilities`, (model.abilities ?? []).includes("tool"), "tool")}
-                ${checkField("推理", `${path}.models.${modelIndex}.abilities`, (model.abilities ?? []).includes("reasoning"), "reasoning")}
-              </div>`,
+              <div class="switches">
+                ${switchField("启用", `${path}.models.${modelIndex}.enabled`, model.enabled !== false)}
+                ${switchField("工具调用", `${path}.models.${modelIndex}.abilities`, (model.abilities ?? []).includes("tool"), "tool")}
+                ${switchField("推理", `${path}.models.${modelIndex}.abilities`, (model.abilities ?? []).includes("reasoning"), "reasoning")}
+              </div>
+              <div class="divider"></div>`,
           )
           .join("");
         return `<div class="card">
           <div class="card-head">
             <span class="title">${escape(provider.name || "未命名提供商")}</span>
-            <span class="tag">${escape(provider.type || "openai")}</span>
-            ${provider.locked ? '<span class="tag locked">强制覆盖</span>' : ""}
-            <div class="spacer"></div>
-            <button class="ghost" data-remove="providers.${index}">删除</button>
+            <span class="chip">${escape(provider.type || "openai")}</span>
+            ${provider.locked ? '<span class="chip brand">强制覆盖</span>' : ""}
+            <span class="spacer"></span>
+            <button class="btn small ghost danger" data-remove="providers.${index}">删除</button>
           </div>
-          <div class="grid">
-            ${textField("标识 key", `${path}.key`, provider.key, "英文唯一标识")}
-            ${textField("名称", `${path}.name`, provider.name)}
-            ${selectField("类型", `${path}.type`, provider.type, PROVIDER_TYPES)}
-            ${textField("接口地址", `${path}.baseUrl`, provider.baseUrl, "https://.../v1")}
-            ${textField("API Key", `${path}.apiKey`, provider.apiKey)}
-          </div>
-          <div class="row" style="margin-top: 10px">
-            ${checkField("启用", `${path}.enabled`, provider.enabled !== false)}
-            ${checkField("强制覆盖本地同名配置", `${path}.locked`, provider.locked)}
-          </div>
-          ${headersEditor(`${path}.customHeaders`, provider.customHeaders)}
-          <div class="sub">
-            <div class="sub-head"><span>模型</span><button class="ghost" data-add-model="${index}">+ 添加模型</button></div>
-            ${models || '<div class="count">还没有模型</div>'}
+          <div class="card-body">
+            <div class="grid">
+              ${textField("标识 key", `${path}.key`, provider.key, "英文唯一标识")}
+              ${textField("名称", `${path}.name`, provider.name)}
+              ${selectField("类型", `${path}.type`, provider.type, PROVIDER_TYPES)}
+              ${textField("接口地址", `${path}.baseUrl`, provider.baseUrl, "https://.../v1")}
+              ${textField("API Key", `${path}.apiKey`, provider.apiKey)}
+            </div>
+            <div class="switches">
+              ${switchField("启用", `${path}.enabled`, provider.enabled !== false)}
+              ${switchField("强制覆盖本地同名配置", `${path}.locked`, provider.locked)}
+            </div>
+            ${headersEditor(`${path}.customHeaders`, provider.customHeaders)}
+            <div class="divider">
+              <div class="sub-head"><b>模型</b><button class="btn small ghost" data-add-model="${index}">+ 添加模型</button></div>
+              ${models || '<div class="sub-head">还没有模型</div>'}
+            </div>
           </div>
         </div>`;
       }
@@ -464,22 +728,24 @@
         return `<div class="card">
           <div class="card-head">
             <span class="title">${escape(mcp.name || "未命名 MCP 服务")}</span>
-            <span class="tag">${escape(mcp.type || "streamable_http")}</span>
-            ${mcp.locked ? '<span class="tag locked">强制覆盖</span>' : ""}
-            <div class="spacer"></div>
-            <button class="ghost" data-remove="mcpServers.${index}">删除</button>
+            <span class="chip">${escape(mcp.type || "streamable_http")}</span>
+            ${mcp.locked ? '<span class="chip brand">强制覆盖</span>' : ""}
+            <span class="spacer"></span>
+            <button class="btn small ghost danger" data-remove="mcpServers.${index}">删除</button>
           </div>
-          <div class="grid">
-            ${textField("标识 key", `${path}.key`, mcp.key, "英文唯一标识")}
-            ${textField("名称", `${path}.name`, mcp.name)}
-            ${selectField("类型", `${path}.type`, mcp.type, MCP_TYPES)}
-            ${textField("地址", `${path}.url`, mcp.url, "https://.../sse")}
+          <div class="card-body">
+            <div class="grid">
+              ${textField("标识 key", `${path}.key`, mcp.key, "英文唯一标识")}
+              ${textField("名称", `${path}.name`, mcp.name)}
+              ${selectField("类型", `${path}.type`, mcp.type, MCP_TYPES)}
+              ${textField("地址", `${path}.url`, mcp.url, "https://.../sse")}
+            </div>
+            <div class="switches">
+              ${switchField("启用", `${path}.enabled`, mcp.enabled !== false)}
+              ${switchField("强制覆盖本地同名配置", `${path}.locked`, mcp.locked)}
+            </div>
+            ${headersEditor(`${path}.headers`, mcp.headers)}
           </div>
-          <div class="row" style="margin-top: 10px">
-            ${checkField("启用", `${path}.enabled`, mcp.enabled !== false)}
-            ${checkField("强制覆盖本地同名配置", `${path}.locked`, mcp.locked)}
-          </div>
-          ${headersEditor(`${path}.headers`, mcp.headers)}
         </div>`;
       }
 
@@ -490,7 +756,7 @@
         const modelKeys = (provider?.models ?? []).map((model) => model.key);
         const mcpChecks = config.mcpServers
           .map(
-            (mcp) => `<label class="check">
+            (mcp) => `<label class="switch">
               <input type="checkbox" data-path="${path}.mcpServerKeys" data-value="${escape(mcp.key)}"${(assistant.mcpServerKeys ?? []).includes(mcp.key) ? " checked" : ""} />
               ${escape(mcp.name || mcp.key)}
             </label>`,
@@ -499,65 +765,174 @@
         return `<div class="card">
           <div class="card-head">
             <span class="title">${escape(assistant.name || "未命名助手")}</span>
-            ${assistant.locked ? '<span class="tag locked">强制覆盖</span>' : ""}
-            <div class="spacer"></div>
-            <button class="ghost" data-remove="assistants.${index}">删除</button>
+            ${assistant.locked ? '<span class="chip brand">强制覆盖</span>' : ""}
+            <span class="spacer"></span>
+            <button class="btn small ghost danger" data-remove="assistants.${index}">删除</button>
           </div>
-          <div class="grid">
-            ${textField("标识 key", `${path}.key`, assistant.key, "英文唯一标识")}
-            ${textField("名称", `${path}.name`, assistant.name)}
-            ${selectField("提供商", `${path}.providerKey`, assistant.providerKey ?? "", ["", ...providerKeys])}
-            ${selectField("模型", `${path}.modelKey`, assistant.modelKey ?? "", ["", ...modelKeys])}
-            ${selectField("推理等级", `${path}.reasoningLevel`, assistant.reasoningLevel ?? "", ["", ...REASONING_LEVELS])}
-            ${numberField("温度", `${path}.temperature`, assistant.temperature ?? "", "0.1")}
-            ${numberField("Top P", `${path}.topP`, assistant.topP ?? "", "0.1")}
-            ${numberField("最大 token", `${path}.maxTokens`, assistant.maxTokens ?? "", "1")}
-            ${numberField("上下文消息条数", `${path}.contextMessageLimit`, assistant.contextMessageLimit ?? 0)}
-          </div>
-          <div class="sub">
-            ${textField("系统提示词", `${path}.systemPrompt`, assistant.systemPrompt, "留空则使用应用默认提示词")}
-          </div>
-          <div class="row" style="margin-top: 10px">
-            ${checkField("强制覆盖本地同名配置", `${path}.locked`, assistant.locked)}
-            ${checkField("允许会话级系统提示词", `${path}.allowConversationSystemPrompt`, assistant.allowConversationSystemPrompt)}
-            ${checkField("开启内置网页搜索", `${path}.enableWebSearch`, assistant.enableWebSearch)}
-            ${checkField("流式输出", `${path}.streamOutput`, assistant.streamOutput !== false)}
-          </div>
-          <div class="sub">
-            <div class="sub-head"><span>启用的 MCP 服务</span></div>
-            ${mcpChecks || '<div class="count">还没有 MCP 服务</div>'}
+          <div class="card-body">
+            <div class="grid">
+              ${textField("标识 key", `${path}.key`, assistant.key, "英文唯一标识")}
+              ${textField("名称", `${path}.name`, assistant.name)}
+              ${selectField("提供商", `${path}.providerKey`, assistant.providerKey ?? "", ["", ...providerKeys])}
+              ${selectField("模型", `${path}.modelKey`, assistant.modelKey ?? "", ["", ...modelKeys])}
+            </div>
+            <div class="divider">
+              ${textField("系统提示词", `${path}.systemPrompt`, assistant.systemPrompt, "留空则使用应用默认提示词")}
+            </div>
+            <div class="switches">
+              ${switchField("强制覆盖本地同名配置", `${path}.locked`, assistant.locked)}
+              ${switchField("允许会话级系统提示词", `${path}.allowConversationSystemPrompt`, assistant.allowConversationSystemPrompt)}
+              ${switchField("开启内置网页搜索", `${path}.enableWebSearch`, assistant.enableWebSearch)}
+              ${switchField("流式输出", `${path}.streamOutput`, assistant.streamOutput !== false)}
+            </div>
+            <div class="divider">
+              <div class="sub-head"><b>启用的 MCP 服务</b></div>
+              <div class="switches">${mcpChecks || '<span class="sub-head">还没有 MCP 服务</span>'}</div>
+            </div>
           </div>
         </div>`;
       }
 
-      function render() {
-        $("#list-providers").innerHTML = config.providers.length
-          ? config.providers.map(providerCard).join("")
-          : '<div class="empty">还没有提供商</div>';
-        $("#list-mcp").innerHTML = config.mcpServers.length
-          ? config.mcpServers.map(mcpCard).join("")
-          : '<div class="empty">还没有 MCP 服务</div>';
-        $("#list-assistants").innerHTML = config.assistants.length
-          ? config.assistants.map(assistantCard).join("")
-          : '<div class="empty">还没有助手</div>';
-        $("#c-providers").textContent = `${config.providers.length} 个`;
-        $("#c-mcp").textContent = `${config.mcpServers.length} 个`;
-        $("#c-assistants").textContent = `${config.assistants.length} 个`;
-        $("#m-version").textContent = config.version;
-        $("#m-providers").textContent = config.providers.length;
-        $("#m-mcp").textContent = config.mcpServers.length;
-        $("#m-assistants").textContent = config.assistants.length;
-        updatePreview();
+      function userCard(user, index) {
+        const path = `users.${index}`;
+        const link = `${location.origin}/rikkahub.json?user=${user.code}`;
+        const mcpBlocks = config.mcpServers
+          .map((mcp) => {
+            const headers = user.overrides?.mcpServers?.[mcp.key]?.headers ?? [];
+            const rows = headers
+              .map(
+                (header, headerIndex) => `
+                  <div class="row">
+                    ${textField("名称", `${path}.overrides.mcpServers.${mcp.key}.headers.${headerIndex}.name`, header.name)}
+                    ${textField("值", `${path}.overrides.mcpServers.${mcp.key}.headers.${headerIndex}.value`, header.value)}
+                    <button class="btn small ghost danger" data-remove="${path}.overrides.mcpServers.${mcp.key}.headers.${headerIndex}">移除</button>
+                  </div>`,
+              )
+              .join("");
+            return `<div class="divider">
+              <div class="sub-head"><b>${escape(mcp.name || mcp.key)}</b><button class="btn small ghost" data-add-user-header="${path}|${escape(mcp.key)}">+ 添加请求头</button></div>
+              ${rows || '<div class="sub-head">沿用基础配置</div>'}
+            </div>`;
+          })
+          .join("");
+        return `<div class="card">
+          <div class="card-head">
+            <span class="user-code">${escape(user.code)}</span>
+            <span class="title">${escape(user.name || "未命名用户")}</span>
+            <span class="spacer"></span>
+            <button class="btn small" data-copy="${escape(link)}">复制专属链接</button>
+            <button class="btn small ghost danger" data-remove="users.${index}">删除</button>
+          </div>
+          <div class="card-body">
+            <div class="grid">${textField("姓名", `${path}.name`, user.name)}</div>
+            ${mcpBlocks ? `<div class="divider"><div class="sub-head"><b>专属 MCP 密钥</b></div></div>${mcpBlocks}` : ""}
+            <div class="divider">
+              <div class="sub-head"><b>专属地址</b></div>
+              <pre>${escape(link)}</pre>
+            </div>
+          </div>
+        </div>`;
       }
 
-      function updatePreview() {
-        $("#preview").textContent = JSON.stringify(config, null, 2);
+      /* ---------- 视图 ---------- */
+      const VIEWS = {
+        overview: { title: "概览", desc: "配置当前状态与下发情况" },
+        providers: { title: "AI 提供商", desc: "公司统一的模型接口与可用模型", add: ["provider", "+ 添加提供商"] },
+        mcp: { title: "MCP 服务", desc: "所有用户默认接入的 MCP 服务", add: ["mcp", "+ 添加 MCP 服务"] },
+        assistants: { title: "默认助手", desc: "下发给所有用户的默认助手", add: ["assistant", "+ 添加助手"] },
+        users: { title: "用户", desc: "按用户隔离 MCP 密钥等专属配置", add: ["user", "+ 生成识别码"] },
+      };
+
+      function overviewView(logs) {
+        const stat = (label, value) => `<div class="stat"><span>${label}</span><b>${value}</b></div>`;
+        return `
+          <div class="stats">
+            ${stat("配置版本", "v" + config.version)}
+            ${stat("AI 提供商", config.providers.length)}
+            ${stat("MCP 服务", config.mcpServers.length)}
+            ${stat("默认助手", config.assistants.length)}
+            ${stat("用户", users.length)}
+          </div>
+          <div class="two-col">
+            <div class="card">
+              <div class="card-head"><span class="title">最近请求</span></div>
+              <div class="card-body">
+                <div class="logs">${
+                  logs.length
+                    ? logs
+                        .map(
+                          (entry) =>
+                            `<div><b>${entry.time.slice(11, 19)}</b> ${escape(entry.method)} ${escape(entry.path)} → ${entry.status} <span>(${escape(entry.ip)})</span></div>`,
+                        )
+                        .join("")
+                    : "暂无请求"
+                }</div>
+              </div>
+            </div>
+            <div class="card">
+              <div class="card-head"><span class="title">配置预览</span></div>
+              <div class="card-body"><pre>${escape(JSON.stringify(config, null, 2))}</pre></div>
+            </div>
+          </div>`;
+      }
+
+      function render(logs = []) {
+        $("#n-providers").textContent = config.providers.length;
+        $("#n-mcp").textContent = config.mcpServers.length;
+        $("#n-assistants").textContent = config.assistants.length;
+        $("#n-users").textContent = users.length;
+        document.querySelectorAll("#nav button").forEach((button) => {
+          button.classList.toggle("active", button.dataset.view === view);
+        });
+        $("#view-title").textContent = VIEWS[view].title;
+        $("#view-desc").textContent = VIEWS[view].desc;
+        const addButton = $("#btn-add");
+        if (VIEWS[view].add) {
+          addButton.hidden = false;
+          addButton.textContent = VIEWS[view].add[1];
+          addButton.dataset.add = VIEWS[view].add[0];
+        } else {
+          addButton.hidden = true;
+          addButton.dataset.add = "";
+        }
+
+        let html = "";
+        if (view === "overview") {
+          html = overviewView(logs);
+        } else if (view === "providers") {
+          html =
+            config.providers.map(providerCard).join("") ||
+            `<div class="empty"><b>还没有 AI 提供商</b>用右下角的按钮添加第一个</div>`;
+        } else if (view === "mcp") {
+          html =
+            config.mcpServers.map(mcpCard).join("") ||
+            `<div class="empty"><b>还没有 MCP 服务</b>添加后所有用户默认接入</div>`;
+        } else if (view === "assistants") {
+          html =
+            config.assistants.map(assistantCard).join("") ||
+            `<div class="empty"><b>还没有默认助手</b>助手会随配置一起下发到每个用户</div>`;
+        } else if (view === "users") {
+          html =
+            users.map(userCard).join("") ||
+            `<div class="empty"><b>还没有用户</b>生成识别码后填上他的 MCP 密钥即可</div>`;
+        }
+        $("#content").innerHTML = html;
       }
 
       async function load() {
         const response = await fetch("/api/config");
         config = await response.json();
-        render();
+        const usersResponse = await fetch("/api/users");
+        users = (await usersResponse.json()).users ?? [];
+        render(logs);
+      }
+
+      let logs = [];
+
+      async function loadLogs() {
+        const response = await fetch("/api/logs");
+        logs = await response.json();
+        if (view === "overview") render(logs);
       }
 
       async function save() {
@@ -576,7 +951,17 @@
             return;
           }
           config.version = result.version;
-          updatePreview();
+          const usersResult = await fetch("/api/users", {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ users }),
+          });
+          const usersPayload = await usersResult.json();
+          if (!usersResult.ok) {
+            toast(`配置已保存，但用户保存失败：${usersPayload.error ?? ""}`, "err");
+            return;
+          }
+          render(logs);
           toast(`已保存并下发，配置版本 v${result.version}`, "ok");
           loadLogs();
         } catch (error) {
@@ -586,19 +971,7 @@
         }
       }
 
-      async function loadLogs() {
-        const response = await fetch("/api/logs");
-        const entries = await response.json();
-        $("#logs").innerHTML = entries.length
-          ? entries
-              .map(
-                (entry) =>
-                  `<div>${entry.time.slice(11, 19)} ${entry.method} ${escape(entry.path)} → ${entry.status} (${escape(entry.ip)})</div>`,
-              )
-              .join("")
-          : "-";
-      }
-
+      /* ---------- 事件 ---------- */
       document.addEventListener("input", (event) => {
         const target = event.target;
         if (!target.dataset.path) return;
@@ -616,73 +989,92 @@
           if (target.checked && index < 0) list.push(key);
           if (!target.checked && index >= 0) list.splice(index, 1);
         } else {
-          setPath(config, target.dataset.path, value);
+          setPath(target.dataset.path, value);
         }
-        updatePreview();
+        if (view === "overview") render(logs);
       });
 
-      // 多选字段的路径指向数组本身，取出来就地改
-      function setPathTarget(path) {
-        const parts = path.split(".");
-        let node = config;
-        for (let i = 0; i < parts.length - 1; i++) {
-          const key = /^\d+$/.test(parts[i]) ? Number(parts[i]) : parts[i];
-          if (node[key] == null) node[key] = [];
-          node = node[key];
-        }
-        const last = parts[parts.length - 1];
-        if (!Array.isArray(node[last])) node[last] = [];
-        return node[last];
-      }
-
-      document.addEventListener("click", (event) => {
+      document.addEventListener("click", async (event) => {
         const button = event.target.closest("button");
         if (!button) return;
 
-        if (button.dataset.add) {
-          const kind = button.dataset.add;
-          if (kind === "provider") {
-            config.providers.push({
-              key: `provider-${Date.now() % 100000}`,
-              locked: false,
-              type: "openai",
-              name: "新提供商",
-              enabled: true,
-              baseUrl: "",
-              apiKey: "",
-              customHeaders: [],
-              models: [],
-            });
-          } else if (kind === "mcp") {
-            config.mcpServers.push({
-              key: `mcp-${Date.now() % 100000}`,
-              locked: false,
-              type: "streamable_http",
-              name: "新 MCP 服务",
-              enabled: true,
-              url: "",
-              headers: [],
-            });
-          } else if (kind === "assistant") {
-            config.assistants.push({
-              key: `assistant-${Date.now() % 100000}`,
-              locked: false,
-              name: "新助手",
-              systemPrompt: "",
-              enableWebSearch: false,
-              contextMessageLimit: 0,
-              messageTemplate: "{{ message }}",
-              streamOutput: true,
-              backgroundOpacity: 1,
-              useGradientBackground: false,
-              allowConversationSystemPrompt: false,
-              mcpServerKeys: [],
-            });
-          }
-          render();
+        if (button.dataset.view) {
+          view = button.dataset.view;
+          render(logs);
           return;
         }
 
+        if (button.dataset.add === "provider") {
+          config.providers.push({
+            key: `provider-${Date.now() % 100000}`,
+            locked: false,
+            type: "openai",
+            name: "新提供商",
+            enabled: true,
+            baseUrl: "",
+            apiKey: "",
+            customHeaders: [],
+            models: [],
+          });
+          render(logs);
+          return;
+        }
+        if (button.dataset.add === "mcp") {
+          config.mcpServers.push({
+            key: `mcp-${Date.now() % 100000}`,
+            locked: false,
+            type: "streamable_http",
+            name: "新 MCP 服务",
+            enabled: true,
+            url: "",
+            headers: [],
+          });
+          render(logs);
+          return;
+        }
+        if (button.dataset.add === "assistant") {
+          config.assistants.push({
+            key: `assistant-${Date.now() % 100000}`,
+            locked: false,
+            name: "新助手",
+            systemPrompt: "",
+            enableWebSearch: false,
+            messageTemplate: "{{ message }}",
+            streamOutput: true,
+            backgroundOpacity: 1,
+            useGradientBackground: false,
+            allowConversationSystemPrompt: false,
+            mcpServerKeys: [],
+          });
+          render(logs);
+          return;
+        }
+        if (button.dataset.add === "user") {
+          const response = await fetch("/api/users/generate", { method: "POST" });
+          const result = await response.json();
+          if (!response.ok) {
+            toast(result.error ?? "生成失败", "err");
+            return;
+          }
+          users.push({ code: result.code, name: "", overrides: {} });
+          render(logs);
+          toast(`已生成识别码 ${result.code}`);
+          return;
+        }
+        if (button.dataset.addUserHeader) {
+          const [path, mcpKey] = button.dataset.addUserHeader.split("|");
+          const index = Number(path.split(".")[1]);
+          const user = users[index];
+          if (!user.overrides) user.overrides = {};
+          if (!user.overrides.mcpServers) user.overrides.mcpServers = {};
+          if (!user.overrides.mcpServers[mcpKey]) user.overrides.mcpServers[mcpKey] = {};
+          if (!user.overrides.mcpServers[mcpKey].headers) {
+            user.overrides.mcpServers[mcpKey].headers = [];
+          }
+          user.overrides.mcpServers[mcpKey].headers.push({ name: "Authorization", value: "" });
+          render(logs);
+          return;
+        }
         if (button.dataset.addModel !== undefined) {
           config.providers[Number(button.dataset.addModel)].models.push({
             key: "model",
@@ -692,27 +1084,30 @@
             enabled: true,
             abilities: [],
           });
-          render();
+          render(logs);
           return;
         }
-
         if (button.dataset.addHeader) {
           const path = button.dataset.addHeader;
-          const parts = path.split(".");
-          let node = config;
-          for (const part of parts) node = node[part];
+          const { root, parts } = resolve(path);
+          let node = root;
+          for (const part of parts) node = node[/^\d+$/.test(part) ? Number(part) : part];
           node.push({ name: "", value: "" });
-          render();
+          render(logs);
           return;
         }
-
+        if (button.dataset.copy) {
+          await navigator.clipboard.writeText(button.dataset.copy);
+          toast("专属地址已复制");
+          return;
+        }
         if (button.dataset.remove) {
-          const parts = button.dataset.remove.split(".");
+          const { root, parts } = resolve(button.dataset.remove);
           const last = parts.pop();
-          let node = config;
+          let node = root;
           for (const part of parts) node = node[/^\d+$/.test(part) ? Number(part) : part];
           node.splice(Number(last), 1);
-          render();
+          render(logs);
         }
       });
 

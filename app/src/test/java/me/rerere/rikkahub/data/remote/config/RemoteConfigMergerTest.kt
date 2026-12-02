@@ -44,8 +44,6 @@ class RemoteConfigMergerTest {
         locked = locked,
         name = "公司助手",
         systemPrompt = "你是公司内部助手",
-        temperature = 0.3f,
-        reasoningLevel = RemoteReasoningLevel.HIGH,
         providerKey = providerKey,
         modelKey = modelKey,
         mcpServerKeys = listOf("search"),
@@ -147,8 +145,9 @@ class RemoteConfigMergerTest {
         val assistant = result.settings.assistants.first { it.id == RemoteConfigIds.of("default") }
         assertEquals(RemoteConfigIds.modelOf("gateway", "main"), assistant.chatModelId)
         assertEquals(setOf(RemoteConfigIds.of("search")), assistant.mcpServers)
-        assertEquals(0.3f, assistant.temperature!!, 0.0001f)
-        assertEquals(ReasoningLevel.HIGH, assistant.reasoningLevel)
+        // 采样参数不下发，助手用应用里的默认值
+        assertNull(assistant.temperature)
+        assertEquals(ReasoningLevel.AUTO, assistant.reasoningLevel)
     }
 
     @Test

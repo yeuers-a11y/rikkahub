@@ -34,6 +34,7 @@ import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Refresh
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.remote.config.REMOTE_CONFIG_ENDPOINT
 import me.rerere.rikkahub.data.remote.config.RemoteConfigSync
 import me.rerere.rikkahub.data.remote.config.RemoteSyncResult
 import me.rerere.rikkahub.ui.components.nav.BackButton
@@ -59,8 +60,8 @@ fun SettingRemoteConfigPage() {
     val toaster = LocalToaster.current
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
-    var endpointText by remember(settings.remoteConfigEndpoint) {
-        mutableStateOf(settings.remoteConfigEndpoint)
+    var userCodeText by remember(settings.remoteConfigUserCode) {
+        mutableStateOf(settings.remoteConfigUserCode)
     }
     var syncing by remember { mutableStateOf(false) }
 
@@ -80,7 +81,7 @@ fun SettingRemoteConfigPage() {
 
                 is RemoteSyncResult.Failed -> "同步失败：${result.reason}"
                 RemoteSyncResult.UpToDate -> "配置已是最新"
-                RemoteSyncResult.NotConfigured -> "请先填写配置地址并开启开关"
+                RemoteSyncResult.NotConfigured -> "请先开启开关并填写用户识别码"
             }
             toaster.show(message)
         }
@@ -148,23 +149,24 @@ fun SettingRemoteConfigPage() {
                         },
                     )
                     item(
-                        headlineContent = { Text("配置地址") },
+                        headlineContent = { Text("用户识别码") },
                         supportingContent = {
-                            Text("指向后台提供的一份 JSON 文件，例如 https://config.example.com/rikkahub.json")
+                            Text("向管理员领取的 6 位数字，决定后台下发给你的配置（不同的 MCP 密钥等）")
                         },
                         trailingContent = {
                             TextField(
-                                value = endpointText,
+                                value = userCodeText,
                                 onValueChange = { value ->
-                                    endpointText = value
+                                    val digits = value.filter { it.isDigit() }.take(6)
+                                    userCodeText = digits
                                     scope.launch {
                                         settingsStore.update {
-                                            it.copy(remoteConfigEndpoint = value.trim())
+                                            it.copy(remoteConfigUserCode = digits)
                                         }
                                     }
                                 },
                                 singleLine = true,
-                                modifier = Modifier.width(200.dp),
+                                modifier = Modifier.width(160.dp),
                                 shape = CircleShape,
                                 colors = TextFieldDefaults.colors(
                                     focusedIndicatorColor = Color.Transparent,
@@ -174,6 +176,10 @@ fun SettingRemoteConfigPage() {
                                 )
                             )
                         },
+                    )
+                    item(
+                        headlineContent = { Text("配置地址") },
+                        supportingContent = { Text(REMOTE_CONFIG_ENDPOINT) },
                     )
                 }
             }

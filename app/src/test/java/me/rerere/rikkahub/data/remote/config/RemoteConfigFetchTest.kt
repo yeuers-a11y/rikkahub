@@ -83,7 +83,6 @@ class RemoteConfigFetchTest {
                   "key": "default",
                   "name": "公司助手",
                   "systemPrompt": "你是公司助手",
-                  "reasoningLevel": "high",
                   "providerKey": "gateway",
                   "modelKey": "m1",
                   "mcpServerKeys": ["search"]
@@ -97,7 +96,6 @@ class RemoteConfigFetchTest {
         assertEquals(7, config!!.version)
         assertEquals(1, config.providers.size)
         assertEquals(RemoteProviderType.OPENAI, config.providers.first().type)
-        assertEquals(RemoteReasoningLevel.HIGH, config.assistants.first().reasoningLevel)
         assertEquals(RemoteMcpType.STREAMABLE_HTTP, config.mcpServers.first().type)
 
         // 解析出来的配置合并进空设置后，助手能拿到模型和 MCP

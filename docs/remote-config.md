@@ -17,11 +17,25 @@
 
 ## 配置地址
 
-在 App 的「设置 → 企业配置下发」里填写完整地址，例如：
+地址写死在应用里（`RemoteConfigSchema.kt` 的 `REMOTE_CONFIG_ENDPOINT`），用户不用自己填，
+也就没有填错地址的可能。当前是：
 
 ```
-https://config.example.com/rikkahub.json
+https://setup.xins.live/rikkahub.json
 ```
+
+换地址改这个常量就行。
+
+## 用户识别码
+
+不同的人要用不同的 MCP 密钥（每个人的 Token 不一样），所以后台按用户下发。
+
+- App 第一次打开会引导用户填一个 6 位数字的用户识别码，向管理员领取
+- 请求带上这个码：`https://setup.xins.live/rikkahub.json?user=123456`
+- 后台按码返回该用户专属的配置：基础配置 + 这个用户的覆盖（见下）
+- 换了识别码，客户端会把已应用的版本号清零，重新应用新用户的配置
+
+后台侧（`tools/config-server/`）管理识别码和每个用户的专属密钥。
 
 ## 协议
 
@@ -109,8 +123,6 @@ https://config.example.com/rikkahub.json
   "locked": false,
   "name": "公司助手",
   "systemPrompt": "你是公司内部的智能助手",
-  "temperature": 0.3,
-  "reasoningLevel": "high",
   "enableWebSearch": false,
   "providerKey": "company-gateway",
   "modelKey": "glm-4.6",
@@ -120,12 +132,39 @@ https://config.example.com/rikkahub.json
 
 - `providerKey` + `modelKey` 指定用哪个提供商的哪个模型；填了但配置里不存在时，助手退回全局默认模型
 - `mcpServerKeys` 列出这个助手能用的 MCP 服务；不填时默认启用全部下发的 MCP 服务
-- `reasoningLevel`：`auto` / `off` / `low` / `medium` / `high` / `xhigh` / `max`
+- **温度、Top P、最大 token、推理等级、上下文消息条数不在协议里**：这些是个人偏好，下发会冲掉用户自己调过的值，
+  统一用应用里的默认值
+
+## 用户专属配置
+
+后台可以为每个用户存一份覆盖配置，只写和基础配置不同的部分。存放在 `users.json`：
+
+```json
+{
+  "123456": {
+    "name": "张三",
+    "version": 1,
+    "overrides": {
+      "mcpServers": {
+        "internal-search": {
+          "headers": [{ "name": "Authorization", "value": "Bearer 张三的Token" }]
+        }
+      }
+    }
+  }
+}
+```
+
+覆盖按条目粒度生效：上面这份配置只替换 `internal-search` 这个 MCP 服务的请求头，
+服务地址、名称、其他 MCP 服务都还是基础配置里的样子。
+
+下发给该用户的版本号是 `基础版本 + 用户版本`，两者都单调递增，加起来也单调递增，
+客户端只在版本变大时才应用。
 
 ## 改配置的流程
 
-1. 改后台那份 JSON
-2. 把 `version` 调大（这是关键，不调大客户端不会应用）
+1. 改后台那份 JSON，或者在管理页里改
+2. 把 `version` 调大（管理页点「保存并下发」会自动调大）
 3. 不用通知任何人，App 下次同步就会生效
 
 ## 安全提醒

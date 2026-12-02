@@ -24,11 +24,16 @@ const HOST = process.env.HOST ?? "0.0.0.0";
 const CONFIG_PATH = path.resolve(
   process.env.CONFIG ?? path.join(ROOT, ".local/config/rikkahub.json"),
 );
+const USERS_PATH = path.resolve(
+  process.env.USERS ?? path.join(ROOT, ".local/config/users.json"),
+);
 
 const SCHEMA_VERSION = 1;
 const PROVIDER_TYPES = ["openai", "google", "claude"];
 const MCP_TYPES = ["sse", "streamable_http"];
 const MAX_LOG = 200;
+/** 用户识别码位数 */
+const USER_CODE_LENGTH = 6;
 
 /** 最近请求日志，给管理页看谁在下发 */
 const logs = [];
@@ -59,12 +64,112 @@ async function readConfig() {
   }
 }
 
+async function readUsers() {
+  try {
+    const text = await fs.readFile(USERS_PATH, "utf8");
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (error) {
+    if (error.code === "ENOENT") return {};
+    throw error;
+  }
+}
+
+async function writeUsers(users) {
+  await fs.mkdir(path.dirname(USERS_PATH), { recursive: true });
+  const tmp = `${USERS_PATH}.tmp`;
+  await fs.writeFile(tmp, `${JSON.stringify(users, null, 2)}
+`, "utf8");
+  await fs.rename(tmp, USERS_PATH);
+}
+
+/**
+ * 把某个用户的覆盖配置套到基础配置上。
+ *
+ * 覆盖按条目粒度生效：用户配置里写了 "mcpServers.internal-search.headers"，
+ * 就只替换那个 MCP 服务的请求头，其他字段保持基础配置的样子。
+ */
+function applyUserOverrides(config, user) {
+  const result = JSON.parse(JSON.stringify(config));
+  const overrides = user?.overrides ?? {};
+  for (const [section, entries] of Object.entries(overrides)) {
+    if (!Array.isArray(result[section])) continue;
+    for (const [key, patch] of Object.entries(entries ?? {})) {
+      const target = result[section].find((item) => item.key === key);
+      if (target) Object.assign(target, patch);
+    }
+  }
+  return result;
+}
+
+/**
+ * 生成一个没被用过的用户识别码。
+ */
+function generateUserCode(users) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const code = String(Math.floor(Math.random() * 900000) + 100000);
+    if (!users[code]) return code;
+  }
+  return null;
+}
+
 async function writeConfig(config) {
   await fs.mkdir(path.dirname(CONFIG_PATH), { recursive: true });
   // 先写临时文件再改名，避免客户端拉到写了一半的内容
   const tmp = `${CONFIG_PATH}.tmp`;
   await fs.writeFile(tmp, `${JSON.stringify(config, null, 2)}\n`, "utf8");
   await fs.rename(tmp, CONFIG_PATH);
+}
+
+/**
+ * 按协议白名单裁剪字段。
+ *
+ * 后台可能存着协议升级前的旧字段（比如助手以前有 temperature），
+ * 留着不管会一直跟着下发，白占地方也让客户端看着莫名其妙。
+ */
+function sanitize(config) {
+  const pick = (source, keys) =>
+    Object.fromEntries(keys.filter((key) => source[key] !== undefined).map((key) => [key, source[key]]));
+
+  const headers = (list) =>
+    (list ?? []).map((header) => pick(header, ["name", "value"]));
+
+  return {
+    schemaVersion: config.schemaVersion,
+    version: config.version,
+    providers: (config.providers ?? []).map((provider) => ({
+      ...pick(provider, ["key", "locked", "type", "name", "enabled", "baseUrl", "apiKey"]),
+      customHeaders: headers(provider.customHeaders),
+      models: (provider.models ?? []).map((model) => ({
+        ...pick(model, ["key", "modelId", "displayName", "contextLength", "enabled"]),
+        abilities: (model.abilities ?? []).filter((ability) =>
+          ["tool", "reasoning"].includes(ability),
+        ),
+      })),
+    })),
+    assistants: (config.assistants ?? []).map((assistant) =>
+      pick(assistant, [
+        "key",
+        "locked",
+        "name",
+        "systemPrompt",
+        "enableWebSearch",
+        "messageTemplate",
+        "streamOutput",
+        "background",
+        "backgroundOpacity",
+        "useGradientBackground",
+        "allowConversationSystemPrompt",
+        "providerKey",
+        "modelKey",
+        "mcpServerKeys",
+      ]),
+    ),
+    mcpServers: (config.mcpServers ?? []).map((mcp) => ({
+      ...pick(mcp, ["key", "locked", "type", "name", "enabled", "url"]),
+      headers: headers(mcp.headers),
+    })),
+  };
 }
 
 /**
@@ -136,7 +241,7 @@ function validate(config) {
         errors.push(`${at}.${field} 必须是数字`);
       }
     }
-    for (const field of ["maxTokens", "contextMessageLimit"]) {
+    for (const field of ["maxTokens"]) {
       const value = assistant[field];
       if (value != null && !Number.isInteger(value)) {
         errors.push(`${at}.${field} 必须是整数`);
@@ -200,6 +305,7 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
   const ip = req.socket.remoteAddress ?? "-";
   let status = 200;
+  let failure = null;
 
   try {
     if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
@@ -211,8 +317,17 @@ const server = http.createServer(async (req, res) => {
       });
       res.end(html);
     } else if (req.method === "GET" && url.pathname === "/rikkahub.json") {
-      // 客户端拉取配置的唯一入口
-      const config = await readConfig();
+      // 客户端拉取配置的唯一入口，带上用户识别码就返回该用户专属的配置
+      const base = await readConfig();
+      const users = await readUsers();
+      const userCode = (url.searchParams.get("user") ?? "").trim();
+      const user = users[userCode];
+      let config = base;
+      if (user) {
+        config = applyUserOverrides(base, user);
+        // 基础配置和用户覆盖各自递增版本号，累加后仍然单调递增
+        config.version = base.version + (Number(user.version) || 0);
+      }
       const text = `${JSON.stringify(config, null, 2)}\n`;
       res.writeHead(200, {
         "Content-Type": "application/json; charset=utf-8",
@@ -222,8 +337,21 @@ const server = http.createServer(async (req, res) => {
       });
       res.end(text);
     } else if (req.method === "GET" && url.pathname === "/favicon.ico") {
-      res.writeHead(204);
-      res.end();
+      const icon = await fs.readFile(path.join(ROOT, "app/src/main/res/mipmap-xxxhdpi/ic_launcher.png"));
+      res.writeHead(200, {
+        "Content-Type": "image/png",
+        "Content-Length": icon.length,
+        "Cache-Control": "no-cache",
+      });
+      res.end(icon);
+    } else if (req.method === "GET" && url.pathname === "/logo.png") {
+      const icon = await fs.readFile(path.join(ROOT, "app/src/main/res/mipmap-xxxhdpi/ic_launcher.png"));
+      res.writeHead(200, {
+        "Content-Type": "image/png",
+        "Content-Length": icon.length,
+        "Cache-Control": "no-cache",
+      });
+      res.end(icon);
     } else if (req.method === "GET" && url.pathname === "/api/config") {
       sendJson(res, 200, await readConfig());
     } else if (req.method === "GET" && url.pathname === "/api/status") {
@@ -237,6 +365,85 @@ const server = http.createServer(async (req, res) => {
         mcpServers: config.mcpServers.length,
         endpoint: "/rikkahub.json",
       });
+    } else if (req.method === "GET" && url.pathname === "/api/users") {
+      const users = await readUsers();
+      const base = await readConfig();
+      sendJson(res, 200, {
+        baseVersion: base.version,
+        users: Object.entries(users).map(([code, user]) => ({
+          code,
+          name: user.name ?? "",
+          version: Number(user.version) || 0,
+          overrides: user.overrides ?? {},
+        })),
+      });
+    } else if (req.method === "PUT" && url.pathname === "/api/users") {
+      const body = await readBody(req);
+      let parsed;
+      try {
+        parsed = JSON.parse(body);
+      } catch (error) {
+        status = 400;
+        sendJson(res, 400, { error: `JSON 解析失败：${error.message}` });
+        return;
+      }
+      const users = Array.isArray(parsed.users) ? parsed.users : [];
+      const errors = [];
+      const codes = new Set();
+      for (const [index, user] of users.entries()) {
+        const code = String(user.code ?? "").trim();
+        if (!/^\d{6}$/.test(code)) {
+          errors.push(`users[${index}].code 必须是 6 位数字`);
+          continue;
+        }
+        if (codes.has(code)) {
+          errors.push(`users[${index}].code 重复：${code}`);
+          continue;
+        }
+        codes.add(code);
+      }
+      if (errors.length > 0) {
+        status = 400;
+        failure = errors.join("; ");
+        sendJson(res, 400, { error: "用户校验未通过", errors });
+        return;
+      }
+      const current = await readUsers();
+      const next = {};
+      for (const user of users) {
+        const code = String(user.code).trim();
+        const previous = current[code];
+        // 请求头留空表示沿用基础配置，不算覆盖
+        const overrides = {};
+        const mcpOverrides = {};
+        for (const [mcpKey, patch] of Object.entries(user.overrides?.mcpServers ?? {})) {
+          const headers = patch?.headers ?? [];
+          if (headers.length === 0) continue;
+          mcpOverrides[mcpKey] = { headers };
+        }
+        if (Object.keys(mcpOverrides).length > 0) overrides.mcpServers = mcpOverrides;
+        // 用户配置也带版本号，用户改了自己的密钥之后版本要涨
+        const changed =
+          JSON.stringify(previous?.overrides ?? {}) !== JSON.stringify(overrides);
+        next[code] = {
+          name: String(user.name ?? "").trim(),
+          version: changed ? (Number(previous?.version) || 0) + 1 : Number(previous?.version) || 0,
+          overrides,
+        };
+      }
+      await writeUsers(next);
+      sendJson(res, 200, { saved: true, users: Object.keys(next).length });
+    } else if (req.method === "POST" && url.pathname === "/api/users/generate") {
+      const users = await readUsers();
+      const code = generateUserCode(users);
+      if (!code) {
+        status = 500;
+        sendJson(res, 500, { error: "生成用户识别码失败，请重试" });
+        return;
+      }
+      users[code] = { name: "", version: 0, overrides: {} };
+      await writeUsers(users);
+      sendJson(res, 200, { code });
     } else if (req.method === "GET" && url.pathname === "/api/logs") {
       sendJson(res, 200, logs.slice(-50).reverse());
     } else if (req.method === "PUT" && url.pathname === "/api/config") {
@@ -249,10 +456,11 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: `JSON 解析失败：${error.message}` });
         return;
       }
-      const candidate = { ...emptyConfig(), ...parsed };
+      const candidate = sanitize({ ...emptyConfig(), ...parsed });
       const errors = validate(candidate);
       if (errors.length > 0) {
         status = 400;
+        failure = errors.join("; ");
         sendJson(res, 400, { error: "配置校验未通过", errors });
         return;
       }
@@ -280,6 +488,7 @@ const server = http.createServer(async (req, res) => {
       ip,
       status,
       ms: Date.now() - started,
+      ...(failure ? { error: failure } : {}),
     });
   }
 });

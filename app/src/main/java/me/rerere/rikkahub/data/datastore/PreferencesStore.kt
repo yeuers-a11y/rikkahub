@@ -188,7 +188,9 @@ class SettingsStore internal constructor(
 
         // 远程配置下发
         val REMOTE_CONFIG_ENABLED = booleanPreferencesKey("remote_config_enabled")
-        val REMOTE_CONFIG_ENDPOINT = stringPreferencesKey("remote_config_endpoint")
+        val REMOTE_CONFIG_USER_CODE = stringPreferencesKey("remote_config_user_code")
+        val REMOTE_CONFIG_ONBOARDING_SKIPPED = booleanPreferencesKey("remote_config_onboarding_skipped")
+        val REMOTE_CONFIG_LAST_USER_CODE = stringPreferencesKey("remote_config_last_user_code")
         val REMOTE_CONFIG_LAST_VERSION = intPreferencesKey("remote_config_last_version")
         val REMOTE_CONFIG_LAST_SYNC_AT = longPreferencesKey("remote_config_last_sync_at")
         val REMOTE_CONFIG_MANAGED_KEYS = stringPreferencesKey("remote_config_managed_keys")

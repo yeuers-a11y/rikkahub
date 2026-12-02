@@ -179,7 +179,12 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
 
         // 远程配置下发
         plain(REMOTE_CONFIG_ENABLED, Settings::remoteConfigEnabled) { copy(remoteConfigEnabled = it) },
-        plain(REMOTE_CONFIG_ENDPOINT, Settings::remoteConfigEndpoint) { copy(remoteConfigEndpoint = it) },
+        plain(REMOTE_CONFIG_USER_CODE, Settings::remoteConfigUserCode) { copy(remoteConfigUserCode = it) },
+        plain(
+            REMOTE_CONFIG_ONBOARDING_SKIPPED,
+            Settings::remoteConfigOnboardingSkipped
+        ) { copy(remoteConfigOnboardingSkipped = it) },
+        plain(REMOTE_CONFIG_LAST_USER_CODE, Settings::remoteConfigLastUserCode) { copy(remoteConfigLastUserCode = it) },
         plain(REMOTE_CONFIG_LAST_VERSION, Settings::remoteConfigLastVersion) { copy(remoteConfigLastVersion = it) },
         plain(REMOTE_CONFIG_LAST_SYNC_AT, Settings::remoteConfigLastSyncAt) { copy(remoteConfigLastSyncAt = it) },
         json(REMOTE_CONFIG_MANAGED_KEYS, Settings::remoteConfigManagedKeys) { copy(remoteConfigManagedKeys = it) },

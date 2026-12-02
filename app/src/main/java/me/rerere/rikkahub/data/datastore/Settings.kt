@@ -87,9 +87,14 @@ data class Settings(
     val webServerLocalhostOnly: Boolean = false,
     val backupReminderConfig: BackupReminderConfig = BackupReminderConfig(),
     // 远程配置下发：公司内部基线配置（默认助手、提供商、MCP 服务）
-    val remoteConfigEnabled: Boolean = false,
-    // 配置源的完整地址，指向一份 JSON 文件
-    val remoteConfigEndpoint: String = "",
+    // 自维护版本默认开启，公司内部的分发就靠它
+    val remoteConfigEnabled: Boolean = true,
+    // 用户识别码，后台按这个码下发该用户专属的配置（不同的 MCP 密钥等）
+    val remoteConfigUserCode: String = "",
+    // 首次使用引导被跳过了，就不再每次启动都弹
+    val remoteConfigOnboardingSkipped: Boolean = false,
+    // 上次同步用的用户识别码，换了用户就要重新应用配置
+    val remoteConfigLastUserCode: String = "",
     // 已应用的后台配置版本号，版本不大于它就不再应用，避免旧配置覆盖新配置
     val remoteConfigLastVersion: Int = 0,
     // 上次同步成功的时间

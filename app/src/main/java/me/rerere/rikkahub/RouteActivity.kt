@@ -126,6 +126,8 @@ import me.rerere.rikkahub.ui.pages.setting.SettingMcpPage
 import me.rerere.rikkahub.ui.pages.setting.SettingModelPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPage
 import me.rerere.rikkahub.ui.pages.setting.SettingProviderDetailPage
+import me.rerere.rikkahub.ui.pages.remoteconfig.RemoteConfigOnboardingPage
+import me.rerere.rikkahub.ui.pages.remoteconfig.shouldShowRemoteConfigOnboarding
 import me.rerere.rikkahub.ui.pages.setting.SettingRemoteConfigPage
 import me.rerere.rikkahub.ui.pages.setting.SettingProviderPage
 import me.rerere.rikkahub.ui.pages.setting.SettingSearchDetailPage
@@ -649,6 +651,15 @@ class RouteActivity : ComponentActivity() {
                                 }
                             }
                         }
+                    }
+                    // 第一次打开应用先要用户识别码：后台按这个码下发专属配置
+                    if (shouldShowRemoteConfigOnboarding(
+                            enabled = settings.remoteConfigEnabled,
+                            userCode = settings.remoteConfigUserCode,
+                            skipped = settings.remoteConfigOnboardingSkipped,
+                        )
+                    ) {
+                        RemoteConfigOnboardingPage()
                     }
                     Toaster(
                         state = toastState,

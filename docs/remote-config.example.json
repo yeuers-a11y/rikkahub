@@ -11,7 +11,10 @@
       "baseUrl": "https://ai-gateway.example.com/v1",
       "apiKey": "sk-在这里填公司的网关Key",
       "customHeaders": [
-        { "name": "X-Company", "value": "internal" }
+        {
+          "name": "X-Company",
+          "value": "internal"
+        }
       ],
       "models": [
         {
@@ -19,7 +22,10 @@
           "modelId": "glm-4.6",
           "displayName": "GLM 4.6",
           "contextLength": 200000,
-          "abilities": ["tool", "reasoning"]
+          "abilities": [
+            "tool",
+            "reasoning"
+          ]
         }
       ]
     }
@@ -33,7 +39,10 @@
       "enabled": true,
       "url": "https://mcp.example.com/sse",
       "headers": [
-        { "name": "Authorization", "value": "Bearer 在这里填MCP的Token" }
+        {
+          "name": "Authorization",
+          "value": "Bearer 在这里填MCP的Token"
+        }
       ]
     }
   ],
@@ -43,12 +52,12 @@
       "locked": false,
       "name": "公司助手",
       "systemPrompt": "你是公司内部的智能助手，回答时引用公司知识库。",
-      "temperature": 0.3,
-      "reasoningLevel": "high",
       "enableWebSearch": false,
       "providerKey": "company-gateway",
       "modelKey": "glm-4.6",
-      "mcpServerKeys": ["internal-search"]
+      "mcpServerKeys": [
+        "internal-search"
+      ]
     }
   ]
 }

@@ -4,6 +4,14 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /**
+ * 后台配置地址。
+ *
+ * 写死在应用里：用户不用自己填地址，也就没有填错、填到别人家后台的可能。
+ * 换地址改这里就行。
+ */
+const val REMOTE_CONFIG_ENDPOINT = "https://setup.xins.live/rikkahub.json"
+
+/**
  * 远程下发的配置（公司内部基线配置）。
  *
  * 后台返回一份 JSON，客户端把它合并进本地设置。协议里所有条目都用业务可读的 [key] 标识，
@@ -95,18 +103,19 @@ enum class RemoteMcpType {
     STREAMABLE_HTTP,
 }
 
+/**
+ * 助手配置。
+ *
+ * 温度、Top P、最大 token、推理等级、上下文消息条数这些参数不在协议里：它们属于用户的个人偏好，
+ * 下发只会把每个人手调过的值冲掉，统一用应用里的默认值。
+ */
 @Serializable
 data class RemoteAssistant(
     val key: String,
     val locked: Boolean = false,
     val name: String = "",
     val systemPrompt: String = "",
-    val temperature: Float? = null,
-    val topP: Float? = null,
-    val maxTokens: Int? = null,
-    val reasoningLevel: RemoteReasoningLevel? = null,
     val enableWebSearch: Boolean = false,
-    val contextMessageLimit: Int = 0,
     val messageTemplate: String = "{{ message }}",
     val streamOutput: Boolean = true,
     val background: String? = null,
@@ -119,27 +128,3 @@ data class RemoteAssistant(
     // 引用的 MCP 服务的 key
     val mcpServerKeys: List<String> = emptyList(),
 )
-
-@Serializable
-enum class RemoteReasoningLevel {
-    @SerialName("auto")
-    AUTO,
-
-    @SerialName("off")
-    OFF,
-
-    @SerialName("low")
-    LOW,
-
-    @SerialName("medium")
-    MEDIUM,
-
-    @SerialName("high")
-    HIGH,
-
-    @SerialName("xhigh")
-    XHIGH,
-
-    @SerialName("max")
-    MAX,
-}
