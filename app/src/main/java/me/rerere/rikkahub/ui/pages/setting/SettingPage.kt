@@ -35,7 +35,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Alert01
-import me.rerere.hugeicons.stroke.CloudDownload
 import me.rerere.hugeicons.stroke.ImageUpload
 import me.rerere.hugeicons.stroke.Moon02
 import me.rerere.hugeicons.stroke.Settings03
@@ -146,21 +145,6 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         leadingContent = { CardGroupIcon(HugeIcons.Settings03, containerColor = containerColor, contentColor = contentColor) },
                         supportingContent = { Text(stringResource(R.string.setting_page_preferences_desc)) },
                         headlineContent = { Text(stringResource(R.string.setting_page_preferences)) },
-                    )
-                }
-            }
-
-            item("modelServices") {
-                val containerColor = MaterialTheme.colorScheme.tertiaryContainer
-                val contentColor = MaterialTheme.colorScheme.onTertiaryContainer
-                CardGroup(
-                    title = { Text(stringResource(R.string.setting_page_model_and_services)) },
-                ) {
-                    item(
-                        onClick = { navController.navigate(Screen.SettingRemoteConfig) },
-                        leadingContent = { CardGroupIcon(HugeIcons.CloudDownload, containerColor = containerColor, contentColor = contentColor) },
-                        supportingContent = { Text("从后台拉取公司统一的默认助手、AI 提供商和 MCP 服务") },
-                        headlineContent = { Text("配置下发") },
                     )
                 }
             }

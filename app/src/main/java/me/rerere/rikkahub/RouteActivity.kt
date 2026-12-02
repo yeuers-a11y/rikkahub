@@ -666,8 +666,10 @@ class RouteActivity : ComponentActivity() {
                             }
                         }
                     }
-                    // 第一次打开应用先要用户识别码：后台按这个码下发专属配置
+                    // 第一次打开应用先要用户识别码：后台按这个码下发专属配置；
+                    // 等本地设置加载完再判断，防止冷启动读盘期间闪现引导页
                     if (shouldShowRemoteConfigOnboarding(
+                            loaded = !settings.init,
                             enabled = settings.remoteConfigEnabled,
                             userCode = settings.remoteConfigUserCode,
                             skipped = settings.remoteConfigOnboardingSkipped,

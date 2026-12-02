@@ -131,10 +131,13 @@ fun RemoteConfigOnboardingPage(modifier: Modifier = Modifier) {
 }
 
 /**
- * 引导页的显示条件：开了配置下发、还没填识别码、也没被跳过。
+ * 引导页的显示条件：本地设置已加载完成、开了配置下发、还没填识别码、也没被跳过。
+ *
+ * 必须等 [loaded] 为 true 才判断，避免冷启动读盘期间用默认的空识别码短暂闪现引导页。
  */
 fun shouldShowRemoteConfigOnboarding(
+    loaded: Boolean,
     enabled: Boolean,
     userCode: String,
     skipped: Boolean,
-): Boolean = enabled && userCode.isBlank() && !skipped
+): Boolean = loaded && enabled && userCode.isBlank() && !skipped
