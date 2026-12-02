@@ -41,7 +41,8 @@ internal fun Settings.withBuiltInDefaults(): Settings {
     }
     return copy(
         providers = providers,
-        assistants = assistants,
+        // 助手统一使用助手头像，盘上遗留的旧值一律按开启处理
+        assistants = assistants.map { it.copy(useAssistantAvatar = true) },
         ttsProviders = ttsProviders,
         // 聊天建议在公司版本里停用，盘上遗留的旧值一律按关闭处理
         enableSuggestion = false,
@@ -51,6 +52,7 @@ internal fun Settings.withBuiltInDefaults(): Settings {
             showTokenUsage = false,
             showThinkingContent = false,
             chatFontFamily = ChatFontFamily.MONOSPACE,
+            pasteLongTextAsFile = true,
         ),
     )
 }

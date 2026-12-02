@@ -34,7 +34,6 @@ import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import java.time.Instant
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.rikkahub.BuildConfig
@@ -53,15 +52,10 @@ import me.rerere.rikkahub.utils.plus
 import me.rerere.rikkahub.utils.toLocalDateTime
 import org.koin.androidx.compose.koinViewModel
 
-private val UPDATE_PAUSE_DAY_OPTIONS = listOf(7, 14, 21)
-private const val MILLIS_PER_DAY = 24 * 60 * 60 * 1_000L
-
 @Composable
 fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     var displaySetting by remember(settings) { mutableStateOf(settings.displaySetting) }
-    var showUpdatePauseDialog by remember { mutableStateOf(false) }
-    var selectedUpdatePauseDays by remember { mutableStateOf(UPDATE_PAUSE_DAY_OPTIONS.first()) }
 
     fun updateDisplaySetting(setting: DisplaySetting) {
         displaySetting = setting
@@ -69,8 +63,6 @@ fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
     }
 
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
-    val updateChecksEnabled =
-        displaySetting.updateCheckDisabledUntilEpochMillis <= System.currentTimeMillis()
 
     val permissionState = rememberPermissionState(
         permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) setOf(
@@ -116,36 +108,6 @@ fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
             contentPadding = contentPadding + PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Play 版由商店负责更新，不提供更新提醒
-            if (!BuildConfig.IS_PLAY_STORE) {
-                item {
-                    CardGroup {
-                        item(
-                            onClick = {
-                                selectedUpdatePauseDays = UPDATE_PAUSE_DAY_OPTIONS.first()
-                                showUpdatePauseDialog = true
-                            },
-                            headlineContent = { Text(stringResource(R.string.setting_display_page_show_updates_title)) },
-                            supportingContent = {
-                                Text(
-                                    if (updateChecksEnabled) {
-                                        stringResource(R.string.setting_update_reminder_enabled)
-                                    } else {
-                                        stringResource(
-                                            R.string.setting_update_reminder_paused_until,
-                                            Instant.ofEpochMilli(displaySetting.updateCheckDisabledUntilEpochMillis)
-                                                .toLocalDateTime(),
-                                        )
-                                    }
-                                )
-                            },
-                            trailingContent = {
-                                Icon(HugeIcons.ArrowRight01, contentDescription = null)
-                            },
-                        )
-                    }
-                }
-            }
             item {
                 CardGroup(title = { Text(stringResource(R.string.setting_page_preferences_notification_background_generation)) }) {
                     switchItem(
@@ -213,64 +175,6 @@ fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
         }
     }
 
-    if (showUpdatePauseDialog) {
-        AlertDialog(
-            onDismissRequest = { showUpdatePauseDialog = false },
-            title = { Text(stringResource(R.string.setting_update_reminder_pause_title)) },
-            text = {
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    Text(stringResource(R.string.setting_update_reminder_pause_description))
-                    ConnectedChoiceButtons(
-                        options = UPDATE_PAUSE_DAY_OPTIONS,
-                        selected = selectedUpdatePauseDays,
-                        onSelect = { selectedUpdatePauseDays = it },
-                        // 对话框底色和默认的按钮底色一样，换一个能分开的
-                        containerColor = MaterialTheme.colorScheme.surfaceBright,
-                    ) { days, selected ->
-                        ConnectedChoiceLabel(
-                            text = stringResource(R.string.setting_update_reminder_pause_days, days),
-                            selected = selected,
-                        )
-                    }
-                    if (!updateChecksEnabled) {
-                        TextButton(
-                            onClick = {
-                                updateDisplaySetting(
-                                    displaySetting.copy(updateCheckDisabledUntilEpochMillis = 0L)
-                                )
-                                showUpdatePauseDialog = false
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(stringResource(R.string.setting_update_reminder_resume_now))
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        updateDisplaySetting(
-                            displaySetting.copy(
-                                updateCheckDisabledUntilEpochMillis =
-                                    System.currentTimeMillis() + selectedUpdatePauseDays * MILLIS_PER_DAY,
-                            )
-                        )
-                        showUpdatePauseDialog = false
-                    }
-                ) {
-                    Text(stringResource(R.string.confirm))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showUpdatePauseDialog = false }) {
-                    Text(stringResource(R.string.cancel))
-                }
-            },
-        )
-    }
 }
 
 private fun isIgnoringBatteryOptimizations(context: Context): Boolean =

@@ -177,7 +177,6 @@ data class DisplaySetting(
     val showTokenUsage: Boolean = false,
     val showThinkingContent: Boolean = false,
     val autoCloseThinking: Boolean = true,
-    val updateCheckDisabledUntilEpochMillis: Long = 0L,
     val showMessageJumper: Boolean = true,
     val messageJumperOnLeft: Boolean = false,
     val fontSizeRatio: Float = 1.0f,
@@ -193,7 +192,7 @@ data class DisplaySetting(
     val ttsOnlyReadOutsideBrackets: Boolean = false,
     val autoPlayTTSAfterGeneration: Boolean = false,
     val voiceModeListenWhileReplying: Boolean = true,
-    val pasteLongTextAsFile: Boolean = false,
+    val pasteLongTextAsFile: Boolean = true, // 粘贴长文本为文件，默认开启
     val pasteLongTextThreshold: Int = 1000,
     val sendOnEnter: Boolean = false,
     val chatScrollMode: ChatScrollMode = ChatScrollMode.PIN_MESSAGE,
