@@ -219,7 +219,7 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                         onClick = { navController.navigate(Screen.SettingRemoteConfig) },
                         leadingContent = { CardGroupIcon(HugeIcons.CloudDownload, containerColor = containerColor, contentColor = contentColor) },
                         supportingContent = { Text("从后台拉取公司统一的默认助手、AI 提供商和 MCP 服务") },
-                        headlineContent = { Text("企业配置下发") },
+                        headlineContent = { Text("配置下发") },
                     )
                 }
             }

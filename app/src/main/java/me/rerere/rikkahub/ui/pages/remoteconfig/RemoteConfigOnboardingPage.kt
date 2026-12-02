@@ -137,7 +137,7 @@ fun RemoteConfigOnboardingPage(modifier: Modifier = Modifier) {
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "也可以随时在「设置 → 企业配置下发」里填写",
+                text = "也可以随时在「设置 → 配置下发」里填写",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

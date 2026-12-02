@@ -100,7 +100,7 @@ fun SettingRemoteConfigPage() {
     Scaffold(
         topBar = {
             LargeFlexibleTopAppBar(
-                title = { Text("企业配置下发") },
+                title = { Text("配置下发") },
                 navigationIcon = { BackButton() },
                 scrollBehavior = scrollBehavior,
                 colors = CustomColors.topBarColors,
