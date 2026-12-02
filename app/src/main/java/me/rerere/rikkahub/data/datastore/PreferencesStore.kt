@@ -185,9 +185,6 @@ class SettingsStore internal constructor(
         // 统计
         val LAUNCH_COUNT = intPreferencesKey("launch_count")
 
-        // 赞助提醒
-        val SPONSOR_ALERT_DISMISSED_AT = intPreferencesKey("sponsor_alert_dismissed_at")
-
         // 远程配置下发
         val REMOTE_CONFIG_ENABLED = booleanPreferencesKey("remote_config_enabled")
         val REMOTE_CONFIG_ENDPOINT = stringPreferencesKey("remote_config_endpoint")

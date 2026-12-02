@@ -86,7 +86,6 @@ data class Settings(
     val webServerAccessPassword: String = "",
     val webServerLocalhostOnly: Boolean = false,
     val backupReminderConfig: BackupReminderConfig = BackupReminderConfig(),
-    val sponsorAlertDismissedAt: Int = 0,
     // 远程配置下发：公司内部基线配置（默认助手、提供商、MCP 服务）
     val remoteConfigEnabled: Boolean = false,
     // 配置源的完整地址，指向一份 JSON 文件

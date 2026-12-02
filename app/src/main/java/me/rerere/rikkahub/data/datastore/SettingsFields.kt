@@ -177,9 +177,6 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
         // 备份提醒
         json(BACKUP_REMINDER_CONFIG, Settings::backupReminderConfig) { copy(backupReminderConfig = it) },
 
-        // 赞助提醒
-        plain(SPONSOR_ALERT_DISMISSED_AT, Settings::sponsorAlertDismissedAt) { copy(sponsorAlertDismissedAt = it) },
-
         // 远程配置下发
         plain(REMOTE_CONFIG_ENABLED, Settings::remoteConfigEnabled) { copy(remoteConfigEnabled = it) },
         plain(REMOTE_CONFIG_ENDPOINT, Settings::remoteConfigEndpoint) { copy(remoteConfigEndpoint = it) },

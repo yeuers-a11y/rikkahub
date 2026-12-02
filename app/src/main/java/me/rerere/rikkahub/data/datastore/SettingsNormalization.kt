@@ -1,7 +1,5 @@
 package me.rerere.rikkahub.data.datastore
 
-import me.rerere.search.SearchServiceOptions
-
 /** 读盘后和每次修改后都要过一遍，保证内存里的设置始终是规整的。 */
 internal fun Settings.normalized(): Settings =
     withBuiltInDefaults().withoutInvalidReferences().withValuesInRange()
@@ -45,8 +43,6 @@ internal fun Settings.withBuiltInDefaults(): Settings {
         providers = providers,
         assistants = assistants,
         ttsProviders = ttsProviders,
-        // 内置 Bing 搜索已移除，老设备上存的 bing_local 直接丢掉
-        searchServices = this.searchServices.filterNot { it is SearchServiceOptions.BingLocalOptions },
     )
 }
 

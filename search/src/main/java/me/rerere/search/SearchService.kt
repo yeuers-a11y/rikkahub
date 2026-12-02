@@ -56,8 +56,6 @@ interface SearchService<T : SearchServiceOptions> {
                 is SearchServiceOptions.ExaOptions -> ExaSearchService
                 is SearchServiceOptions.ZhipuOptions -> ZhipuSearchService
                 is SearchServiceOptions.DoubaoOptions -> DoubaoSearchService
-                // 内置 Bing 搜索已移除，搜索服务改由 MCP 提供
-                is SearchServiceOptions.BingLocalOptions -> error("Bing search service has been removed")
                 is SearchServiceOptions.SearXNGOptions -> SearXNGService
                 is SearchServiceOptions.LinkUpOptions -> LinkUpService
                 is SearchServiceOptions.BraveOptions -> BraveSearchService
@@ -201,19 +199,6 @@ sealed class SearchServiceOptions {
             CustomJsOptions::class to { CustomJsOptions() },
         )
     }
-
-    /**
-     * 内置 Bing 搜索，已移除。
-     *
-     * 只保留这个类型是为了还能解析老设备上存的 bing_local 配置 —— sealed class 的类型
-     * 解析不了会让整份设置读不出来，应用会直接崩。读盘时会把这些条目过滤掉，
-     * 搜索改由 MCP 提供。
-     */
-    @Serializable
-    @SerialName("bing_local")
-    data class BingLocalOptions(
-        override val id: Uuid = Uuid.random()
-    ) : SearchServiceOptions()
 
     @Serializable
     @SerialName("zhipu")
