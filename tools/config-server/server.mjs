@@ -1,0 +1,300 @@
+#!/usr/bin/env node
+// 远程配置下发后台
+//
+// 客户端（App）在设置里填入本服务的地址，例如 http://192.168.1.10:3726/rikkahub.json，
+// 就会定期拉取这里维护的配置并合并进本地设置。
+//
+// 启动：node tools/config-server/server.mjs
+// 环境变量：
+//   PORT        监听端口，默认 3726
+//   HOST        监听地址，默认 0.0.0.0（允许局域网内手机访问）
+//   CONFIG      配置文件路径，默认 .local/config/rikkahub.json
+
+import http from "node:http";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(HERE, "../..");
+
+const PORT = Number(process.env.PORT ?? 3726);
+const HOST = process.env.HOST ?? "0.0.0.0";
+const CONFIG_PATH = path.resolve(
+  process.env.CONFIG ?? path.join(ROOT, ".local/config/rikkahub.json"),
+);
+
+const SCHEMA_VERSION = 1;
+const PROVIDER_TYPES = ["openai", "google", "claude"];
+const MCP_TYPES = ["sse", "streamable_http"];
+const MAX_LOG = 200;
+
+/** 最近请求日志，给管理页看谁在下发 */
+const logs = [];
+
+function log(entry) {
+  logs.push({ time: new Date().toISOString(), ...entry });
+  while (logs.length > MAX_LOG) logs.shift();
+}
+
+function emptyConfig() {
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    version: 0,
+    providers: [],
+    assistants: [],
+    mcpServers: [],
+  };
+}
+
+async function readConfig() {
+  try {
+    const text = await fs.readFile(CONFIG_PATH, "utf8");
+    const parsed = JSON.parse(text);
+    return { ...emptyConfig(), ...parsed };
+  } catch (error) {
+    if (error.code === "ENOENT") return emptyConfig();
+    throw error;
+  }
+}
+
+async function writeConfig(config) {
+  await fs.mkdir(path.dirname(CONFIG_PATH), { recursive: true });
+  // 先写临时文件再改名，避免客户端拉到写了一半的内容
+  const tmp = `${CONFIG_PATH}.tmp`;
+  await fs.writeFile(tmp, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+  await fs.rename(tmp, CONFIG_PATH);
+}
+
+/**
+ * 校验配置是否符合客户端协议。
+ *
+ * 服务端替客户端做校验是有价值的：一份引用断裂或者字段缺失的配置下发下去，
+ * 客户端要么直接丢弃整份配置，要么生成一堆坏条目。
+ */
+function validate(config) {
+  const errors = [];
+  if (config.schemaVersion !== SCHEMA_VERSION) {
+    errors.push(`schemaVersion 必须是 ${SCHEMA_VERSION}，当前是 ${config.schemaVersion}`);
+  }
+  if (!Number.isInteger(config.version) || config.version < 0) {
+    errors.push("version 必须是非负整数");
+  }
+
+  const providerKeys = new Set();
+  const modelKeys = new Set();
+  for (const [index, provider] of (config.providers ?? []).entries()) {
+    const at = `providers[${index}]`;
+    if (!provider.key) errors.push(`${at}.key 不能为空`);
+    else if (providerKeys.has(provider.key)) errors.push(`${at}.key 重复：${provider.key}`);
+    else providerKeys.add(provider.key);
+    if (!PROVIDER_TYPES.includes(provider.type)) {
+      errors.push(`${at}.type 只能是 ${PROVIDER_TYPES.join(" / ")}`);
+    }
+    if (!provider.name) errors.push(`${at}.name 不能为空`);
+    for (const [modelIndex, model] of (provider.models ?? []).entries()) {
+      const modelAt = `${at}.models[${modelIndex}]`;
+      if (!model.key) errors.push(`${modelAt}.key 不能为空`);
+      if (!model.modelId) errors.push(`${modelAt}.modelId 不能为空`);
+      if (!Number.isInteger(model.contextLength) || model.contextLength <= 0) {
+        errors.push(`${modelAt}.contextLength 必须是正整数`);
+      }
+      for (const ability of model.abilities ?? []) {
+        if (!["tool", "reasoning"].includes(ability)) {
+          errors.push(`${modelAt}.abilities 只能是 tool / reasoning`);
+        }
+      }
+      const fullKey = `${provider.key}/${model.key}`;
+      if (modelKeys.has(fullKey)) errors.push(`${modelAt}.key 在同一个提供商下重复：${model.key}`);
+      modelKeys.add(fullKey);
+    }
+  }
+
+  const mcpKeys = new Set();
+  for (const [index, mcp] of (config.mcpServers ?? []).entries()) {
+    const at = `mcpServers[${index}]`;
+    if (!mcp.key) errors.push(`${at}.key 不能为空`);
+    else if (mcpKeys.has(mcp.key)) errors.push(`${at}.key 重复：${mcp.key}`);
+    else mcpKeys.add(mcp.key);
+    if (!MCP_TYPES.includes(mcp.type)) {
+      errors.push(`${at}.type 只能是 ${MCP_TYPES.join(" / ")}`);
+    }
+    if (!mcp.url) errors.push(`${at}.url 不能为空`);
+  }
+
+  const assistantKeys = new Set();
+  for (const [index, assistant] of (config.assistants ?? []).entries()) {
+    const at = `assistants[${index}]`;
+    if (!assistant.key) errors.push(`${at}.key 不能为空`);
+    else if (assistantKeys.has(assistant.key)) errors.push(`${at}.key 重复：${assistant.key}`);
+    else assistantKeys.add(assistant.key);
+    if (!assistant.name) errors.push(`${at}.name 不能为空`);
+    for (const field of ["temperature", "topP"]) {
+      const value = assistant[field];
+      if (value != null && typeof value !== "number") {
+        errors.push(`${at}.${field} 必须是数字`);
+      }
+    }
+    for (const field of ["maxTokens", "contextMessageLimit"]) {
+      const value = assistant[field];
+      if (value != null && !Number.isInteger(value)) {
+        errors.push(`${at}.${field} 必须是整数`);
+      }
+    }
+    if (assistant.providerKey && !providerKeys.has(assistant.providerKey)) {
+      errors.push(`${at}.providerKey 指向了不存在的提供商：${assistant.providerKey}`);
+    }
+    if (assistant.modelKey) {
+      const owned =
+        assistant.providerKey &&
+        (config.providers ?? []).some(
+          (provider) =>
+            provider.key === assistant.providerKey &&
+            (provider.models ?? []).some((model) => model.key === assistant.modelKey),
+        );
+      if (!owned) {
+        errors.push(`${at}.modelKey 没有对应到 ${assistant.providerKey ?? "（未指定提供商）"} 下的模型`);
+      }
+    }
+    for (const mcpKey of assistant.mcpServerKeys ?? []) {
+      if (!mcpKeys.has(mcpKey)) {
+        errors.push(`${at}.mcpServerKeys 指向了不存在的 MCP 服务：${mcpKey}`);
+      }
+    }
+  }
+
+  return errors;
+}
+
+function sendJson(res, status, body) {
+  const text = JSON.stringify(body, null, 2);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(text),
+    "Cache-Control": "no-store",
+  });
+  res.end(text);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > 4 * 1024 * 1024) {
+        reject(new Error("请求体太大"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const started = Date.now();
+  const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+  const ip = req.socket.remoteAddress ?? "-";
+  let status = 200;
+
+  try {
+    if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
+      const html = await fs.readFile(path.join(HERE, "index.html"), "utf8");
+      res.writeHead(200, {
+        "Content-Type": "text/html; charset=utf-8",
+        "Content-Length": Buffer.byteLength(html),
+        "Cache-Control": "no-store",
+      });
+      res.end(html);
+    } else if (req.method === "GET" && url.pathname === "/rikkahub.json") {
+      // 客户端拉取配置的唯一入口
+      const config = await readConfig();
+      const text = `${JSON.stringify(config, null, 2)}\n`;
+      res.writeHead(200, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Content-Length": Buffer.byteLength(text),
+        ETag: `"v${config.version}"`,
+        "Cache-Control": "no-store",
+      });
+      res.end(text);
+    } else if (req.method === "GET" && url.pathname === "/favicon.ico") {
+      res.writeHead(204);
+      res.end();
+    } else if (req.method === "GET" && url.pathname === "/api/config") {
+      sendJson(res, 200, await readConfig());
+    } else if (req.method === "GET" && url.pathname === "/api/status") {
+      const config = await readConfig();
+      sendJson(res, 200, {
+        configPath: CONFIG_PATH,
+        version: config.version,
+        schemaVersion: config.schemaVersion,
+        providers: config.providers.length,
+        assistants: config.assistants.length,
+        mcpServers: config.mcpServers.length,
+        endpoint: "/rikkahub.json",
+      });
+    } else if (req.method === "GET" && url.pathname === "/api/logs") {
+      sendJson(res, 200, logs.slice(-50).reverse());
+    } else if (req.method === "PUT" && url.pathname === "/api/config") {
+      const body = await readBody(req);
+      let parsed;
+      try {
+        parsed = JSON.parse(body);
+      } catch (error) {
+        status = 400;
+        sendJson(res, 400, { error: `JSON 解析失败：${error.message}` });
+        return;
+      }
+      const candidate = { ...emptyConfig(), ...parsed };
+      const errors = validate(candidate);
+      if (errors.length > 0) {
+        status = 400;
+        sendJson(res, 400, { error: "配置校验未通过", errors });
+        return;
+      }
+      const current = await readConfig();
+      // 保存即发布：版本号单调递增，客户端只在版本变大时才应用
+      candidate.version = Math.max(current.version + 1, Number(candidate.version) || 0);
+      await writeConfig(candidate);
+      sendJson(res, 200, { saved: true, version: candidate.version });
+    } else if (req.method === "POST" && url.pathname === "/api/config/bump") {
+      const current = await readConfig();
+      current.version += 1;
+      await writeConfig(current);
+      sendJson(res, 200, { version: current.version });
+    } else {
+      status = 404;
+      sendJson(res, 404, { error: "没有这个接口" });
+    }
+  } catch (error) {
+    status = 500;
+    sendJson(res, 500, { error: error.message });
+  } finally {
+    log({
+      method: req.method,
+      path: url.pathname,
+      ip,
+      status,
+      ms: Date.now() - started,
+    });
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  const addresses = Object.values(os.networkInterfaces())
+    .flat()
+    .filter((item) => item && item.family === "IPv4" && !item.internal)
+    .map((item) => item.address);
+  console.log("远程配置后台已启动");
+  console.log(`  管理页:   http://127.0.0.1:${PORT}/`);
+  console.log(`  下发地址: http://127.0.0.1:${PORT}/rikkahub.json`);
+  for (const address of addresses) {
+    console.log(`  局域网:   http://${address}:${PORT}/rikkahub.json`);
+  }
+  console.log(`  配置文件: ${CONFIG_PATH}`);
+  console.log("按 Ctrl+C 停止");
+});
