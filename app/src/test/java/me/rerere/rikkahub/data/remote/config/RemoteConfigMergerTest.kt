@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.remote.config
 
 import me.rerere.ai.core.ReasoningLevel
+import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.ClaudePromptCacheTtl
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
@@ -241,5 +242,16 @@ class RemoteConfigMergerTest {
             as ProviderSetting.Claude
         assertTrue(claude.promptCaching)
         assertEquals(ClaudePromptCacheTtl.FIVE_MINUTES, claude.promptCacheTtl)
+    }
+
+    @Test
+    fun `下发的模型默认开启模型内置搜索`() {
+        val result = RemoteConfigMerger.merge(
+            Settings(),
+            RemoteConfig(version = 1, providers = listOf(remoteProvider("gateway")))
+        )
+
+        val model = result.settings.providers.flatMap { it.models }.first()
+        assertTrue(BuiltInTools.Search in model.tools)
     }
 }

@@ -24,7 +24,8 @@
           "abilities": [
             "tool",
             "reasoning"
-          ]
+          ],
+          "builtInSearch": true
         }
       ]
     }
@@ -51,7 +52,7 @@
       "locked": false,
       "name": "公司助手",
       "systemPrompt": "你是公司内部的智能助手，回答时引用公司知识库。",
-      "enableWebSearch": false,
+      "enableWebSearch": true,
       "providerKey": "company-gateway",
       "modelKey": "glm-4.6",
       "mcpServerKeys": [

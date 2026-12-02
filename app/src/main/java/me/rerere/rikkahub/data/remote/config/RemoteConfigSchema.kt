@@ -89,6 +89,8 @@ data class RemoteModel(
     val displayName: String = "",
     val enabled: Boolean = true,
     val abilities: List<RemoteModelAbility> = emptyList(),
+    // 模型内置搜索（联网搜索里的「模型搜索」），默认开启
+    val builtInSearch: Boolean = true,
 )
 
 @Serializable
@@ -138,7 +140,8 @@ data class RemoteAssistant(
     val locked: Boolean = false,
     val name: String = "",
     val systemPrompt: String = "",
-    val enableWebSearch: Boolean = false,
+    // 网络搜索，默认开启
+    val enableWebSearch: Boolean = true,
     val messageTemplate: String = "{{ message }}",
     val streamOutput: Boolean = true,
     val background: String? = null,

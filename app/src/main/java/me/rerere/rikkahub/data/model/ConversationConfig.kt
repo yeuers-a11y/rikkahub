@@ -21,8 +21,8 @@ import kotlin.uuid.Uuid
 data class ConversationConfig(
     val chatModelId: Uuid? = null,
     val reasoningLevel: ReasoningLevel = ReasoningLevel.AUTO,
-    val enableWebSearch: Boolean = false,
-    val builtInSearch: Boolean = false, // 模型内置搜索，覆盖模型自身的开关
+    val enableWebSearch: Boolean = true,
+    val builtInSearch: Boolean = true, // 模型内置搜索，覆盖模型自身的开关
     val mcpServers: Set<Uuid> = emptySet(),
     val workspaceId: Uuid? = null,
     val enabledSkills: Set<String> = emptySet(),

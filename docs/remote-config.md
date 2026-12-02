@@ -88,7 +88,8 @@ https://setup.xins.live/rikkahub.json
       "key": "glm-4.6",
       "modelId": "glm-4.6",
       "displayName": "GLM 4.6",
-      "abilities": ["tool", "reasoning"]
+      "abilities": ["tool", "reasoning"],
+      "builtInSearch": true
     }
   ]
 }
@@ -97,6 +98,7 @@ https://setup.xins.live/rikkahub.json
 - `type`：`openai` / `google` / `claude`。绑定账号登录的提供商（ChatGPT、Grok）没法靠下发配置获得凭据，不支持
 - `models[].key` 在同一个提供商内唯一，助手用它引用模型
 - `models[].abilities`：`tool` / `reasoning`
+- `models[].builtInSearch`：模型内置搜索，默认开启；开启后聊天页的联网搜索默认落在「模型搜索」这一档
 - 上下文长度和输入模态不用配：下发的模型统一按 **200k 上下文、支持图片输入** 处理
 - `apiKey` 会明文发到设备上，配置地址必须走 HTTPS
 
@@ -125,13 +127,14 @@ https://setup.xins.live/rikkahub.json
   "locked": false,
   "name": "公司助手",
   "systemPrompt": "你是公司内部的智能助手",
-  "enableWebSearch": false,
+  "enableWebSearch": true,
   "providerKey": "company-gateway",
   "modelKey": "glm-4.6",
   "mcpServerKeys": ["internal-search"]
 }
 ```
 
+- `enableWebSearch`：助手的网络搜索，默认开启
 - `providerKey` + `modelKey` 指定用哪个提供商的哪个模型；填了但配置里不存在时，助手退回全局默认模型
 - `mcpServerKeys` 列出这个助手能用的 MCP 服务；不填时默认启用全部下发的 MCP 服务
 - **温度、Top P、最大 token、推理等级、上下文消息条数不在协议里**：这些是个人偏好，下发会冲掉用户自己调过的值，

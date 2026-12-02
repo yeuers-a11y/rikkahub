@@ -690,6 +690,7 @@
                 ${switchField("启用", `${path}.models.${modelIndex}.enabled`, model.enabled !== false)}
                 ${switchField("工具调用", `${path}.models.${modelIndex}.abilities`, (model.abilities ?? []).includes("tool"), "tool")}
                 ${switchField("推理", `${path}.models.${modelIndex}.abilities`, (model.abilities ?? []).includes("reasoning"), "reasoning")}
+                ${switchField("模型内置搜索", `${path}.models.${modelIndex}.builtInSearch`, model.builtInSearch !== false)}
               </div>
               <div class="divider"></div>`,
           )
@@ -1083,7 +1084,7 @@
             locked: false,
             name: "新助手",
             systemPrompt: "",
-            enableWebSearch: false,
+            enableWebSearch: true,
             messageTemplate: "{{ message }}",
             streamOutput: true,
             backgroundOpacity: 1,
@@ -1127,6 +1128,7 @@
             displayName: "",
             enabled: true,
             abilities: [],
+            builtInSearch: true,
           });
           render(logs);
           return;

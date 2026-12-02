@@ -202,7 +202,7 @@ function sanitize(config) {
       ...pick(provider, ["key", "locked", "type", "name", "enabled", "baseUrl", "apiKey"]),
       customHeaders: headers(provider.customHeaders),
       models: (provider.models ?? []).map((model) => ({
-        ...pick(model, ["key", "modelId", "displayName", "enabled"]),
+        ...pick(model, ["key", "modelId", "displayName", "enabled", "builtInSearch"]),
         abilities: (model.abilities ?? []).filter((ability) =>
           ["tool", "reasoning"].includes(ability),
         ),

@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.remote.config
 
+import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.ClaudePromptCacheTtl
 import me.rerere.ai.provider.CustomHeader
 import me.rerere.ai.provider.Model
@@ -196,6 +197,8 @@ object RemoteConfigMerger {
                 RemoteModelAbility.REASONING -> ModelAbility.REASONING
             }
         },
+        // 默认开启模型内置搜索，联网搜索里默认落在「模型搜索」这一档
+        tools = if (builtInSearch) setOf(BuiltInTools.Search) else emptySet(),
     )
 
     private fun RemoteMcpServer.toMcpServerConfig(): McpServerConfig {
