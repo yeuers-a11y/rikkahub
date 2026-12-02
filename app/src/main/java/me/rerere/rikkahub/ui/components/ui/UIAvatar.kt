@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.TextAutoSize
@@ -44,6 +45,7 @@ import androidx.compose.ui.graphics.Shape
 import java.security.MessageDigest
 import kotlin.math.abs
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -165,6 +167,15 @@ fun UIAvatar(
                         )
                     }
 
+                    is Avatar.Builtin -> {
+                        Image(
+                            painter = painterResource(R.drawable.default_assistant_avatar),
+                            contentDescription = null,
+                            modifier = Modifier.fillMaxSize(),
+                            contentScale = ContentScale.Crop,
+                        )
+                    }
+
                     is Avatar.Dummy -> {
                         ProceduralAvatar(
                             name = name,
@@ -240,7 +251,10 @@ fun UIAvatar(
                     Button(
                         onClick = {
                             showPickOption = false
-                            onUpdate?.invoke(Avatar.Dummy)
+                            // 助手头像重置回内置默认图，其它场景回到程序化头像
+                            onUpdate?.invoke(
+                                if (value is Avatar.Builtin) Avatar.Builtin else Avatar.Dummy
+                            )
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
