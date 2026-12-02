@@ -45,6 +45,13 @@ internal fun Settings.withBuiltInDefaults(): Settings {
         ttsProviders = ttsProviders,
         // 聊天建议在公司版本里停用，盘上遗留的旧值一律按关闭处理
         enableSuggestion = false,
+        // 界面偏好的公司默认值，盘上遗留的旧值一律按默认值处理
+        displaySetting = displaySetting.copy(
+            showDateTimeInMessage = true,
+            showTokenUsage = false,
+            showThinkingContent = false,
+            chatFontFamily = ChatFontFamily.MONOSPACE,
+        ),
     )
 }
 
