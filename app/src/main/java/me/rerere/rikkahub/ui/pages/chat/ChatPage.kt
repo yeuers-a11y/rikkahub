@@ -335,8 +335,6 @@ private fun ChatPageContent(
             topBar = {
                 TopBar(
                     settings = setting,
-                    assistant = assistant,
-                    chatModel = currentChatModel,
                     conversation = conversation,
                     bigScreen = bigScreen,
                     drawerState = drawerState,
@@ -608,8 +606,6 @@ private fun ChatFilesPickerSheet(
 @Composable
 private fun TopBar(
     settings: Settings,
-    assistant: Assistant,
-    chatModel: Model?,
     conversation: Conversation,
     drawerState: DrawerState,
     bigScreen: Boolean,
@@ -663,20 +659,6 @@ private fun TopBar(
                         style = MaterialTheme.typography.titleMediumEmphasized,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    if (hasMessages && chatModel != null) {
-                        val subtitle = if (assistant.name.isNotBlank()) {
-                            "${assistant.name} · ${chatModel.displayName}"
-                        } else {
-                            chatModel.displayName
-                        }
-                        Text(
-                            text = subtitle,
-                            overflow = TextOverflow.Ellipsis,
-                            maxLines = 1,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.labelSmall,
-                        )
-                    }
                 }
             }
         },

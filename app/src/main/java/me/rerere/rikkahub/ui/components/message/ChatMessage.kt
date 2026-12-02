@@ -152,8 +152,6 @@ fun ChatMessage(
         lineHeight = LocalTextStyle.current.lineHeight * settings.fontSizeRatio,
         fontFamily = chatFontFamily
     )
-    var showActionsSheet by remember { mutableStateOf(false) }
-    var showSelectCopySheet by remember { mutableStateOf(false) }
     val navController = LocalNavController.current
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
@@ -227,14 +225,25 @@ fun ChatMessage(
             ) {
                 ChatMessageActionButtons(
                     message = message,
-                    onRegenerate = onRegenerate,
                     node = node,
                     onUpdate = onUpdate,
-                    onOpenActionSheet = {
-                        showActionsSheet = true
-                    },
                     onTranslate = onTranslate,
-                    onClearTranslation = onClearTranslation
+                    onClearTranslation = onClearTranslation,
+                    onWebViewPreview = {
+                        val textContent = message.parts
+                            .filterIsInstance<UIMessagePart.Text>()
+                            .joinToString("\n\n") { it.text }
+                            .trim()
+                        if (textContent.isNotBlank()) {
+                            val htmlContent = buildMarkdownPreviewHtml(
+                                context = context,
+                                markdown = textContent,
+                                colorScheme = colorScheme
+                            )
+                            val contentId = WebViewContentCache.store(context.cacheDir, htmlContent)
+                            navController.navigate(Screen.WebView(contentId = contentId))
+                        }
+                    },
                 )
             }
         }
@@ -248,48 +257,6 @@ fun ChatMessage(
             ChatMessageNerdLine(message = message)
         }
 
-    }
-    if (showActionsSheet) {
-        ChatMessageActionsSheet(
-            message = message,
-            onEdit = onEdit,
-            onDelete = onDelete,
-            onShare = onShare,
-            onFork = onFork,
-            model = model,
-            onSelectAndCopy = {
-                showSelectCopySheet = true
-            },
-            isFavorite = isFavorite,
-            onToggleFavorite = onToggleFavorite,
-            onWebViewPreview = {
-                val textContent = message.parts
-                    .filterIsInstance<UIMessagePart.Text>()
-                    .joinToString("\n\n") { it.text }
-                    .trim()
-                if (textContent.isNotBlank()) {
-                    val htmlContent = buildMarkdownPreviewHtml(
-                        context = context,
-                        markdown = textContent,
-                        colorScheme = colorScheme
-                    )
-                    val contentId = WebViewContentCache.store(context.cacheDir, htmlContent)
-                    navController.navigate(Screen.WebView(contentId = contentId))
-                }
-            },
-            onDismissRequest = {
-                showActionsSheet = false
-            }
-        )
-    }
-
-    if (showSelectCopySheet) {
-        ChatMessageCopySheet(
-            message = message,
-            onDismissRequest = {
-                showSelectCopySheet = false
-            }
-        )
     }
 }
 
