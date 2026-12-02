@@ -52,6 +52,7 @@ import me.rerere.rikkahub.data.ai.prompts.buildCompressPrompt
 import me.rerere.rikkahub.data.ai.tools.InvalidMcpServerNamesException
 import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.event.AppEvent
 import me.rerere.rikkahub.data.event.AppEventBus
@@ -231,6 +232,25 @@ class ChatService(
                     is BackgroundShellNoticeEvent.Posted -> postNotice(event.conversationId, event.key, event.notice)
                     is BackgroundShellNoticeEvent.Withdrawn ->
                         sessionManager.get(event.conversationId)?.inbox?.withdraw(event.key)
+                }
+            }
+        }
+        appScope.launch {
+            settingsStore.settingsFlow.collect { settings ->
+                if (settings.init || settings.assistants.isEmpty()) return@collect
+                val currentAssistant = settings.getCurrentAssistant()
+                // 首次启动拉取远程配置后可能移除内置默认助手；将尚未落库的新会话及时切到当前有效助手
+                sessionManager.snapshot().forEach { session ->
+                    if (!session.isInitialized || session.existsInDatabase) return@forEach
+                    if (settings.getAssistantById(session.state.value.assistantId) == null) {
+                        session.updateDraft { draft ->
+                            if (settings.getAssistantById(draft.assistantId) == null) {
+                                draft.copy(assistantId = currentAssistant.id)
+                            } else {
+                                draft
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -27,7 +27,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -62,12 +61,11 @@ import kotlinx.coroutines.launch
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
-import me.rerere.rikkahub.data.model.withConversation
+import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.ui.components.message.ChatMessage
 import me.rerere.rikkahub.ui.components.ui.ErrorCardsDisplay
@@ -299,13 +297,18 @@ private fun ChatListNormal(
 
     val assistant = remember(
         settings.assistants,
+        settings.assistantId,
         conversation.assistantId,
         conversation.config,
         conversation.modeInjectionIds,
         conversation.lorebookIds,
     ) {
-        // 工作区等配置在会话开始后以会话上固定的为准
-        settings.getAssistantById(conversation.assistantId)?.withConversation(conversation)
+        // 工作区等配置在会话开始后以会话上固定的为准；原助手被删除或首次启动远程配置替换掉默认助手时退回当前助手
+        if (settings.assistants.isNotEmpty()) {
+            settings.getAssistantOf(conversation)
+        } else {
+            null
+        }
     }
     val modelById = remember(settings.providers) {
         settings.providers
@@ -313,11 +316,6 @@ private fun ChatListNormal(
             .associateBy { it.id }
     }
     val lastMessageIndex = conversation.messageNodes.lastIndex
-    // 同一轮生成中从用户节点切到助手节点时保留打气计数；生成结束或切换会话时重置
-    var loadingCheerCount by remember(conversation.id) { mutableIntStateOf(0) }
-    LaunchedEffect(loading) {
-        if (!loading) loadingCheerCount = 0
-    }
 
     Box(
         modifier = Modifier
@@ -432,9 +430,7 @@ private fun ChatListNormal(
                         }
                         ChatLoadingIndicator(
                             activity = loadingActivity,
-                            cheerCount = loadingCheerCount,
-                            onCheer = { loadingCheerCount++ },
-                            modifier = Modifier.align(Alignment.CenterHorizontally),
+                            modifier = Modifier.fillMaxWidth(),
                         )
                     }
                 }
@@ -461,8 +457,7 @@ private fun ChatListNormal(
                     }
                     ChatLoadingIndicator(
                         activity = loadingActivity,
-                        cheerCount = loadingCheerCount,
-                        onCheer = { loadingCheerCount++ },
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
             }

@@ -61,19 +61,22 @@ fun ChatMessageAssistantAvatar(
 ) {
     val settings = LocalSettings.current
     val showIcon = settings.displaySetting.showModelIcon
-    val useAssistantAvatar = assistant?.useAssistantAvatar == true
-    if (message.role == MessageRole.ASSISTANT && (model != null || useAssistantAvatar)) {
+    // 助手缺失或配置尚未加载完成时，与欢迎页一致默认使用内置助手头像兜底，不退回模型图标
+    val useAssistantAvatar = assistant?.useAssistantAvatar ?: true
+    if (message.role == MessageRole.ASSISTANT && (useAssistantAvatar || model != null)) {
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
             modifier = modifier
         ) {
             if (useAssistantAvatar) {
+                val assistantName = assistant?.name?.ifBlank { null }
+                    ?: stringResource(R.string.assistant_page_default_assistant)
                 if (showIcon) {
                     UIAvatar(
-                        name = assistant.name,
+                        name = assistantName,
                         modifier = Modifier.size(28.dp),
-                        value = assistant.avatar,
+                        value = assistant?.avatar ?: Avatar.Builtin,
                         loading = loading,
                     )
                 }
@@ -84,7 +87,7 @@ fun ChatMessageAssistantAvatar(
                 ) {
                     if (settings.displaySetting.showModelName) {
                         Text(
-                            text = assistant.name.ifEmpty { stringResource(R.string.assistant_page_default_assistant) },
+                            text = assistantName,
                             style = MaterialTheme.typography.labelLargeEmphasized,
                             maxLines = 1,
                         )

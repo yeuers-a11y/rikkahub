@@ -133,6 +133,8 @@ fun Conversation.bindConfig(settings: Settings): Conversation {
     }
     val assistant = settings.getAssistantOf(this)
     return copy(
+        // 首次启动时远程配置会移除内置默认助手；落库前若原 assistantId 已失效，归属到当前助手
+        assistantId = if (settings.getAssistantById(assistantId) != null) assistantId else assistant.id,
         config = assistant.toConversationConfig().copy(chatModelId = model?.id, builtInSearch = builtInSearch),
         // 旧版本允许会话单独绑定注入，这类会话保留自己的绑定
         modeInjectionIds = modeInjectionIds.ifEmpty { assistant.modeInjectionIds },

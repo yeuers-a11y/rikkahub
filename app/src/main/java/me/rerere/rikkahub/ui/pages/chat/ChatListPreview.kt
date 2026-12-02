@@ -65,9 +65,10 @@ import me.rerere.hugeicons.stroke.SearchRemove
 import me.rerere.hugeicons.stroke.Wrench01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
 import me.rerere.rikkahub.ui.components.ui.UIAvatar
@@ -161,8 +162,12 @@ internal fun ChatListPreview(
         if (query.isEmpty()) rounds else rounds.filter { it.matches(query) }
     }
 
-    val assistant = remember(settings.assistants, conversation.assistantId) {
-        settings.getAssistantById(conversation.assistantId)
+    val assistant = remember(settings.assistants, settings.assistantId, conversation.assistantId) {
+        if (settings.assistants.isNotEmpty()) {
+            settings.getAssistantOf(conversation)
+        } else {
+            null
+        }
     }
     val modelById = remember(settings.providers) {
         settings.providers.flatMap { it.models }.associateBy { it.id }
@@ -512,10 +517,11 @@ private fun PreviewReplyAvatar(
     val avatarModifier = Modifier
         .padding(top = 1.dp)
         .size(18.dp)
+    val useAssistantAvatar = assistant?.useAssistantAvatar ?: true
     when {
-        assistant?.useAssistantAvatar == true -> UIAvatar(
-            name = assistant.name,
-            value = assistant.avatar,
+        useAssistantAvatar -> UIAvatar(
+            name = assistant?.name?.ifBlank { null } ?: stringResource(R.string.assistant_page_default_assistant),
+            value = assistant?.avatar ?: Avatar.Builtin,
             modifier = avatarModifier,
         )
 

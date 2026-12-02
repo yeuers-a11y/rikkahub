@@ -220,4 +220,14 @@ class ConversationConfigTest {
         assertEquals(setOf(conversationInjection), bound.modeInjectionIds)
         assertEquals(setOf(lorebook), bound.lorebookIds)
     }
+
+    @Test
+    fun `binding replaces stale assistantId with active assistant`() {
+        val removedAssistantId = Uuid.random()
+        val staleConversation = Conversation.ofId(id = Uuid.random(), assistantId = removedAssistantId)
+
+        val bound = staleConversation.bindConfig(settings())
+
+        assertEquals(assistant.id, bound.assistantId)
+    }
 }
