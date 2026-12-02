@@ -82,8 +82,7 @@ jobs:
           # 写入Google Services配置
           echo '${{ secrets.GOOGLE_SERVICES_JSON }}' > app/google-services.json
 
-      # 两个渠道必须分开跑：splits.abi 按命令里是否含 bundle 任务决定是否拆分，
-      # 放在同一条命令里 APK 就不会按 ABI 拆分了
+      # APK 已限制只构建 arm64-v8a，不再按 ABI 拆分，两个渠道可以一起构建
       - name: Build GitHub APK
         run: |
           chmod +x gradlew
@@ -98,7 +97,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/github/release/*-arm64-v8a-release.apk "dist/rikkahub-${VERSION}-arm64-v8a.apk"
+          cp app/build/outputs/apk/github/release/app-github-release.apk "dist/rikkahub-${VERSION}-arm64-v8a.apk"
           cp app/build/outputs/mapping/githubRelease/mapping.txt "dist/mapping-${VERSION}.txt"
           (cd dist && zip -j "mapping-${VERSION}.zip" "mapping-${VERSION}.txt" && rm "mapping-${VERSION}.txt")
           ls -l dist
