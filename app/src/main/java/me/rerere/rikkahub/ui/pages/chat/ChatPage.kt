@@ -347,11 +347,6 @@ private fun ChatPageContent(
                         selectionState.selecting = false
                         previewMode = true
                     },
-                    onExport = {
-                        // 跟消息上的分享一样进入多选，默认全选，用户可以再挑
-                        previewMode = false
-                        selectionState.start(conversation.messageNodes.map { it.id })
-                    },
                     onDelete = {
                         showDeleteConfirm = true
                     },
@@ -613,7 +608,6 @@ private fun TopBar(
     showCapsuleBackground: Boolean,
     onNewChat: () -> Unit,
     onShowOverview: () -> Unit,
-    onExport: () -> Unit,
     onDelete: () -> Unit,
     onUpdateTitle: (String) -> Unit
 ) {
@@ -685,7 +679,6 @@ private fun TopBar(
                     ChatPageMenu(
                         enabled = hasMessages,
                         onShowOverview = onShowOverview,
-                        onExport = onExport,
                         onDelete = onDelete,
                     )
                 }
@@ -730,12 +723,11 @@ private fun TopBar(
     }
 }
 
-// 顶栏右侧的会话菜单；空对话没有内容可概览、导出或删除，菜单项全部置灰
+// 顶栏右侧的会话菜单；空对话没有内容可概览或删除，菜单项全部置灰
 @Composable
 private fun ChatPageMenu(
     enabled: Boolean,
     onShowOverview: () -> Unit,
-    onExport: () -> Unit,
     onDelete: () -> Unit,
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -775,20 +767,13 @@ private fun ChatPageMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
         ) {
-            DropdownMenuGroup(shapes = MenuDefaults.groupShape(index = 0, count = 2)) {
+            DropdownMenuGroup(shapes = MenuDefaults.groupShape(index = 0, count = 1)) {
                 MenuItem(
                     text = stringResource(R.string.chat_page_conversation_map),
                     icon = HugeIcons.LeftToRightListBullet,
                     index = 0,
-                    count = 2,
+                    count = 1,
                     onClick = onShowOverview,
-                )
-                MenuItem(
-                    text = stringResource(R.string.export_title),
-                    icon = HugeIcons.Share04,
-                    index = 1,
-                    count = 2,
-                    onClick = onExport,
                 )
             }
             Spacer(Modifier.height(MenuDefaults.GroupSpacing))
