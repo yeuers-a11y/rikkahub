@@ -179,7 +179,7 @@ data class DisplaySetting(
     val showTokenUsage: Boolean = false,
     val showThinkingContent: Boolean = false,
     val autoCloseThinking: Boolean = true,
-    val showMessageJumper: Boolean = true,
+    val showMessageJumper: Boolean = false,
     val messageJumperOnLeft: Boolean = false,
     val fontSizeRatio: Float = 1.0f,
     val enableMessageGenerationHapticEffect: Boolean = false,
