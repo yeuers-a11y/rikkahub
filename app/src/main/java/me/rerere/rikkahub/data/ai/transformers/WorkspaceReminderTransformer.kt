@@ -209,7 +209,7 @@ private fun buildWorkspacePrompt(
         )
     }
     appendLine(
-        "- You may install needed Python packages into `/workspace/.pyuser` via `pip install --user <pkg>` in `workspace_shell` (or `pip_install(\"<pkg>\")` in `code_execute`); installed packages persist across runs and are automatically on `sys.path` and `PATH`."
+        "- To install missing Python packages isolated to this workspace without touching system Python, run `PIP_BREAK_SYSTEM_PACKAGES=1 pip install --no-cache-dir --target /workspace/.py_packages <pkg>` in `workspace_shell`; `/workspace/.py_packages` is persisted and automatically appended to `PYTHONPATH` and `PATH`."
     )
     appendShellLine(shell)
     appendLine("- Available tools:")
@@ -290,7 +290,7 @@ internal fun buildSshWorkspacePrompt(
         appendLine("- The remote operating system is $distro.")
     }
     appendLine(
-        "- You may install needed Python packages into the workspace-local user site (`${layout.workspaceDir}/.pyuser`) via `pip install --user <pkg>` in `workspace_shell` (or `pip_install(\"<pkg>\")` in `code_execute`); installed packages persist across runs and are automatically on `sys.path` and `PATH` without needing `sudo` or a separate venv."
+        "- To install missing Python packages isolated to this workspace without touching system Python or `~/.local`, run `PIP_BREAK_SYSTEM_PACKAGES=1 pip install --no-cache-dir --target ${layout.workspaceDir}/.py_packages <pkg>` in `workspace_shell`; `${layout.workspaceDir}/.py_packages` is persisted and automatically appended to `PYTHONPATH` and `PATH`."
     )
     appendShellLine(shell)
     appendLine("- Available tools:")

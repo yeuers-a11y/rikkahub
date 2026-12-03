@@ -115,6 +115,8 @@ internal object CodeModeBridge {
     private const val RPC_FRAME_PREFIX = "__RIKKAHUB_RPC__:"
     private const val MAX_TOOL_CALLS_PER_RUN = 50
     private const val MAX_SINGLE_TOOL_TEXT_CHARS = 512 * 1024
+    private const val MAX_RPC_ERROR_MESSAGE_CHARS = 16 * 1024
+    private const val MAX_RPC_ERROR_DATA_CHARS = 64 * 1024
     private const val MAX_STDERR_CHARS = 16 * 1024
     private const val MAX_STDOUT_CHARS = 64 * 1024
     private const val POST_DONE_EXIT_GRACE_MS = 500L
@@ -418,8 +420,14 @@ internal object CodeModeBridge {
             } else {
                 null
             }
-            // 统一识别工具返回体中的业务错误形态（如 {"caliber":"error","error":{"code":"forbidden",...}} 或 {"ok":false,...}）
-            val structuredErr = rawParsedJson?.let(::detectStructuredToolError)
+            // 仅对 MCP 工具和记忆写工具做 JSON 业务错误启发式识别；
+            // workspace_read_file / use_skill 等原始内容读取工具返回任意文件内容，绝不把文件里的 JSON 误判为工具报错
+            val shouldInspectStructuredError = tool.name.startsWith("mcp__") || tool.name in MemoryToolNames.WRITES
+            val structuredErr = if (shouldInspectStructuredError) {
+                rawParsedJson?.let(::detectStructuredToolError)
+            } else {
+                null
+            }
             if (structuredErr != null) {
                 val hint = structuredErr.hint ?: extractParameterHintIfApplicable(tool, structuredErr.message)
                 val traceMsg = formatTraceError(structuredErr.code, structuredErr.message, hint)
@@ -540,16 +548,23 @@ internal object CodeModeBridge {
         put("type", "response")
         put("id", reqId)
         put("ok", false)
-        val display = if (!hint.isNullOrBlank() && hint !in message) {
-            "$message\n[Hint] $hint"
+        val boundedMsg = if (message.length > MAX_RPC_ERROR_MESSAGE_CHARS) {
+            message.take(MAX_RPC_ERROR_MESSAGE_CHARS) + "... [error truncated]"
         } else {
             message
         }
+        val display = if (!hint.isNullOrBlank() && hint !in boundedMsg) {
+            "$boundedMsg\n[Hint] $hint"
+        } else {
+            boundedMsg
+        }
         put("error", display)
         put("errorCode", code)
-        put("errorMessage", message)
+        put("errorMessage", boundedMsg)
         if (!hint.isNullOrBlank()) put("hint", hint)
-        if (data != null) put("data", data)
+        if (data != null && data.toString().length <= MAX_RPC_ERROR_DATA_CHARS) {
+            put("data", data)
+        }
         if (!tool.isNullOrBlank()) put("tool", tool)
     }
 
@@ -561,30 +576,27 @@ internal object CodeModeBridge {
             val wsExpr = workspaceDir?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }?.shellSingleQuote()
                 ?: "\"${'$'}PWD\""
             """
+            command -v python3 >/dev/null 2>&1 || { echo "python3 is not installed in this workspace" >&2; exit 127; }
             _ws=$wsExpr
-            _py=""
-            for _cand in "${'$'}{VIRTUAL_ENV:+${'$'}VIRTUAL_ENV/bin/python}" ".venv/bin/python" "venv/bin/python" "${'$'}_ws/.venv/bin/python" "${'$'}_ws/venv/bin/python"; do
-                if [ -n "${'$'}_cand" ] && [ -x "${'$'}_cand" ]; then
-                    _py="${'$'}_cand"
-                    break
-                fi
-            done
-            if [ -z "${'$'}_py" ]; then
-                _py=${'$'}(command -v python3 2>/dev/null || true)
+            _pypkg="${'$'}_ws/.py_packages"
+            export RIKKAHUB_PY_PACKAGES="${'$'}_pypkg"
+            if [ -d "${'$'}_pypkg" ]; then
+                case ":${'$'}{PYTHONPATH:-}:" in
+                    *":${'$'}_pypkg:"*) ;;
+                    *) PYTHONPATH="${'$'}{PYTHONPATH:+${'$'}PYTHONPATH:}${'$'}_pypkg"; export PYTHONPATH ;;
+                esac
             fi
-            [ -n "${'$'}_py" ] || { echo "python3 is not installed in this workspace" >&2; exit 127; }
-            export PYTHONUSERBASE="${'$'}{PYTHONUSERBASE:-${'$'}_ws/.pyuser}"
-            export PIP_BREAK_SYSTEM_PACKAGES=1
-            export PIP_DISABLE_PIP_VERSION_CHECK=1
-            if [ -d "${'$'}PYTHONUSERBASE/bin" ]; then
-                PATH="${'$'}PYTHONUSERBASE/bin:${'$'}PATH"
-                export PATH
+            if [ -d "${'$'}_pypkg/bin" ]; then
+                case ":${'$'}{PATH:-}:" in
+                    *":${'$'}_pypkg/bin:"*) ;;
+                    *) PATH="${'$'}PATH:${'$'}_pypkg/bin"; export PATH ;;
+                esac
             fi
             _tmp="${'$'}{TMPDIR:-/tmp}"
             _out=${'$'}(mktemp "${'$'}{_tmp%/}/rikkahub-code.XXXXXX") || exit 1
             trap 'rm -f "${'$'}_out"' EXIT
             exec 3>&1 4<&0
-            RIKKAHUB_CODE_OUT="${'$'}_out" "${'$'}_py" -u -c ${PYTHON_BOOTSTRAP.shellSingleQuote()} 0</dev/null 1>"${'$'}_out"
+            RIKKAHUB_CODE_OUT="${'$'}_out" python3 -u -c ${PYTHON_BOOTSTRAP.shellSingleQuote()} 0</dev/null 1>"${'$'}_out"
             """.trimIndent()
         }
 
@@ -601,7 +613,7 @@ internal object CodeModeBridge {
     private fun String.shellSingleQuote(): String = "'" + replace("'", "'\\''") + "'"
 
     private const val PYTHON_BOOTSTRAP = """
-import ast, builtins, concurrent.futures, datetime, gzip, importlib, importlib.util, json, keyword, math, os, shutil, site, subprocess, sys, threading, traceback, urllib.error, urllib.parse, urllib.request, zlib
+import ast, builtins, concurrent.futures, datetime, gzip, importlib, importlib.util, json, keyword, math, os, shutil, subprocess, sys, threading, traceback, urllib.error, urllib.parse, urllib.request, uuid, zlib
 
 PREFIX = "$RPC_FRAME_PREFIX"
 _rpc_out = os.fdopen(3, "w", encoding="utf-8", buffering=1)
@@ -689,13 +701,13 @@ def _reader_loop():
             leftover = list(_pending.values())
             _pending.clear()
         for slot in leftover:
-            slot[1] = {"ok": False, "error": "Host RPC channel closed"}
+            slot[1] = {"ok": False, "error": "Host RPC channel closed", "errorCode": "rpc_closed"}
             slot[0].set()
         # 宿主断开管道（取消/超时/SSH 断线）时立即退出，避免远端残留孤儿脚本
         if not done_already:
             os._exit(137)
 
-def call_tool(name, args=None, **kwargs):
+def call_tool(name, args=None, /, **kwargs):
     global _next_id
     if args is None:
         payload = {}
@@ -735,23 +747,26 @@ def call_tools_parallel(calls, max_workers=8, return_errors=False):
     def _run(item):
         try:
             if isinstance(item, dict):
-                return call_tool(item["name"], item.get("args") or item.get("arguments") or {})
-            if isinstance(item, (list, tuple)):
+                val = call_tool(item["name"], item.get("args") or item.get("arguments") or {})
+            elif isinstance(item, (list, tuple)):
                 if len(item) == 1:
-                    return call_tool(item[0], {})
-                name, args = item
-                return call_tool(name, args)
-            raise TypeError("Each call item must be (name, args_dict) or {'name': ..., 'args': ...}")
+                    val = call_tool(item[0], {})
+                else:
+                    name, args = item
+                    val = call_tool(name, args)
+            else:
+                raise TypeError("Each call item must be (name, args_dict) or {'name': ..., 'args': ...}")
+            return {"ok": True, "result": val} if return_errors else val
         except ToolError as e:
             if return_errors:
-                return e.to_dict()
+                return {"ok": False, "error": e.to_dict()["error"]}
             raise
     workers = max(1, min(int(max_workers), len(items), 16))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         return list(ex.map(_run, items))
 
 def _make_tool_fn(tool_name):
-    def _invoke(_args=None, **kwargs):
+    def _invoke(_args=None, /, **kwargs):
         if _args is not None and not isinstance(_args, dict):
             raise TypeError(f"{tool_name} positional args must be a dict")
         payload = dict(_args) if isinstance(_args, dict) else {}
@@ -774,6 +789,28 @@ class _ToolsProxy:
     def __getattr__(self, tool_name):
         return _make_tool_fn(tool_name)
 
+def _merge_staged_entry(src, dst, backup_dir):
+    if (
+        os.path.basename(src) == "bin"
+        and os.path.isdir(src)
+        and not os.path.islink(src)
+        and os.path.isdir(dst)
+        and not os.path.islink(dst)
+    ):
+        for child in os.listdir(src):
+            c_src = os.path.join(src, child)
+            c_dst = os.path.join(dst, child)
+            if os.path.lexists(c_dst):
+                if os.path.isdir(c_dst) and not os.path.islink(c_dst):
+                    shutil.rmtree(c_dst)
+                else:
+                    os.unlink(c_dst)
+            os.replace(c_src, c_dst)
+        return
+    if os.path.lexists(dst):
+        os.replace(dst, os.path.join(backup_dir, os.path.basename(dst)))
+    os.replace(src, dst)
+
 def pip_install(*packages, upgrade=False, extra_args=None):
     pkgs = []
     for p in packages:
@@ -784,75 +821,62 @@ def pip_install(*packages, upgrade=False, extra_args=None):
     if not pkgs:
         raise ValueError("pip_install requires at least one package name")
 
-    in_venv = (
-        getattr(sys, "base_prefix", sys.prefix) != sys.prefix
-        or hasattr(sys, "real_prefix")
-        or bool(os.environ.get("VIRTUAL_ENV"))
-    )
-    user_base = os.environ.get("PYTHONUSERBASE") or os.path.abspath(".pyuser")
+    if importlib.util.find_spec("pip") is None:
+        raise ToolError(
+            "pip module is not available for the current python3 interpreter",
+            code="pip_unavailable",
+        )
+
+    pkg_dir = os.environ.get("RIKKAHUB_PY_PACKAGES") or os.path.abspath(".py_packages")
+    os.makedirs(pkg_dir, exist_ok=True)
+    # 清理前次被超时 SIGKILL 中断遗留的暂存目录，保证工作区包目录可自愈
+    for entry in os.listdir(pkg_dir):
+        if entry.startswith(".staging-"):
+            shutil.rmtree(os.path.join(pkg_dir, entry), ignore_errors=True)
+
+    staging = os.path.join(pkg_dir, f".staging-{os.getpid()}-{uuid.uuid4().hex[:8]}")
+    backup_dir = os.path.join(staging, ".old")
+    os.makedirs(backup_dir, exist_ok=True)
+
     proc_env = dict(os.environ)
+    # 仅在显式 --target 指向工作区隔离目录的子进程中启用，避免污染系统 Python 与用户 ~/.local
     proc_env["PIP_BREAK_SYSTEM_PACKAGES"] = "1"
     proc_env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
-    if not in_venv:
-        proc_env["PYTHONUSERBASE"] = user_base
+    proc_env["PIP_NO_CACHE_DIR"] = "1"
 
-    if importlib.util.find_spec("pip") is not None:
-        base_cmd = [sys.executable, "-m", "pip", "install"]
-    elif shutil.which("pip3"):
-        base_cmd = [shutil.which("pip3"), "install"]
-    elif shutil.which("pip"):
-        base_cmd = [shutil.which("pip"), "install"]
-    else:
-        raise ToolError("pip is not available in this workspace Python environment", code="pip_unavailable")
-
-    cmd = list(base_cmd)
-    used_target = None
-    if not in_venv:
-        if getattr(site, "ENABLE_USER_SITE", False):
-            cmd.append("--user")
-        else:
-            used_target = os.path.join(user_base, "site-packages")
-            os.makedirs(used_target, exist_ok=True)
-            cmd.extend(["--target", used_target])
+    cmd = [sys.executable, "-m", "pip", "install", "--no-cache-dir", "--target", staging]
     if upgrade:
         cmd.append("--upgrade")
     if extra_args:
         cmd.extend(str(a) for a in extra_args)
     cmd.extend(pkgs)
 
-    proc = subprocess.run(cmd, env=proc_env, capture_output=True, text=True)
-    if proc.returncode != 0:
-        err_text = (proc.stderr or proc.stdout or f"pip exited with code {proc.returncode}").strip()
-        if len(err_text) > 4000:
-            err_text = err_text[-4000:]
-        raise ToolError(
-            f"pip_install({', '.join(pkgs)}) failed (exit {proc.returncode}): {err_text}",
-            code="pip_install_failed",
-        )
+    try:
+        proc = subprocess.run(cmd, env=proc_env, capture_output=True, text=True)
+        if proc.returncode != 0:
+            err_text = (proc.stderr or proc.stdout or f"pip exited with code {proc.returncode}").strip()
+            if len(err_text) > 4000:
+                err_text = err_text[-4000:]
+            raise ToolError(
+                f"pip_install({', '.join(pkgs)}) failed (exit {proc.returncode}): {err_text}",
+                code="pip_install_failed",
+            )
+        for entry in os.listdir(staging):
+            if entry == ".old":
+                continue
+            _merge_staged_entry(os.path.join(staging, entry), os.path.join(pkg_dir, entry), backup_dir)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
-    added_dirs = []
-    if used_target:
-        site.addsitedir(used_target)
-        if used_target not in sys.path:
-            sys.path.insert(0, used_target)
-        added_dirs.append(used_target)
-    elif not in_venv:
-        os.environ["PYTHONUSERBASE"] = user_base
-        site.USER_BASE = user_base
-        site.USER_SITE = None
-        user_site = site.getusersitepackages()
-        if user_site and os.path.isdir(user_site):
-            site.addsitedir(user_site)
-            if user_site not in sys.path:
-                sys.path.insert(0, user_site)
-            added_dirs.append(user_site)
-        user_bin = os.path.join(user_base, "bin")
-        if os.path.isdir(user_bin):
-            cur_path = os.environ.get("PATH", "")
-            if user_bin not in cur_path.split(os.pathsep):
-                os.environ["PATH"] = user_bin + os.pathsep + cur_path if cur_path else user_bin
+    if pkg_dir not in sys.path:
+        sys.path.append(pkg_dir)
+    pkg_bin = os.path.join(pkg_dir, "bin")
+    if os.path.isdir(pkg_bin):
+        cur_path = os.environ.get("PATH", "")
+        if pkg_bin not in cur_path.split(os.pathsep):
+            os.environ["PATH"] = cur_path + os.pathsep + pkg_bin if cur_path else pkg_bin
     importlib.invalidate_caches()
-    return {"ok": True, "packages": pkgs, "site_packages": added_dirs}
+    return {"ok": True, "packages": pkgs, "target": pkg_dir}
 
 _DEFAULT_ARTIFACT_MAX_BYTES = 20 * 1024 * 1024
 

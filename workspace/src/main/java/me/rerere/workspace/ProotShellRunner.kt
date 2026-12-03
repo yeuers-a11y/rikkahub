@@ -195,10 +195,14 @@ class ProotShellRunner(
         private val WORKSPACE_DIR = WorkspaceManager.ROOTFS_WORKSPACE_DIR
 
         // 命令通过位置参数传入, 避免任何转义; eval "$2" 对命令文本只求值一次, 等价于 bash -c "$cmd"
-        private const val EXEC_SCRIPT = "cd -- \"\$1\" && eval \"\$2\""
+        // 仅在 AI 命令执行时尾部挂载工作区 .py_packages，不影响交互式终端（terminalLaunch）与 /root/.local
+        private val EXEC_SCRIPT =
+            "if [ -d \"$WORKSPACE_DIR/.py_packages\" ]; then PYTHONPATH=\"\${PYTHONPATH:+\$PYTHONPATH:}$WORKSPACE_DIR/.py_packages\"; export PYTHONPATH; fi; " +
+                "if [ -d \"$WORKSPACE_DIR/.py_packages/bin\" ]; then PATH=\"\$PATH:$WORKSPACE_DIR/.py_packages/bin\"; export PATH; fi; " +
+                "cd -- \"\$1\" && eval \"\$2\""
 
         // 先把 shell 与 PRoot 的进程号写入 $3, 终止时据此给整组进程发信号, 见 terminateProot
-        private const val TRACKED_SCRIPT = "echo \"\$\$ \$PPID\" > \"\$3\"; $EXEC_SCRIPT"
+        private val TRACKED_SCRIPT = "echo \"\$\$ \$PPID\" > \"\$3\"; $EXEC_SCRIPT"
 
         /** Rootfs 内存放后台命令日志与进程号的目录 */
         private const val BACKGROUND_DIR = "/tmp/rikkahub/background"
@@ -206,15 +210,12 @@ class ProotShellRunner(
         /** Rootfs 内存放前台命令进程号的目录 */
         private const val EXEC_DIR = "/tmp/rikkahub/exec"
 
-        /** 清空宿主机环境变量后 Rootfs 内的基础环境 */
+        /** 清空宿主机环境变量后 Rootfs 内的基础环境（用户交互终端与工具共用，不注入模型可写包目录） */
         private val ROOTFS_ENV = listOf(
             "/usr/bin/env",
             "-i",
             "HOME=${WorkspaceManager.ROOTFS_HOME_DIR}",
-            "PATH=$WORKSPACE_DIR/.pyuser/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-            "PYTHONUSERBASE=$WORKSPACE_DIR/.pyuser",
-            "PIP_BREAK_SYSTEM_PACKAGES=1",
-            "PIP_DISABLE_PIP_VERSION_CHECK=1",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "TERM=xterm-256color",
             "LANG=C.UTF-8",
             "LC_ALL=C.UTF-8",

@@ -4,6 +4,8 @@ import android.content.Context
 import android.util.Log
 import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.Tool
+import me.rerere.ai.core.ToolExecutionException
+import me.rerere.ai.core.toErrorMessageParts
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessagePart
@@ -140,7 +142,15 @@ class ChatToolFactory(
     private fun withOutputTruncation(tool: Tool): Tool {
         if (tool.name in TOOLS_WITHOUT_OUTPUT_TRUNCATION) return tool
         val execute = tool.execute
-        return tool.copy(execute = { truncateOutput(execute(it)) })
+        return tool.copy(execute = { input ->
+            val output = try {
+                execute(input)
+            } catch (e: ToolExecutionException) {
+                // MCP/工具主动上报的错误同样纳入 32KB 落盘截断，防止超大错误体绕过保护撑爆上下文与数据库
+                e.toErrorMessageParts()
+            }
+            truncateOutput(output)
+        })
     }
 
     private fun truncateOutput(output: List<UIMessagePart>): List<UIMessagePart> {

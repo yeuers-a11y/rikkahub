@@ -59,40 +59,73 @@ internal fun isParameterValidationError(message: String): Boolean {
     return PARAMETER_ERROR_PATTERNS.any { it in lower }
 }
 
+private val PURE_ERROR_ENVELOPE_KEYS = setOf(
+    "error",
+    "code",
+    "error_code",
+    "errorCode",
+    "message",
+    "detail",
+    "details",
+    "hint",
+    "ok",
+    "status",
+    "caliber",
+    "notes",
+    "artifact",
+    "current_version",
+    "current_content",
+)
+
 /**
  * 识别工具 JSON 返回体中的业务错误形态（即使 MCP `isError` 未置位）：
- * - `{"error": {"code": "forbidden", "message": "...", "hint"?: "..."}}`
+ * - `{"error": {"code": "forbidden", "message": "...", "hint"?: "..."}}`（对象含 code/message/detail）
  * - `{"caliber": "error", "error": ..., "notes": [...]}`
- * - `{"ok": false, "error": "..."}` / `{"error": "some message"}`（当 `ok` 不为 `true`）
+ * - `{"ok": false, "error": "..."}` / `{"ok": false, "message": "..."}`
+ * - 仅含错误相关键的极简错误信封 `{"error": "..."}`（当 `ok` 不为 `true`）
+ *
+ * 保守判定，避免把正常业务 JSON（如包含非错误语义字段的数据对象）误判为失败。
  */
 internal fun detectStructuredToolError(element: JsonElement): StructuredToolError? {
     val root = element as? JsonObject ?: return null
     val okFlag = (root["ok"] as? JsonPrimitive)?.booleanOrNull
     if (okFlag == true) return null
 
+    val isCaliberError = (root["caliber"] as? JsonPrimitive)?.contentOrNull
+        ?.trim()
+        ?.equals("error", ignoreCase = true) == true
+
     val rawError = root["error"]
     if (rawError is JsonObject && rawError.isNotEmpty()) {
         val code = (rawError["code"] as? JsonPrimitive)?.contentOrNull?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: (root["code"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            ?: "tool_error"
         val message = (rawError["message"] as? JsonPrimitive)?.contentOrNull?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: (rawError["detail"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            ?: rawError.toString()
-        val hint = (rawError["hint"] as? JsonPrimitive)?.contentOrNull?.trim()
-            ?.takeIf { it.isNotEmpty() }
-        return StructuredToolError(
-            code = if (code == "tool_error" && isParameterValidationError(message)) "invalid_arguments" else code,
-            message = message,
-            hint = hint,
-            data = root,
-        )
+        if (code != null || message != null || okFlag == false || isCaliberError) {
+            val resolvedMsg = message ?: rawError.toString()
+            val resolvedCode = code
+                ?: if (isParameterValidationError(resolvedMsg)) "invalid_arguments" else "tool_error"
+            val hint = (rawError["hint"] as? JsonPrimitive)?.contentOrNull?.trim()
+                ?.takeIf { it.isNotEmpty() }
+            return StructuredToolError(
+                code = if (resolvedCode == "tool_error" && isParameterValidationError(resolvedMsg)) {
+                    "invalid_arguments"
+                } else {
+                    resolvedCode
+                },
+                message = resolvedMsg,
+                hint = hint,
+                data = root,
+            )
+        }
     }
 
     if (rawError is JsonPrimitive && rawError.isString) {
         val message = rawError.content.trim()
-        if (message.isNotEmpty()) {
+        val isErrorEnvelope = okFlag == false || isCaliberError || root.keys.all { it in PURE_ERROR_ENVELOPE_KEYS }
+        if (message.isNotEmpty() && isErrorEnvelope) {
             val explicitCode = (root["code"] as? JsonPrimitive)?.contentOrNull?.trim()
                 ?.takeIf { it.isNotEmpty() }
                 ?: (root["error_code"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
@@ -107,9 +140,6 @@ internal fun detectStructuredToolError(element: JsonElement): StructuredToolErro
         }
     }
 
-    val isCaliberError = (root["caliber"] as? JsonPrimitive)?.contentOrNull
-        ?.trim()
-        ?.equals("error", ignoreCase = true) == true
     if (okFlag == false || isCaliberError) {
         val message = (root["message"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
             ?: (root["detail"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }

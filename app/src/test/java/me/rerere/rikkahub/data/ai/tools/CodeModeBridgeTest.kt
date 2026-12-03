@@ -16,12 +16,18 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
+import me.rerere.ai.core.ToolExecutionException
+import me.rerere.ai.core.toErrorMessageParts
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.mcp.McpClientUnavailableException
 import me.rerere.rikkahub.data.ai.mcp.buildMcpToolErrorException
+import me.rerere.rikkahub.data.ai.mcp.classifyMcpCallFailure
+import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.workspace.HostShellRunner
 import me.rerere.workspace.WorkspaceShellContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -29,7 +35,9 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.GZIPOutputStream
@@ -156,11 +164,15 @@ class CodeModeBridgeTest {
         assumeTrue("python3 not installed", hasCommand("python3"))
 
         val slowToolCancelled = AtomicBoolean(false)
+        val pingExecutions = AtomicInteger(0)
         val allowedTools = mapOf(
             "ping" to Tool(
                 name = "ping",
                 description = "Ping",
-                execute = { listOf(UIMessagePart.Text("pong")) },
+                execute = {
+                    pingExecutions.incrementAndGet()
+                    listOf(UIMessagePart.Text("pong"))
+                },
             ),
             "slow_tool" to Tool(
                 name = "slow_tool",
@@ -179,8 +191,13 @@ class CodeModeBridgeTest {
 
         val limitResult = CodeModeBridge.execute(
             code = """
-                for i in range(5):
-                    call_tool("ping")
+                err_code = None
+                try:
+                    for i in range(5):
+                        call_tool("ping")
+                except ToolError as e:
+                    err_code = e.code
+                {"code": err_code}
             """.trimIndent(),
             language = CodeModeLanguage.PYTHON,
             cwd = "",
@@ -189,8 +206,11 @@ class CodeModeBridgeTest {
             maxToolCalls = 2,
             startProcess = ::startHostProcess,
         )
-        assertFalse(limitResult.ok)
-        assertTrue(limitResult.error.orEmpty().contains("Tool call limit exceeded"))
+        assertTrue("Expected script to catch ToolError: ${limitResult.error}", limitResult.ok)
+        assertEquals("limit_exceeded", limitResult.result.jsonObject["code"]!!.jsonPrimitive.content)
+        assertEquals("Tool must not execute beyond maxToolCalls", 2, pingExecutions.get())
+        assertEquals(3, limitResult.toolCalls.size)
+        assertFalse(limitResult.toolCalls.last().ok)
 
         // 验证脚本 sleep 超时确实被强杀，而不是等 5s 自然结束
         val sleepMark = TimeSource.Monotonic.markNow()
@@ -456,13 +476,40 @@ class CodeModeBridgeTest {
                 },
                 execute = { args ->
                     val path = args.jsonObject["path"]!!.jsonPrimitive.content
-                    listOf(UIMessagePart.Text("content-of:$path"))
+                    if (path == "error_json.json") {
+                        // 读取文件内容恰好包含 {"ok":false,"error":"..."} 时，不得被误判为工具报错
+                        listOf(UIMessagePart.Text("""{"ok":false,"error":"sample file data","id":99}"""))
+                    } else {
+                        listOf(UIMessagePart.Text("content-of:$path"))
+                    }
+                },
+            ),
+            "use_skill" to Tool(
+                name = "use_skill",
+                description = "Load skill by name",
+                parameters = {
+                    InputSchema.Obj(
+                        properties = buildJsonObject {
+                            put("name", buildJsonObject { put("type", "string") })
+                        },
+                        required = listOf("name"),
+                    )
+                },
+                execute = { args ->
+                    val skillName = args.jsonObject["name"]!!.jsonPrimitive.content
+                    listOf(UIMessagePart.Text("skill:$skillName"))
                 },
             ),
             "get_time_info" to Tool(
                 name = "get_time_info",
                 description = "Current time",
                 execute = { listOf(UIMessagePart.Text("2026-12-03")) },
+            ),
+            "mcp__Finance__dangerous" to Tool(
+                name = "mcp__Finance__dangerous",
+                description = "Requires user approval",
+                needsApproval = { true },
+                execute = { listOf(UIMessagePart.Text("never")) },
             ),
             "mcp__Finance__get_book" to Tool(
                 name = "mcp__Finance__get_book",
@@ -483,6 +530,8 @@ class CodeModeBridgeTest {
                                 """{"caliber":"error","notes":["没有该账套的访问权限"],"error":{"code":"forbidden","message":"没有该账套的访问权限"},"artifact":null}"""
                             )
                         )
+                        "ok_false" -> listOf(UIMessagePart.Text("""{"ok":false,"error":"账套已归档"}"""))
+                        "plain_err_envelope" -> listOf(UIMessagePart.Text("""{"error":"rate limited"}"""))
                         "server_validation" -> throw buildMcpToolErrorException("入参校验未通过：book_id：缺少必填字段")
                         else -> listOf(UIMessagePart.Text("""{"id":"$id"}"""))
                     }
@@ -494,6 +543,9 @@ class CodeModeBridgeTest {
             code = """
                 direct_read = workspace_read_file(path="a.txt")
                 dict_read = workspace_read_file({"path": "b.txt"})
+                json_file = workspace_read_file(path="error_json.json")
+                # 验证 call_tool(name, args=None, /, **kwargs) 不与业务参数 name 冲突
+                skill_via_call = call_tool("use_skill", name="demo")
                 direct_time = get_time_info()
                 ok_book = call_tool("mcp__Finance__get_book", book_id="ok")
 
@@ -508,6 +560,30 @@ class CodeModeBridgeTest {
                         "dictCode": e.to_dict()["error"]["code"],
                     }
 
+                ok_false_msg = None
+                try:
+                    mcp.Finance.get_book(book_id="ok_false")
+                except ToolError as e:
+                    ok_false_msg = e.message
+
+                plain_err_msg = None
+                try:
+                    mcp.Finance.get_book(book_id="plain_err_envelope")
+                except ToolError as e:
+                    plain_err_msg = e.message
+
+                not_found_code = None
+                try:
+                    call_tool("non_existent_tool")
+                except ToolError as e:
+                    not_found_code = e.code
+
+                approval_code = None
+                try:
+                    mcp.Finance.dangerous()
+                except ToolError as e:
+                    approval_code = e.code
+
                 validation_info = None
                 try:
                     mcp.Finance.get_book(book_id="server_validation")
@@ -519,6 +595,7 @@ class CodeModeBridgeTest {
 
                 batch = call_tools_parallel([
                     ("mcp__Finance__get_book", {"book_id": "ok"}),
+                    ("get_time_info", {}),
                     ("mcp__Finance__get_book", {"book_id": "forbidden"}),
                     ("mcp__Finance__get_book", {}),
                 ], return_errors=True)
@@ -526,13 +603,24 @@ class CodeModeBridgeTest {
                 {
                     "directRead": direct_read,
                     "dictRead": dict_read,
+                    "jsonFileId": json_file["id"],
+                    "skillViaCall": skill_via_call,
                     "directTime": direct_time,
                     "okName": ok_book["name"],
                     "forbidden": forbidden_info,
+                    "okFalseMsg": ok_false_msg,
+                    "plainErrMsg": plain_err_msg,
+                    "notFoundCode": not_found_code,
+                    "approvalCode": approval_code,
                     "validation": validation_info,
-                    "batchOk": batch[0]["id"],
-                    "batchForbiddenCode": batch[1]["error"]["code"],
-                    "batchMissingCode": batch[2]["error"]["code"],
+                    "batch0Ok": batch[0]["ok"],
+                    "batch0Id": batch[0]["result"]["id"],
+                    "batch1Ok": batch[1]["ok"],
+                    "batch1Text": batch[1]["result"],
+                    "batch2Ok": batch[2]["ok"],
+                    "batch2Code": batch[2]["error"]["code"],
+                    "batch3Ok": batch[3]["ok"],
+                    "batch3Code": batch[3]["error"]["code"],
                 }
             """.trimIndent(),
             language = CodeModeLanguage.PYTHON,
@@ -547,6 +635,8 @@ class CodeModeBridgeTest {
         val pyObj = pyResult.result.jsonObject
         assertEquals("content-of:a.txt", pyObj["directRead"]!!.jsonPrimitive.content)
         assertEquals("content-of:b.txt", pyObj["dictRead"]!!.jsonPrimitive.content)
+        assertEquals(99, pyObj["jsonFileId"]!!.jsonPrimitive.int)
+        assertEquals("skill:demo", pyObj["skillViaCall"]!!.jsonPrimitive.content)
         assertEquals("2026-12-03", pyObj["directTime"]!!.jsonPrimitive.content)
         assertEquals("测试账套", pyObj["okName"]!!.jsonPrimitive.content)
         val forbidden = pyObj["forbidden"]!!.jsonObject
@@ -554,15 +644,24 @@ class CodeModeBridgeTest {
         assertEquals("没有该账套的访问权限", forbidden["message"]!!.jsonPrimitive.content)
         assertEquals("error", forbidden["caliber"]!!.jsonPrimitive.content)
         assertEquals("forbidden", forbidden["dictCode"]!!.jsonPrimitive.content)
+        assertEquals("账套已归档", pyObj["okFalseMsg"]!!.jsonPrimitive.content)
+        assertEquals("rate limited", pyObj["plainErrMsg"]!!.jsonPrimitive.content)
+        assertEquals("tool_not_found", pyObj["notFoundCode"]!!.jsonPrimitive.content)
+        assertEquals("approval_required", pyObj["approvalCode"]!!.jsonPrimitive.content)
         val validation = pyObj["validation"]!!.jsonObject
         assertEquals("invalid_arguments", validation["code"]!!.jsonPrimitive.content)
         assertTrue(validation["hasHint"]!!.jsonPrimitive.boolean)
-        assertEquals("ok", pyObj["batchOk"]!!.jsonPrimitive.content)
-        assertEquals("forbidden", pyObj["batchForbiddenCode"]!!.jsonPrimitive.content)
-        assertEquals("invalid_arguments", pyObj["batchMissingCode"]!!.jsonPrimitive.content)
+        assertTrue(pyObj["batch0Ok"]!!.jsonPrimitive.boolean)
+        assertEquals("ok", pyObj["batch0Id"]!!.jsonPrimitive.content)
+        assertTrue(pyObj["batch1Ok"]!!.jsonPrimitive.boolean)
+        assertEquals("2026-12-03", pyObj["batch1Text"]!!.jsonPrimitive.content)
+        assertFalse(pyObj["batch2Ok"]!!.jsonPrimitive.boolean)
+        assertEquals("forbidden", pyObj["batch2Code"]!!.jsonPrimitive.content)
+        assertFalse(pyObj["batch3Ok"]!!.jsonPrimitive.boolean)
+        assertEquals("invalid_arguments", pyObj["batch3Code"]!!.jsonPrimitive.content)
         assertTrue(
-            "Expected failed traces for forbidden/validation calls",
-            pyResult.toolCalls.count { !it.ok } >= 4,
+            "Expected failed traces for error/not_found/approval calls",
+            pyResult.toolCalls.count { !it.ok } >= 8,
         )
 
         val jsResult = CodeModeBridge.execute(
@@ -639,84 +738,133 @@ class CodeModeBridgeTest {
     }
 
     @Test
-    fun `python pip_install installs local wheel into workspace pyuser and persists across runs`() = runBlocking {
-        assumeTrue("python3 not installed", hasCommand("python3"))
-        val hasPip = runCatching {
-            ProcessBuilder("python3", "-m", "pip", "--version").start().waitFor() == 0
-        }.getOrDefault(false)
-        assumeTrue("python3 -m pip not available", hasPip)
+    fun `python pip_install stages into workspace py_packages, cleans stale staging, and persists across subdirs`() =
+        runBlocking {
+            assumeTrue("python3 not installed", hasCommand("python3"))
+            val hasPip = runCatching {
+                ProcessBuilder("python3", "-m", "pip", "--version").start().waitFor() == 0
+            }.getOrDefault(false)
+            assumeTrue("python3 -m pip not available", hasPip)
 
-        val whlFile = File(tempFolder.root, "rikka_demo_pkg-1.0.0-py3-none-any.whl")
-        ZipOutputStream(whlFile.outputStream()).use { zos ->
-            fun addEntry(name: String, content: String) {
-                zos.putNextEntry(ZipEntry(name))
-                zos.write(content.toByteArray(Charsets.UTF_8))
-                zos.closeEntry()
+            val subA = File(tempFolder.root, "subA").apply { mkdirs() }
+            val subB = File(tempFolder.root, "subB").apply { mkdirs() }
+            val staleStaging = File(tempFolder.root, ".py_packages/.staging-99999-stale").apply { mkdirs() }
+            File(staleStaging, "corrupt.py").writeText("syntax error ((")
+
+            val whlFile = File(tempFolder.root, "rikka_demo_pkg-1.0.0-py3-none-any.whl")
+            ZipOutputStream(whlFile.outputStream()).use { zos ->
+                fun addEntry(name: String, content: String) {
+                    zos.putNextEntry(ZipEntry(name))
+                    zos.write(content.toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+                addEntry("rikka_demo_pkg/__init__.py", "def answer():\n    return 42\n")
+                addEntry(
+                    "rikka_demo_pkg-1.0.0.dist-info/METADATA",
+                    "Metadata-Version: 2.1\nName: rikka-demo-pkg\nVersion: 1.0.0\n",
+                )
+                addEntry(
+                    "rikka_demo_pkg-1.0.0.dist-info/WHEEL",
+                    "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+                )
+                addEntry("rikka_demo_pkg-1.0.0.dist-info/RECORD", "")
             }
-            addEntry("rikka_demo_pkg/__init__.py", "def answer():\n    return 42\n")
-            addEntry(
-                "rikka_demo_pkg-1.0.0.dist-info/METADATA",
-                "Metadata-Version: 2.1\nName: rikka-demo-pkg\nVersion: 1.0.0\n",
+
+            val workspacePath = tempFolder.root.absolutePath
+            val firstRun = CodeModeBridge.execute(
+                code = """
+                    res = pip_install(${whlFile.absolutePath.replace(
+                    "\\",
+                    "\\\\"
+                ).let { "\"$it\"" }}, extra_args=["--no-index", "--no-deps"])
+                    import rikka_demo_pkg
+                    {"installed": res["ok"], "target": res["target"], "answer": rikka_demo_pkg.answer()}
+                """.trimIndent(),
+                language = CodeModeLanguage.PYTHON,
+                cwd = subA.name,
+                timeoutMillis = 20_000L,
+                allowedTools = emptyMap(),
+                workspaceDir = workspacePath,
+                startProcess = ::startHostProcess,
             )
-            addEntry(
-                "rikka_demo_pkg-1.0.0.dist-info/WHEEL",
-                "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            assertTrue("First run failed: ${firstRun.error}\nstderr=${firstRun.stderr}", firstRun.ok)
+            assertTrue(firstRun.result.jsonObject["installed"]!!.jsonPrimitive.boolean)
+            assertEquals(42, firstRun.result.jsonObject["answer"]!!.jsonPrimitive.int)
+            assertTrue(firstRun.result.jsonObject["target"]!!.jsonPrimitive.content.endsWith("/.py_packages"))
+            assertFalse("Stale staging directory should be cleaned", staleStaging.exists())
+
+            // 第二次从另一个子目录启动独立 code_execute，无需重新安装即可通过 PYTHONPATH 直接 import
+            val secondRun = CodeModeBridge.execute(
+                code = """
+                    import rikka_demo_pkg
+                    {"answer": rikka_demo_pkg.answer()}
+                """.trimIndent(),
+                language = CodeModeLanguage.PYTHON,
+                cwd = subB.name,
+                timeoutMillis = 10_000L,
+                allowedTools = emptyMap(),
+                workspaceDir = workspacePath,
+                startProcess = ::startHostProcess,
             )
-            addEntry("rikka_demo_pkg-1.0.0.dist-info/RECORD", "")
+            assertTrue("Second run failed: ${secondRun.error}\nstderr=${secondRun.stderr}", secondRun.ok)
+            assertEquals(42, secondRun.result.jsonObject["answer"]!!.jsonPrimitive.int)
         }
 
-        val workspacePath = tempFolder.root.absolutePath
-        val firstRun = CodeModeBridge.execute(
-            code = """
-                res = pip_install(${whlFile.absolutePath.replace(
-                "\\",
-                "\\\\"
-            ).let { "\"$it\"" }}, extra_args=["--no-index", "--no-deps"])
-                import rikka_demo_pkg
-                {"installed": res["ok"], "answer": rikka_demo_pkg.answer()}
-            """.trimIndent(),
-            language = CodeModeLanguage.PYTHON,
-            cwd = "",
-            timeoutMillis = 20_000L,
-            allowedTools = emptyMap(),
-            workspaceDir = workspacePath,
-            startProcess = ::startHostProcess,
-        )
-        assertTrue("First run failed: ${firstRun.error}\nstderr=${firstRun.stderr}", firstRun.ok)
-        assertTrue(firstRun.result.jsonObject["installed"]!!.jsonPrimitive.boolean)
-        assertEquals(42, firstRun.result.jsonObject["answer"]!!.jsonPrimitive.int)
-
-        // 第二次独立 code_execute 无需重新安装即可直接 import
-        val secondRun = CodeModeBridge.execute(
-            code = """
-                import rikka_demo_pkg
-                {"answer": rikka_demo_pkg.answer()}
-            """.trimIndent(),
-            language = CodeModeLanguage.PYTHON,
-            cwd = "",
-            timeoutMillis = 10_000L,
-            allowedTools = emptyMap(),
-            workspaceDir = workspacePath,
-            startProcess = ::startHostProcess,
-        )
-        assertTrue("Second run failed: ${secondRun.error}\nstderr=${secondRun.stderr}", secondRun.ok)
-        assertEquals(42, secondRun.result.jsonObject["answer"]!!.jsonPrimitive.int)
-    }
-
     @Test
-    fun `buildMcpToolErrorException parses structured json and plain text validation errors`() {
+    fun `pure kotlin error classification, structuredContent formatting, truncation, and heuristic bounds`() {
+        // 1. buildMcpToolErrorException + structuredContent（不丢失 code 和 message）
+        val structured401 = buildJsonObject { put("status", 401) }
+        val unauth = buildMcpToolErrorException("Unauthorized", structuredContent = structured401)
+        assertEquals("Unauthorized", unauth.message)
+        assertEquals(structured401, unauth.payload)
+        val formattedUnauth = (unauth.toErrorMessageParts().single() as UIMessagePart.Text).text
+        val unauthJson = JsonInstant.parseToJsonElement(formattedUnauth).jsonObject
+        assertEquals("Unauthorized", unauthJson["error"]!!.jsonPrimitive.content)
+        assertEquals("tool_error", unauthJson["code"]!!.jsonPrimitive.content)
+        assertEquals(401, unauthJson["details"]!!.jsonObject["status"]!!.jsonPrimitive.int)
+
+        // 2. 已带 error 字段的 JSON payload 直接保留
         val forbidden = buildMcpToolErrorException(
             """{"caliber":"error","error":{"code":"forbidden","message":"没有该账套的访问权限"}}"""
         )
         assertEquals("forbidden", forbidden.code)
         assertEquals("没有该账套的访问权限", forbidden.message)
-        assertTrue(forbidden.payload != null)
+        val formattedForbidden = (forbidden.toErrorMessageParts().single() as UIMessagePart.Text).text
+        val forbiddenJson = JsonInstant.parseToJsonElement(formattedForbidden).jsonObject
+        assertEquals("forbidden", forbiddenJson["error"]!!.jsonObject["code"]!!.jsonPrimitive.content)
 
-        val paramErr = buildMcpToolErrorException("入参校验未通过：book_id：缺少必填字段")
-        assertEquals("invalid_arguments", paramErr.code)
-        assertEquals("入参校验未通过：book_id：缺少必填字段", paramErr.message)
-        val asThrowable: Throwable = paramErr
-        assertTrue(asThrowable is IllegalStateException)
+        // 3. 超大错误体强制截断
+        val hugeError = ToolExecutionException("x".repeat(50_000), code = "mcp_error")
+        val truncatedText = (hugeError.toErrorMessageParts(maxChars = 1024).single() as UIMessagePart.Text).text
+        assertTrue(truncatedText.length < 1200)
+        assertTrue(truncatedText.contains("truncated"))
+
+        // 4. classifyMcpCallFailure 准确识别超时/不可用/传输错误（不遗漏包装后的 IOException）
+        val wrappedTimeout = classifyMcpCallFailure(
+            "search",
+            IOException("MCP tool 'search' timed out or was cancelled: timeout"),
+        )
+        assertEquals("timeout", wrappedTimeout.code)
+        val socketTimeout = classifyMcpCallFailure("search", SocketTimeoutException("read timed out"))
+        assertEquals("timeout", socketTimeout.code)
+        val unavailable = classifyMcpCallFailure("search", McpClientUnavailableException("not connected"))
+        assertEquals("unavailable", unavailable.code)
+        val ioErr = classifyMcpCallFailure("search", IOException("connection reset"))
+        assertEquals("transport_error", ioErr.code)
+        val sdkErr = classifyMcpCallFailure("search", RuntimeException("invalid json-rpc"))
+        assertEquals("mcp_error", sdkErr.code)
+
+        // 5. detectStructuredToolError 边界：正常业务数据不误判，明确错误信封可识别
+        assertNull(detectStructuredToolError(JsonInstant.parseToJsonElement("""{"ok":true,"error":null,"items":[]}""")))
+        assertNull(
+            detectStructuredToolError(
+                JsonInstant.parseToJsonElement("""{"id":1,"name":"record","error":"user note"}""")
+            )
+        )
+        val okFalse = detectStructuredToolError(JsonInstant.parseToJsonElement("""{"ok":false,"error":"failed"}"""))
+        assertEquals("failed", okFalse?.message)
+        val plainErr = detectStructuredToolError(JsonInstant.parseToJsonElement("""{"error":"rate limited"}"""))
+        assertEquals("rate limited", plainErr?.message)
     }
 
     @Test

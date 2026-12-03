@@ -165,7 +165,7 @@ private fun buildCodeModeSystemPrompt(
         "  - `call_tool(name, args_dict=None, **kwargs)` -> sync, returns parsed `dict`/`list` (JSON) or `str`."
     )
     appendLine(
-        "  - `call_tools_parallel(calls, max_workers=8, return_errors=False)` -> sync (runs concurrently in threads), returns `list` in input order; each item is `(name, args_dict)` or `{\"name\": ..., \"args\": ...}`. Set `return_errors=True` to get `{\"error\": {\"code\", \"message\", ...}}` dicts instead of raising."
+        "  - `call_tools_parallel(calls, max_workers=8, return_errors=False)` -> sync (runs concurrently in threads), returns `list` in input order; each item is `(name, args_dict)` or `{\"name\": ..., \"args\": ...}`. When `return_errors=True`, every item is wrapped uniformly as `{\"ok\": True, \"result\": ...}` or `{\"ok\": False, \"error\": {\"code\", \"message\", ...}}`."
     )
     appendLine(
         "  - `mcp.<server>.<tool>(args_dict=None, **kwargs)` and `tools.<tool_name>(args_dict=None, **kwargs)` -> sync, accept dict or kwargs."
@@ -174,7 +174,7 @@ private fun buildCodeModeSystemPrompt(
         "  - `load_artifact(url_or_response, headers=None, timeout=30, as_text=False)` -> sync; pass a truncated tool response (or `artifact` / `artifact.url`) to validate expiry, HTTP GET the full payload, and auto-parse JSON."
     )
     appendLine(
-        "  - `pip_install(*packages, upgrade=False, extra_args=None)` -> sync; installs missing Python packages into the workspace-local `.pyuser` directory (or active `.venv`) without PEP 668 errors and makes them immediately importable in the same and future runs (use a larger `timeout` such as 120–180s for heavy packages like `pandas`/`matplotlib`)."
+        "  - `pip_install(*packages, upgrade=False, extra_args=None)` -> sync; atomically installs missing Python packages into the workspace-isolated `.py_packages` directory (without cache or touching system Python / `~/.local`) and makes them immediately importable in the same and future runs (use a larger `timeout` such as 120–180s for heavy packages like `pandas`/`matplotlib`)."
     )
     appendLine("  - Print concise output or end with a final expression.")
     appendLine(

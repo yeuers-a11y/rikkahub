@@ -11,6 +11,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ToolExecutionException
 import me.rerere.ai.core.sum
+import me.rerere.ai.core.toErrorMessageParts
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.ToolApprovalState
@@ -25,6 +26,7 @@ import kotlin.time.TimeSource
 
 // 输出为空的工具会被当成没执行过，之后每一步都会再执行一次，所以换成占位文本
 private const val EMPTY_TOOL_OUTPUT = "(no output)"
+private const val MAX_TOOL_ERROR_CHARS = 32 * 1024
 
 private class StreamChunkHandlingException(override val cause: Throwable) : RuntimeException(cause)
 
@@ -218,13 +220,8 @@ internal class AgentLoop(
             .getOrElse { error("Invalid tool arguments JSON for ${tool.toolName}: ${it.message}") }
         definition.execute(args).ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
     } catch (e: ToolExecutionException) {
-        // 工具主动上报的业务/协议错误，直接返回结构化载荷或干净错误文本，不附带 JVM 堆栈噪音
-        val payload = e.payload
-        if (payload != null) {
-            listOf(UIMessagePart.Text(payload.toString()))
-        } else {
-            errorOutput(e.message?.takeIf { it.isNotBlank() } ?: "Tool execution failed")
-        }
+        // 工具主动上报的业务/协议错误：保留错误信号、错误码与原始载荷，并对超大错误体做硬截断保护上下文
+        e.toErrorMessageParts(maxChars = MAX_TOOL_ERROR_CHARS)
     } catch (e: CancellationException) {
         // 只有协程本身被取消（如用户主动停止生成）才向上传播；工具内部超时/取消转成工具错误交给助手反馈
         if (!currentCoroutineContext().isActive) throw e

@@ -4,6 +4,8 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -40,3 +42,31 @@ class ToolExecutionException(
     val payload: JsonElement? = null,
     cause: Throwable? = null,
 ) : IllegalStateException(message, cause)
+
+/**
+ * 将 [ToolExecutionException] 格式化为给模型阅读的错误消息段，确保不丢失错误信号与文案：
+ * - 若 [ToolExecutionException.payload] 本身已是带 `error` 字段的 JSON 对象，直接保留该对象；
+ * - 若存在其他非空 `payload`（如 MCP `structuredContent`），包裹为 `{"error": message, "code": code, "details": payload}`；
+ * - 否则返回 `{"error": message}`。
+ */
+fun ToolExecutionException.toErrorMessageParts(maxChars: Int = 0): List<UIMessagePart> {
+    val msg = message?.takeIf { it.isNotBlank() } ?: "Tool execution failed"
+    val raw = when {
+        payload is JsonObject && "error" in payload -> payload.toString()
+        payload != null -> buildJsonObject {
+            put("error", msg)
+            if (code.isNotBlank()) put("code", code)
+            put("details", payload)
+        }.toString()
+        else -> buildJsonObject {
+            put("error", msg)
+            if (code.isNotBlank() && code != "tool_error") put("code", code)
+        }.toString()
+    }
+    val text = if (maxChars > 0 && raw.length > maxChars) {
+        raw.take(maxChars) + "\n[Tool error truncated at $maxChars of ${raw.length} chars]"
+    } else {
+        raw
+    }
+    return listOf(UIMessagePart.Text(text))
+}

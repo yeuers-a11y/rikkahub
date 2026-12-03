@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.core.net.toUri
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
+import io.ktor.client.plugins.HttpRequestTimeoutException
 import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.sse.SSE
 import io.ktor.serialization.kotlinx.json.json
@@ -11,6 +12,7 @@ import io.modelcontextprotocol.kotlin.sdk.client.Client
 import io.modelcontextprotocol.kotlin.sdk.types.ImageContent
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,6 +37,8 @@ import me.rerere.rikkahub.data.files.saveUploadFromBytes
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.utils.JsonInstant
 import okhttp3.OkHttpClient
+import java.io.IOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import kotlin.io.encoding.Base64
 import kotlin.uuid.Uuid
@@ -126,16 +130,22 @@ class McpManager(
             sessionRegistry.callTool(serverId, toolName, args)
         } catch (e: CancellationException) {
             if (!currentCoroutineContext().isActive) throw e
-            throw ToolExecutionException(
-                message = "Failed to execute MCP tool '$toolName': ${e.message ?: e.javaClass.name}",
-                code = "timeout",
-                cause = e,
-            )
-        } catch (e: McpClientUnavailableException) {
-            throw ToolExecutionException(
-                message = "Failed to execute MCP tool '$toolName': ${e.message ?: e.javaClass.name}",
-                code = "unavailable",
-                cause = e,
+            throw classifyMcpCallFailure(toolName, e)
+        } catch (e: Exception) {
+            throw classifyMcpCallFailure(toolName, e)
+        }
+        // 先判断 isError，避免错误响应里夹带的图片先落盘入库再被丢弃留下孤儿文件记录
+        if (result.isError == true) {
+            val rawErrorText = result.content.mapNotNull { content ->
+                when (content) {
+                    is TextContent -> content.text
+                    is ImageContent -> null
+                    else -> JsonInstant.encodeToString(content)
+                }
+            }.joinToString("\n")
+            throw buildMcpToolErrorException(
+                rawText = rawErrorText,
+                structuredContent = result.structuredContent,
             )
         }
         val parts = result.content.map { content ->
@@ -145,21 +155,11 @@ class McpManager(
                 else -> UIMessagePart.Text(JsonInstant.encodeToString(content))
             }
         }
-        val resolvedParts = if (parts.isEmpty() && result.structuredContent != null) {
+        return if (parts.isEmpty() && result.structuredContent != null) {
             listOf(UIMessagePart.Text(result.structuredContent.toString()))
         } else {
             parts
         }
-        if (result.isError == true) {
-            val rawErrorText = resolvedParts
-                .filterIsInstance<UIMessagePart.Text>()
-                .joinToString("\n") { it.text }
-            throw buildMcpToolErrorException(
-                rawText = rawErrorText,
-                structuredContent = result.structuredContent,
-            )
-        }
-        return resolvedParts
     }
 
     suspend fun addClient(config: McpServerConfig) = sessionRegistry.addClient(config)
@@ -258,4 +258,40 @@ internal fun buildMcpToolErrorException(
         code = parsed.code,
         payload = parsed.data ?: structuredContent,
     )
+}
+
+internal fun classifyMcpCallFailure(toolName: String, error: Throwable): ToolExecutionException {
+    if (error is ToolExecutionException) return error
+    val code = when {
+        error is McpClientUnavailableException -> "unavailable"
+        isMcpTimeoutThrowable(error) -> "timeout"
+        error is IOException -> "transport_error"
+        else -> "mcp_error"
+    }
+    val detail = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+    return ToolExecutionException(
+        message = "Failed to execute MCP tool '$toolName': $detail",
+        code = code,
+        cause = error,
+    )
+}
+
+private fun isMcpTimeoutThrowable(error: Throwable): Boolean {
+    var cursor: Throwable? = error
+    var depth = 0
+    while (cursor != null && depth < 8) {
+        if (cursor is TimeoutCancellationException ||
+            cursor is SocketTimeoutException ||
+            cursor is HttpRequestTimeoutException
+        ) {
+            return true
+        }
+        val msg = cursor.message?.lowercase().orEmpty()
+        if ("timed out" in msg || "timeout" in msg) {
+            return true
+        }
+        cursor = cursor.cause
+        depth++
+    }
+    return false
 }
