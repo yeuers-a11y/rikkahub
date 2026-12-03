@@ -235,7 +235,13 @@ internal class IndexedCatalog(
 internal fun createOnDemandTools(
     catalog: List<CatalogToolEntry>,
     codeModeEnabled: Boolean,
-    onUpdateToolMetadata: (suspend (serverId: Uuid, toolName: String, metadata: McpToolLocalMetadata?) -> Boolean)? = null,
+    onUpdateToolMetadata: (
+        suspend (
+            serverId: Uuid,
+            toolName: String,
+            metadata: McpToolLocalMetadata?
+        ) -> Boolean
+    )? = null,
 ): List<Tool> {
     val deferredEntries = catalog.filter { it.deferred }
     if (deferredEntries.isEmpty()) return emptyList()
@@ -829,7 +835,7 @@ private fun findLongestSharedUnitSequence(
             ?.key
             ?: break
         val remainingNonEmpty = unitLists.count { units ->
-            units.size > k && units.joinToString(separator).trim().length > winner.length + 10
+            units.size > k && units.joinToString(separator).trim().length >= winner.length + 4
         }
         if (remainingNonEmpty >= minCount) {
             best = winner

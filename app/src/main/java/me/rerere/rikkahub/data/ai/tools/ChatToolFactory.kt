@@ -229,7 +229,13 @@ internal fun assembleChatTools(
         args: kotlinx.serialization.json.JsonObject
     ) -> List<UIMessagePart>,
     codeModeBuilder: ((callableTools: Map<String, Tool>) -> Tool)?,
-    onUpdateToolMetadata: (suspend (serverId: Uuid, toolName: String, metadata: McpToolLocalMetadata?) -> Boolean)? = null,
+    onUpdateToolMetadata: (
+        suspend (
+            serverId: Uuid,
+            toolName: String,
+            metadata: McpToolLocalMetadata?
+        ) -> Boolean
+    )? = null,
 ): List<Tool> {
     val shouldDeferMcp = shouldUseOnDemandMcp(
         enabled = harness.onDemandTools,

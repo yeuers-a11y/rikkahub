@@ -7,8 +7,12 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.uuid.Uuid
 import io.modelcontextprotocol.kotlin.sdk.types.Tool as SdkTool
 
 class McpConnectionKeyTest {
@@ -107,5 +111,52 @@ class McpConnectionKeyTest {
         assertEquals("解析图片与表格", tool.annotations?.retrievalSummary)
         assertEquals(listOf("ocr"), tool.annotations?.tags)
         assertEquals(listOf("prepare_image"), tool.annotations?.dependencies)
+    }
+
+    @Test
+    fun `applyToolMetadataUpdate reports true only when target server and tool exist`() {
+        val server = base.copy(
+            commonOptions = base.commonOptions.copy(
+                tools = listOf(McpTool(name = "paddleocr_vl", enable = true))
+            )
+        )
+        val meta = McpToolLocalMetadata(tags = listOf("发票", "扫描件"), summary = "OCR 识别")
+
+        val (updated, matched) = applyToolMetadataUpdate(
+            servers = listOf(server),
+            serverId = server.id,
+            toolName = "paddleocr_vl",
+            metadata = meta,
+        )
+        assertTrue(matched)
+        assertEquals(meta, updated.single().commonOptions.tools.single().localMetadata)
+
+        // 空元数据归一化为 null
+        val (cleared, clearedMatched) = applyToolMetadataUpdate(
+            servers = updated,
+            serverId = server.id,
+            toolName = "paddleocr_vl",
+            metadata = McpToolLocalMetadata(),
+        )
+        assertTrue(clearedMatched)
+        assertNull(cleared.single().commonOptions.tools.single().localMetadata)
+
+        // 工具不存在时返回 false
+        val (_, missingToolMatched) = applyToolMetadataUpdate(
+            servers = listOf(server),
+            serverId = server.id,
+            toolName = "nonexistent_tool",
+            metadata = meta,
+        )
+        assertFalse(missingToolMatched)
+
+        // 服务器不存在时返回 false
+        val (_, missingServerMatched) = applyToolMetadataUpdate(
+            servers = listOf(server),
+            serverId = Uuid.random(),
+            toolName = "paddleocr_vl",
+            metadata = meta,
+        )
+        assertFalse(missingServerMatched)
     }
 }

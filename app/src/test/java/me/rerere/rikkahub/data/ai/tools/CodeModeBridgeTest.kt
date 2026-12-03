@@ -718,4 +718,166 @@ class CodeModeBridgeTest {
         val asThrowable: Throwable = paramErr
         assertTrue(asThrowable is IllegalStateException)
     }
+
+    @Test
+    fun `load_artifact enforces max_bytes, handles corrupt gzip, validates scheme and numeric expiry, and keeps normal text untouched`() =
+        runBlocking {
+            assumeTrue("python3 not installed", hasCommand("python3"))
+            assumeTrue("node not installed", hasCommand("node"))
+
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            server.createContext("/big.json") { exchange ->
+                val payload = ("{\"pad\":\"" + "a".repeat(2048) + "\"}").toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, payload.size.toLong())
+                exchange.responseBody.use { it.write(payload) }
+            }
+            server.createContext("/bad_gzip.json") { exchange ->
+                val junk = "not-really-gzip-bytes".toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.responseHeaders.add("Content-Encoding", "gzip")
+                exchange.sendResponseHeaders(200, junk.size.toLong())
+                exchange.responseBody.use { it.write(junk) }
+            }
+            server.start()
+            val baseUrl = "http://127.0.0.1:${server.address.port}"
+
+            try {
+                val allowedTools = mapOf(
+                    "mcp__Doc__read_note" to Tool(
+                        name = "mcp__Doc__read_note",
+                        description = "Read plain note",
+                        parameters = {
+                            InputSchema.Obj(
+                                properties = buildJsonObject { put("id", buildJsonObject { put("type", "string") }) },
+                                required = listOf("id"),
+                            )
+                        },
+                        execute = {
+                            listOf(
+                                UIMessagePart.Text("Reminder: approval is required and amount must be a positive number.")
+                            )
+                        },
+                    ),
+                )
+
+                val pyResult = CodeModeBridge.execute(
+                    code = """
+                        note = mcp.Doc.read_note(id="n1")
+                        too_large_code = ""
+                        try:
+                            load_artifact("$baseUrl/big.json", max_bytes=256)
+                        except ToolError as e:
+                            too_large_code = e.code
+
+                        bad_gzip_code = ""
+                        try:
+                            load_artifact("$baseUrl/bad_gzip.json")
+                        except ToolError as e:
+                            bad_gzip_code = e.code
+
+                        bad_scheme_blocked = False
+                        try:
+                            load_artifact("file:///etc/passwd")
+                        except ValueError:
+                            bad_scheme_blocked = True
+
+                        numeric_expired_code = ""
+                        try:
+                            load_artifact({"url": "$baseUrl/big.json", "expiresAt": 1577836800})
+                        except ToolError as e:
+                            numeric_expired_code = e.code
+
+                        bool_expiry_blocked = False
+                        try:
+                            load_artifact({"url": "$baseUrl/big.json", "expires_at": True})
+                        except ValueError:
+                            bool_expiry_blocked = True
+
+                        {
+                            "noteUntouched": "[Hint]" not in note,
+                            "tooLargeCode": too_large_code,
+                            "badGzipCode": bad_gzip_code,
+                            "badSchemeBlocked": bad_scheme_blocked,
+                            "numericExpiredCode": numeric_expired_code,
+                            "boolExpiryBlocked": bool_expiry_blocked,
+                        }
+                    """.trimIndent(),
+                    language = CodeModeLanguage.PYTHON,
+                    cwd = "",
+                    timeoutMillis = 15_000L,
+                    allowedTools = allowedTools,
+                    startProcess = ::startHostProcess,
+                )
+                assertTrue("Python failed: ${pyResult.error}", pyResult.ok)
+                val pyObj = pyResult.result.jsonObject
+                assertTrue(pyObj["noteUntouched"]!!.jsonPrimitive.boolean)
+                assertEquals("artifact_too_large", pyObj["tooLargeCode"]!!.jsonPrimitive.content)
+                assertEquals("decompress_error", pyObj["badGzipCode"]!!.jsonPrimitive.content)
+                assertTrue(pyObj["badSchemeBlocked"]!!.jsonPrimitive.boolean)
+                assertEquals("artifact_expired", pyObj["numericExpiredCode"]!!.jsonPrimitive.content)
+                assertTrue(pyObj["boolExpiryBlocked"]!!.jsonPrimitive.boolean)
+
+                val jsResult = CodeModeBridge.execute(
+                    code = """
+                        let tooLargeCode = "";
+                        try {
+                          await loadArtifact("$baseUrl/big.json", { maxBytes: 256 });
+                        } catch (e) {
+                          tooLargeCode = e.code || "";
+                        }
+
+                        let badGzipCode = "";
+                        try {
+                          await loadArtifact("$baseUrl/bad_gzip.json");
+                        } catch (e) {
+                          badGzipCode = e.code || "";
+                        }
+
+                        let badSchemeBlocked = false;
+                        try {
+                          await loadArtifact("file:///etc/passwd");
+                        } catch (e) {
+                          badSchemeBlocked = String(e).includes("unsupported URL scheme");
+                        }
+
+                        let numericExpiredCode = "";
+                        try {
+                          await loadArtifact({ url: "$baseUrl/big.json", expiresAt: 1577836800 });
+                        } catch (e) {
+                          numericExpiredCode = e.code || "";
+                        }
+
+                        let boolExpiryBlocked = false;
+                        try {
+                          await loadArtifact({ url: "$baseUrl/big.json", expires_at: true });
+                        } catch (e) {
+                          boolExpiryBlocked = e instanceof TypeError;
+                        }
+
+                        return {
+                          tooLargeCode,
+                          badGzipCode,
+                          badSchemeBlocked,
+                          numericExpiredCode,
+                          boolExpiryBlocked,
+                        };
+                    """.trimIndent(),
+                    language = CodeModeLanguage.JAVASCRIPT,
+                    cwd = "",
+                    timeoutMillis = 15_000L,
+                    allowedTools = allowedTools,
+                    startProcess = ::startHostProcess,
+                )
+                assertTrue("JS failed: ${jsResult.error}", jsResult.ok)
+                val jsObj = jsResult.result.jsonObject
+                assertEquals("artifact_too_large", jsObj["tooLargeCode"]!!.jsonPrimitive.content)
+                assertEquals("decompress_error", jsObj["badGzipCode"]!!.jsonPrimitive.content)
+                assertTrue(jsObj["badSchemeBlocked"]!!.jsonPrimitive.boolean)
+                assertEquals("artifact_expired", jsObj["numericExpiredCode"]!!.jsonPrimitive.content)
+                assertTrue(jsObj["boolExpiryBlocked"]!!.jsonPrimitive.boolean)
+            } finally {
+                server.stop(0)
+            }
+        }
 }

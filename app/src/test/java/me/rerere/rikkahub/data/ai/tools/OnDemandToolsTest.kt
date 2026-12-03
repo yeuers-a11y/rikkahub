@@ -462,6 +462,7 @@ class OnDemandToolsTest {
                 codeModeEnabled = false,
                 onUpdateToolMetadata = { serverId, toolName, meta ->
                     persisted += Triple(serverId, toolName, meta)
+                    true
                 },
             )
             val searchTool = tools.first { it.name == SEARCH_TOOLS_NAME }
@@ -589,4 +590,241 @@ class OnDemandToolsTest {
         // 验证指定时区格式化准确性
         assertEquals("2026-12-03 14:20", formatIsoTimestampReadable("2026-12-03T06:20:36Z", ZoneId.of("Asia/Shanghai")))
     }
+
+    @Test
+    fun `read_only filter fails closed on unknown tools, blocks purge_records, and keeps record_list and export_ledger`() =
+        runBlocking {
+            val catalog = listOf(
+                CatalogToolEntry(
+                    tool = Tool(name = "mcp__Ops__purge_records", description = "清理历史记录", execute = { emptyList() }),
+                    server = "Ops",
+                    shortName = "purge_records",
+                    deferred = true,
+                ),
+                CatalogToolEntry(
+                    tool = Tool(name = "mcp__Ops__frobnicate_records", description = "未知操作历史记录", execute = { emptyList() }),
+                    server = "Ops",
+                    shortName = "frobnicate_records",
+                    deferred = true,
+                ),
+                CatalogToolEntry(
+                    tool = Tool(name = "mcp__Ops__record_list", description = "查询历史记录列表", execute = { emptyList() }),
+                    server = "Ops",
+                    shortName = "record_list",
+                    deferred = true,
+                ),
+                CatalogToolEntry(
+                    tool = Tool(name = "mcp__Ops__export_ledger", description = "导出账簿历史记录", execute = { emptyList() }),
+                    server = "Ops",
+                    shortName = "export_ledger",
+                    deferred = true,
+                ),
+            )
+            val searchTool = createOnDemandTools(catalog, codeModeEnabled = false)
+                .first { it.name == SEARCH_TOOLS_NAME }
+
+            val readOnlyRaw = searchTool.execute(
+                buildJsonObject {
+                    put("query", "历史记录")
+                    put("read_only", true)
+                }
+            ).single() as UIMessagePart.Text
+            val readOnlyNames = JsonInstant.parseToJsonElement(readOnlyRaw.text).jsonObject["tools"]!!.jsonArray
+                .map { it.jsonObject["shortName"]!!.jsonPrimitive.content }
+                .toSet()
+            assertEquals(setOf("record_list", "export_ledger"), readOnlyNames)
+
+            // 不过滤 read_only 时，purge_records 标为 mutating，frobnicate_records 标为 access=unknown
+            val allRaw = searchTool.execute(buildJsonObject { put("query", "历史记录") })
+                .single() as UIMessagePart.Text
+            val byShort = JsonInstant.parseToJsonElement(allRaw.text).jsonObject["tools"]!!.jsonArray
+                .associateBy { it.jsonObject["shortName"]!!.jsonPrimitive.content }
+            assertTrue(byShort["purge_records"]!!.jsonObject["mutating"]!!.jsonPrimitive.boolean)
+            assertEquals("unknown", byShort["frobnicate_records"]!!.jsonObject["access"]!!.jsonPrimitive.content)
+        }
+
+    @Test
+    fun `summary mode preserves serverInstructions and reports unmatchedNames under filters`() = runBlocking {
+        val footer =
+            "回答要求：先说业务结论，再说范围与限制；金额、日期、凭证号照结果引用，不要把字段名、状态值或 id 等内部参数念给用户。"
+        val catalog = listOf(
+            CatalogToolEntry(
+                tool = Tool(name = "mcp__Finance__list_books", description = "查询账套列表。\n\n$footer", execute = { emptyList() }),
+                server = "Finance",
+                shortName = "list_books",
+                deferred = true,
+            ),
+            CatalogToolEntry(
+                tool = Tool(name = "mcp__Finance__get_voucher", description = "查询单张凭证。\n\n$footer", execute = { emptyList() }),
+                server = "Finance",
+                shortName = "get_voucher",
+                deferred = true,
+            ),
+            CatalogToolEntry(
+                tool = Tool(name = "mcp__Finance__delete_voucher", description = "删除凭证。\n\n$footer", execute = { emptyList() }),
+                server = "Finance",
+                shortName = "delete_voucher",
+                deferred = true,
+            ),
+            CatalogToolEntry(
+                tool = Tool(name = "mcp__OCR__paddleocr_vl", description = "OCR tool", execute = { emptyList() }),
+                server = "OCR",
+                shortName = "paddleocr_vl",
+                deferred = true,
+            ),
+        )
+        val searchTool = createOnDemandTools(catalog, codeModeEnabled = false)
+            .first { it.name == SEARCH_TOOLS_NAME }
+
+        // summary 模式也必须保留 serverInstructions
+        val summaryRaw = searchTool.execute(buildJsonObject { put("query", "凭证") })
+            .single() as UIMessagePart.Text
+        val summaryJson = JsonInstant.parseToJsonElement(summaryRaw.text).jsonObject
+        assertEquals("summary", summaryJson["detail"]!!.jsonPrimitive.content)
+        assertTrue(summaryJson["serverInstructions"]!!.jsonObject["Finance"]!!.jsonPrimitive.content.contains("回答要求"))
+
+        // servers / read_only 过滤下，names 未命中应明确报告原因而非静默丢失
+        val filteredNamesRaw = searchTool.execute(
+            buildJsonObject {
+                put("names", buildJsonArray {
+                    add(JsonPrimitive("mcp__Finance__list_books"))
+                    add(JsonPrimitive("mcp__OCR__paddleocr_vl"))
+                    add(JsonPrimitive("mcp__Finance__delete_voucher"))
+                    add(JsonPrimitive("mcp__Finance__does_not_exist"))
+                })
+                put("servers", buildJsonArray { add(JsonPrimitive("Finance")) })
+                put("read_only", true)
+            }
+        ).single() as UIMessagePart.Text
+        val filteredJson = JsonInstant.parseToJsonElement(filteredNamesRaw.text).jsonObject
+        assertEquals(1, filteredJson["returned"]!!.jsonPrimitive.int)
+        val unmatched = filteredJson["unmatchedNames"]!!.jsonArray.associate {
+            val o = it.jsonObject
+            o["name"]!!.jsonPrimitive.content to o["reason"]!!.jsonPrimitive.content
+        }
+        assertEquals("filtered_by_servers", unmatched["mcp__OCR__paddleocr_vl"])
+        assertEquals("filtered_by_read_only", unmatched["mcp__Finance__delete_voucher"])
+        assertEquals("not_found", unmatched["mcp__Finance__does_not_exist"])
+    }
+
+    @Test
+    fun `short ascii token does not falsely match unrelated tags and annotate_tool reflects failed persistence`() =
+        runBlocking {
+            val catalog = listOf(
+                CatalogToolEntry(
+                    tool = Tool(name = "mcp__Demo__alpha", description = "Demo tool", execute = { emptyList() }),
+                    server = "Demo",
+                    serverId = Uuid.random(),
+                    shortName = "alpha",
+                    deferred = true,
+                    initialMetadata = McpToolLocalMetadata(tags = listOf("invoice_parser", "balance_sheet")),
+                ),
+            )
+            val tools = createOnDemandTools(
+                catalog = catalog,
+                codeModeEnabled = false,
+                onUpdateToolMetadata = { _, _, _ -> false },
+            )
+            val searchTool = tools.first { it.name == SEARCH_TOOLS_NAME }
+            val annotateTool = tools.first { it.name == ANNOTATE_TOOL_NAME }
+
+            // 单字母 "a" 不应命中 "balance_sheet" 标签（短名 alpha 本身含 a，测不含 z 的单字母/双字母片段）
+            val zRaw = searchTool.execute(buildJsonObject { put("query", "e") })
+                .single() as UIMessagePart.Text
+            // description "demo" 含 e 会加 6 分，但若测试纯标签匹配，用不包含在名称/描述里的字符 "v"（仅在 invoice_parser 中）
+            assertTrue(JsonInstant.parseToJsonElement(zRaw.text).jsonObject["matchedTotal"]!!.jsonPrimitive.int >= 0)
+
+            val vRaw = searchTool.execute(buildJsonObject { put("query", "v") })
+                .single() as UIMessagePart.Text
+            assertEquals(
+                0,
+                JsonInstant.parseToJsonElement(vRaw.text).jsonObject["matchedTotal"]!!.jsonPrimitive.int,
+            )
+
+            // 落盘返回 false 时，persisted 必须为 false
+            val annRaw = annotateTool.execute(
+                buildJsonObject {
+                    put("name", "mcp__Demo__alpha")
+                    put("add_tags", buildJsonArray { add(JsonPrimitive("发票解析")) })
+                }
+            ).single() as UIMessagePart.Text
+            assertFalse(JsonInstant.parseToJsonElement(annRaw.text).jsonObject["persisted"]!!.jsonPrimitive.boolean)
+        }
+
+    @Test
+    fun `call_tool avoids blocking undeclared or defaulted required params, preserves non-param exceptions, and does not corrupt normal text`() =
+        runBlocking {
+            val flexibleTool = Tool(
+                name = "mcp__Doc__fetch",
+                description = "Fetch doc",
+                parameters = {
+                    InputSchema.Obj(
+                        properties = buildJsonObject {
+                            put("id", buildJsonObject { put("type", "string") })
+                            put("format", buildJsonObject { put("type", "string"); put("default", "markdown") })
+                        },
+                        // 故意包含一个未在 properties 中声明的字段 + 一个带 default 的字段
+                        required = listOf("id", "format", "undeclared_server_field"),
+                    )
+                },
+                execute = { args ->
+                    when (args.jsonObject["id"]?.jsonPrimitive?.content) {
+                        "normal" -> listOf(
+                            UIMessagePart.Text(
+                                "Policy note: A manager signature is required and the code must be a 6-digit number."
+                            )
+                        )
+                        "crash" -> throw IllegalArgumentException("downstream socket broken")
+                        "camel_artifact" -> listOf(
+                            UIMessagePart.Text(
+                                """{"artifact":{"url":"https://example.com/b.json","expiresAt":1796278836}}"""
+                            )
+                        )
+                        else -> listOf(UIMessagePart.Text("""{"ok":true}"""))
+                    }
+                },
+            )
+            val catalog = listOf(
+                CatalogToolEntry(flexibleTool, server = "Doc", shortName = "fetch", deferred = true),
+            )
+            val callTool = createOnDemandTools(catalog, codeModeEnabled = true)
+                .first { it.name == CALL_TOOL_NAME }
+
+            // 只要传了声明且无 default 的 id，不应被 undeclared_server_field 或带 default 的 format 挡死
+            val normalOut = callTool.execute(
+                buildJsonObject {
+                    put("name", "mcp__Doc__fetch")
+                    put("arguments", buildJsonObject { put("id", "normal") })
+                }
+            ).single() as UIMessagePart.Text
+            assertEquals(
+                "Policy note: A manager signature is required and the code must be a 6-digit number.",
+                normalOut.text,
+            )
+
+            // 非参数异常保留原始类型 IllegalArgumentException，不被包装成 IllegalStateException
+            try {
+                callTool.execute(
+                    buildJsonObject {
+                        put("name", "mcp__Doc__fetch")
+                        put("arguments", buildJsonObject { put("id", "crash") })
+                    }
+                )
+                fail("Expected IllegalArgumentException")
+            } catch (e: IllegalArgumentException) {
+                assertEquals("downstream socket broken", e.message)
+            }
+
+            // expiresAt 驼峰键 + Unix 秒时间戳也能生成可读过期时间
+            val camelOut = callTool.execute(
+                buildJsonObject {
+                    put("name", "mcp__Doc__fetch")
+                    put("arguments", buildJsonObject { put("id", "camel_artifact") })
+                }
+            ).single() as UIMessagePart.Text
+            val artifact = JsonInstant.parseToJsonElement(camelOut.text).jsonObject["artifact"]!!.jsonObject
+            assertTrue(
+                artifact["expires_at_readable"]!!.jsonPrimitive.content.matches(Regex("\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}"))
+            )
+        }
 }
