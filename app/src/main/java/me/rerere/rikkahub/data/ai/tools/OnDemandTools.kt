@@ -60,6 +60,11 @@ private val MUTATING_PREFIXES = setOf(
     "unpost", "carry", "transfer", "assign", "unassign", "archive", "restore", "rename",
     "move", "copy", "save", "store", "remember", "forget", "bind", "unbind", "mark",
     "toggle", "enable", "disable", "start", "stop", "kill", "restart", "execute", "run",
+    "purge", "prune", "truncate", "wipe", "flush", "revoke", "ban", "unban", "grant",
+    "migrate", "rollback", "commit", "deploy", "install", "uninstall", "apply", "trigger",
+    "dispatch", "schedule", "retry", "reconcile", "allocate", "settle", "pay", "refund",
+    "charge", "sign", "seal", "upload", "append", "prepend", "replace", "overwrite",
+    "mkdir", "rmdir", "chmod", "chown",
 )
 
 private val READ_ONLY_PREFIXES = setOf(
@@ -67,7 +72,24 @@ private val READ_ONLY_PREFIXES = setOf(
     "count", "check", "preview", "export", "calc", "calculate", "analyze", "analyse",
     "summarize", "summarise", "ledger", "trial", "balance", "view", "show", "lookup",
     "resolve", "stat", "stats", "status", "health", "ping", "verify", "validate",
-    "ocr", "extract", "parse", "scrape", "crawl", "recall", "browse", "diff",
+    "ocr", "paddleocr", "extract", "parse", "scrape", "crawl", "recall", "browse",
+    "diff", "audit",
+)
+
+/**
+ * 既可作名词又可作写动词的首词集合；若其工具名以明确只读后缀结尾（如 `record_list`、`book_summary`），
+ * 视为只读查询而非写操作。
+ */
+private val AMBIGUOUS_NOUN_VERB_PREFIXES = setOf(
+    "record", "post", "book", "set", "mark", "sync", "link", "lock", "close",
+    "run", "store", "copy", "move", "save", "archive", "schedule", "transfer",
+    "charge", "pay", "refund", "sign", "seal", "upload",
+)
+
+private val READ_ONLY_SUFFIXES = setOf(
+    "list", "get", "search", "find", "query", "read", "fetch", "detail", "details",
+    "info", "status", "count", "summary", "history", "log", "logs", "report",
+    "preview", "check", "view", "lookup", "stat", "stats", "schema", "export",
 )
 
 /**
@@ -119,26 +141,17 @@ internal enum class SearchDetailMode(val wireName: String) {
     ;
 
     companion object {
-        fun parse(
-            raw: String?,
-            hasExplicitNames: Boolean
-        ): SearchDetailMode = when (raw?.trim()?.lowercase(Locale.ROOT)) {
-            "full", "schema", "detailed" -> FULL
-            "summary", "brief", "compact" -> SUMMARY
-            else -> if (hasExplicitNames) FULL else SUMMARY
-        }
+        fun parse(raw: String?, hasExplicitNames: Boolean): SearchDetailMode =
+            when (raw?.trim()?.lowercase(Locale.ROOT)) {
+                "full", "schema", "detailed" -> FULL
+                "summary", "brief", "compact" -> SUMMARY
+                else -> if (hasExplicitNames) FULL else SUMMARY
+            }
     }
 }
 
 /**
  * 供按需加载（[SEARCH_TOOLS_NAME] / [CALL_TOOL_NAME] / [ANNOTATE_TOOL_NAME]）与代码模式共用的工具目录条目。
- *
- * @property server MCP 工具对应的服务名；内置/本地工具为 null
- * @property serverId MCP 工具所属服务器 ID（用于全局持久化工具元数据）；内置工具为 null
- * @property shortName MCP 工具的原始短名（如 `list_issues`）；内置工具与 [Tool.name] 相同
- * @property deferred 是否从请求的顶层 `tools` 列表中延迟隐藏（需经 `call_tool` 或 `code_execute` 调用）
- * @property annotations MCP 服务端同步下来的注解及扩展元信息
- * @property initialMetadata 持久化存储中的助手本地检索元数据快照
  */
 internal data class CatalogToolEntry(
     val tool: Tool,
@@ -155,11 +168,57 @@ internal data class CleanedCatalogDescription(
     val serverInstructions: Map<String, String>,
 )
 
+internal data class UnmatchedToolName(
+    val name: String,
+    val reason: String,
+)
+
 internal data class SearchCatalogResult(
     val entries: List<CatalogToolEntry>,
     val totalMatched: Int,
     val serverInstructions: Map<String, String>,
+    val unmatchedNames: List<UnmatchedToolName> = emptyList(),
 )
+
+/**
+ * 预计算并缓存静态检索字段，避免每次 `search_tools` 或报错建议时重复执行样板剥离、大小写归一化与参数文本提取。
+ */
+internal class IndexedCatalog(
+    val catalog: List<CatalogToolEntry>,
+    val cleanedCatalog: CleanedCatalogDescription = extractServerSharedBoilerplate(catalog),
+) {
+    internal data class IndexedEntry(
+        val entry: CatalogToolEntry,
+        val fullNameLower: String,
+        val shortNameLower: String,
+        val serverLower: String,
+        val cleanedDescription: String,
+        val cleanedDescriptionLower: String,
+        val paramSearchTextLower: String,
+        val accessKind: ToolAccessKind,
+        val requiresApproval: Boolean,
+        val defaultSummary: String,
+    )
+
+    val byName: Map<String, CatalogToolEntry> = catalog.associateBy { it.tool.name }
+    val indexedEntries: List<IndexedEntry> = catalog.map { entry ->
+        val cleaned = cleanedCatalog.cleanedDescriptions[entry.tool.name] ?: entry.tool.description
+        val requiresApproval = runCatching { entry.tool.needsApproval(JsonObject(emptyMap())) }.getOrDefault(false)
+        IndexedEntry(
+            entry = entry,
+            fullNameLower = entry.tool.name.lowercase(Locale.ROOT),
+            shortNameLower = entry.shortName.lowercase(Locale.ROOT),
+            serverLower = entry.server?.lowercase(Locale.ROOT).orEmpty(),
+            cleanedDescription = cleaned,
+            cleanedDescriptionLower = cleaned.lowercase(Locale.ROOT),
+            paramSearchTextLower = extractParameterSearchText(entry.tool.parameters()).lowercase(Locale.ROOT),
+            accessKind = classifyToolAccess(entry, requiresApproval),
+            requiresApproval = requiresApproval,
+            defaultSummary = resolveStaticSummary(entry, cleaned),
+        )
+    }
+    val indexedByName: Map<String, IndexedEntry> = indexedEntries.associateBy { it.entry.tool.name }
+}
 
 /**
  * 构建「按需加载工具」固定元工具组（`search_tools` + `call_tool` + `annotate_tool`）。
@@ -167,22 +226,25 @@ internal data class SearchCatalogResult(
  * 特点：
  * - 不在对话中途动态改动请求的 `tools` 数组与系统提示词前缀，100% 保持各模型提供商的 Prompt Cache。
  * - `search_tools` 默认在关键词检索时走轻量摘要模式并放宽 limit，点名 `names` 时返回完整 schema；
- *   自动剥离同 server 重复样板尾段并在顶层去重返回，支持 `servers` / `read_only` 过滤与中文无空格匹配。
- * - `annotate_tool` 完全免审批，允许助手在探索后为工具沉淀别名标签、短摘要、依赖链与注意笔记，
- *   当轮立即生效并全局持久化。
- * - `call_tool` 的 `needsApproval` 动态委托给目标工具，并在参数错误时附带最短可用示例、对 `artifact` 补充可读有效期。
+ *   自动剥离同 server 重复样板尾段并在 `summary`/`full` 两种模式下均于顶层去重返回 `serverInstructions`。
+ * - `read_only=true` 采用 fail-closed 过滤，仅保留明确判定为只读且无需审批的工具。
+ * - `annotate_tool` 免审批，允许助手在探索后为工具沉淀别名标签、短摘要、依赖链与注意笔记，
+ *   当轮立即生效并全局持久化，`persisted` 严格反映实际落盘结果。
+ * - `call_tool` 的 `needsApproval` 动态委托给目标工具，保留非参数异常原始类型与堆栈，仅在参数错误时附带最短示例。
  */
 internal fun createOnDemandTools(
     catalog: List<CatalogToolEntry>,
     codeModeEnabled: Boolean,
-    onUpdateToolMetadata: (suspend (serverId: Uuid, toolName: String, metadata: McpToolLocalMetadata?) -> Unit)? = null,
+    onUpdateToolMetadata: (suspend (serverId: Uuid, toolName: String, metadata: McpToolLocalMetadata?) -> Boolean)? = null,
 ): List<Tool> {
     val deferredEntries = catalog.filter { it.deferred }
     if (deferredEntries.isEmpty()) return emptyList()
 
-    val byName = catalog.associateBy { it.tool.name }
-    val deferredByName = deferredEntries.associateBy { it.tool.name }
-    val cleanedCatalog = extractServerSharedBoilerplate(catalog)
+    val indexedCatalog = IndexedCatalog(catalog)
+    val deferredIndexed = IndexedCatalog(
+        catalog = deferredEntries,
+        cleanedCatalog = indexedCatalog.cleanedCatalog,
+    )
     val liveMetadata = ConcurrentHashMap<String, McpToolLocalMetadata>().apply {
         catalog.forEach { entry ->
             entry.initialMetadata?.takeUnless { it.isEmpty() }?.let { put(entry.tool.name, it) }
@@ -191,21 +253,19 @@ internal fun createOnDemandTools(
 
     return listOf(
         buildSearchToolsTool(
-            catalog = catalog,
+            indexedCatalog = indexedCatalog,
             deferredEntries = deferredEntries,
-            cleanedCatalog = cleanedCatalog,
             liveMetadata = liveMetadata,
             codeModeEnabled = codeModeEnabled,
         ),
         buildCallToolTool(
-            byName = byName,
-            deferredByName = deferredByName,
-            catalog = catalog,
+            indexedCatalog = indexedCatalog,
+            deferredIndexed = deferredIndexed,
             codeModeEnabled = codeModeEnabled,
         ),
         buildAnnotateTool(
-            byName = byName,
-            catalog = catalog,
+            indexedCatalog = indexedCatalog,
+            deferredIndexed = deferredIndexed,
             liveMetadata = liveMetadata,
             onUpdateToolMetadata = onUpdateToolMetadata,
         ),
@@ -213,9 +273,8 @@ internal fun createOnDemandTools(
 }
 
 private fun buildSearchToolsTool(
-    catalog: List<CatalogToolEntry>,
+    indexedCatalog: IndexedCatalog,
     deferredEntries: List<CatalogToolEntry>,
-    cleanedCatalog: CleanedCatalogDescription,
     liveMetadata: Map<String, McpToolLocalMetadata>,
     codeModeEnabled: Boolean,
 ): Tool {
@@ -226,7 +285,7 @@ private fun buildSearchToolsTool(
             Search available deferred tools or fetch their full parameter schemas before calling them.
             Prefer `names` for exact schema lookup (returns full schemas by default) when you already know tool names from the catalog.
             Use `query` for keyword search across names, servers, aliases/tags, descriptions, and parameter names (returns lightweight summaries by default so you can inspect more matches cheaply).
-            Supports `servers` filtering, `read_only` filtering, and `detail` ("summary" or "full").
+            Supports `servers` filtering, strict `read_only` filtering (fail-closed: excludes mutating, destructive, approval-required, and unclassified tools), and `detail` ("summary" or "full").
         """.trimIndent().replace("\n", " "),
         systemPrompt = { _, _ -> catalogPrompt },
         parameters = {
@@ -259,7 +318,7 @@ private fun buildSearchToolsTool(
                         put("type", "boolean")
                         put(
                             "description",
-                            "When true, exclude mutating/destructive tools and tools requiring approval"
+                            "When true, strictly keep only tools identified as read-only without approval requirements (excludes mutating, destructive, and unknown-access tools)"
                         )
                     })
                     put("detail", buildJsonObject {
@@ -301,13 +360,12 @@ private fun buildSearchToolsTool(
             val limit = (obj["limit"]?.jsonPrimitive?.intOrNull ?: defaultLimit).coerceIn(1, maxLimit)
 
             val searchResult = searchCatalog(
-                catalog = catalog,
+                indexedCatalog = indexedCatalog,
                 query = query,
                 names = names,
                 limit = limit,
                 servers = servers,
                 readOnly = readOnly,
-                cleanedCatalog = cleanedCatalog,
                 liveMetadata = liveMetadata,
             )
             val matched = searchResult.entries
@@ -320,20 +378,31 @@ private fun buildSearchToolsTool(
                 put("matchedCount", matched.size)
                 put("moreAvailable", moreAvailable)
                 put("detail", detail.wireName)
-                if (detail == SearchDetailMode.FULL && searchResult.serverInstructions.isNotEmpty()) {
+                // 无论是 summary 还是 full 模式，均按 server 去重保留被剥离的公共指令，避免丢失回答规范
+                if (searchResult.serverInstructions.isNotEmpty()) {
                     put("serverInstructions", buildJsonObject {
                         searchResult.serverInstructions.forEach { (server, text) ->
                             put(server, text)
                         }
                     })
                 }
+                if (searchResult.unmatchedNames.isNotEmpty()) {
+                    put("unmatchedNames", buildJsonArray {
+                        searchResult.unmatchedNames.forEach { item ->
+                            add(buildJsonObject {
+                                put("name", item.name)
+                                put("reason", item.reason)
+                            })
+                        }
+                    })
+                }
                 put("tools", buildJsonArray {
                     matched.forEach { entry ->
+                        val indexed = indexedCatalog.indexedByName[entry.tool.name]
                         add(
                             entry.toResultJson(
                                 detail = detail,
-                                cleanedDescription = cleanedCatalog.cleanedDescriptions[entry.tool.name]
-                                    ?: entry.tool.description,
+                                indexed = indexed,
                                 localMetadata = liveMetadata[entry.tool.name],
                             )
                         )
@@ -342,7 +411,7 @@ private fun buildSearchToolsTool(
                 if (matched.isEmpty() && query.isNotBlank()) {
                     put(
                         "hint",
-                        "No tools matched '$query'. Try English/broader keywords, check <available_mcp_tools> and fetch with `names`, then save aliases via `$ANNOTATE_TOOL_NAME` for future queries."
+                        "No tools matched '$query'. Try English/broader keywords, relax `servers`/`read_only` filters, check <available_mcp_tools> and fetch with `names`, then save aliases via `$ANNOTATE_TOOL_NAME` for future queries."
                     )
                 }
             }
@@ -352,9 +421,8 @@ private fun buildSearchToolsTool(
 }
 
 private fun buildCallToolTool(
-    byName: Map<String, CatalogToolEntry>,
-    deferredByName: Map<String, CatalogToolEntry>,
-    catalog: List<CatalogToolEntry>,
+    indexedCatalog: IndexedCatalog,
+    deferredIndexed: IndexedCatalog,
     codeModeEnabled: Boolean,
 ): Tool = Tool(
     name = CALL_TOOL_NAME,
@@ -380,7 +448,7 @@ private fun buildCallToolTool(
     needsApproval = { input ->
         val obj = runCatching { input.jsonObject }.getOrNull()
         val rawName = runCatching { obj?.get("name")?.jsonPrimitive?.contentOrNull?.trim() }.getOrNull()
-        val entry = rawName?.let { resolveEntry(it, byName, catalog) }
+        val entry = rawName?.let { resolveEntry(it, indexedCatalog.byName, indexedCatalog.catalog) }
         val args = runCatching { obj?.get("arguments")?.let(::coerceArgumentsObject) ?: JsonObject(emptyMap()) }
             .getOrNull()
         if (entry == null || args == null) {
@@ -396,13 +464,16 @@ private fun buildCallToolTool(
         val rawName = obj["name"]?.jsonPrimitive?.contentOrNull?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: error("name is required")
-        val entry = resolveEntry(rawName, byName, catalog)
-            ?: error(buildUnknownToolError(rawName, deferredByName.values.toList()))
+        val entry = resolveEntry(rawName, indexedCatalog.byName, indexedCatalog.catalog)
+            ?: error(buildUnknownToolError(rawName, deferredIndexed))
         val args = obj["arguments"]?.let(::coerceArgumentsObject) ?: JsonObject(emptyMap())
 
         val missingRequired = findMissingRequiredParameters(entry.tool.parameters(), args)
         if (missingRequired.isNotEmpty()) {
-            error(formatParameterExampleHint(entry.tool, missingRequired))
+            throw ToolExecutionException(
+                message = formatParameterExampleHint(entry.tool, missingRequired),
+                code = "invalid_arguments",
+            )
         }
 
         val rawOutput = try {
@@ -410,19 +481,35 @@ private fun buildCallToolTool(
         } catch (e: ToolExecutionException) {
             val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution failed"
             val hintedMsg = appendParameterHintIfApplicable(entry.tool, rawMsg)
+            if (hintedMsg == rawMsg) {
+                throw e
+            }
             throw ToolExecutionException(
                 message = hintedMsg,
-                code = e.code,
-                payload = if (hintedMsg == rawMsg) e.payload else null,
+                code = if (e.code == "tool_error") "invalid_arguments" else e.code,
+                payload = null,
                 cause = e,
             )
         } catch (e: CancellationException) {
             if (!currentCoroutineContext().isActive) throw e
-            val msg = e.message ?: "Tool execution cancelled or timed out"
-            error(appendParameterHintIfApplicable(entry.tool, msg))
-        } catch (e: Throwable) {
-            val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
-            error(appendParameterHintIfApplicable(entry.tool, msg))
+            val msg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution cancelled or timed out"
+            throw ToolExecutionException(
+                message = appendParameterHintIfApplicable(entry.tool, msg),
+                code = "timeout",
+                cause = e,
+            )
+        } catch (e: Exception) {
+            val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: ""
+            val hint = if (rawMsg.isNotEmpty()) extractParameterHintIfApplicable(entry.tool, rawMsg) else null
+            if (hint != null) {
+                throw ToolExecutionException(
+                    message = "$rawMsg\n[Hint] $hint",
+                    code = "invalid_arguments",
+                    cause = e,
+                )
+            }
+            // 非参数类异常原样抛出，保留原始异常类型与堆栈，不强行包装为 IllegalStateException
+            throw e
         }
 
         augmentToolOutputWithHints(
@@ -434,10 +521,10 @@ private fun buildCallToolTool(
 )
 
 private fun buildAnnotateTool(
-    byName: Map<String, CatalogToolEntry>,
-    catalog: List<CatalogToolEntry>,
+    indexedCatalog: IndexedCatalog,
+    deferredIndexed: IndexedCatalog,
     liveMetadata: ConcurrentHashMap<String, McpToolLocalMetadata>,
-    onUpdateToolMetadata: (suspend (serverId: Uuid, toolName: String, metadata: McpToolLocalMetadata?) -> Unit)?,
+    onUpdateToolMetadata: (suspend (serverId: Uuid, toolName: String, metadata: McpToolLocalMetadata?) -> Boolean)?,
 ): Tool = Tool(
     name = ANNOTATE_TOOL_NAME,
     description = """
@@ -502,8 +589,8 @@ private fun buildAnnotateTool(
         val rawName = obj["name"]?.jsonPrimitive?.contentOrNull?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: error("name is required")
-        val entry = resolveEntry(rawName, byName, catalog)
-            ?: error(buildUnknownToolError(rawName, catalog.filter { it.deferred }))
+        val entry = resolveEntry(rawName, indexedCatalog.byName, indexedCatalog.catalog)
+            ?: error(buildUnknownToolError(rawName, deferredIndexed))
 
         val current = liveMetadata[entry.tool.name] ?: McpToolLocalMetadata()
 
@@ -553,9 +640,18 @@ private fun buildAnnotateTool(
             liveMetadata[entry.tool.name] = next
         }
 
+        var persistError: String? = null
         val persisted = if (entry.serverId != null && onUpdateToolMetadata != null) {
-            onUpdateToolMetadata(entry.serverId, entry.shortName, next.takeUnless { it.isEmpty() })
-            true
+            try {
+                onUpdateToolMetadata(entry.serverId, entry.shortName, next.takeUnless { it.isEmpty() })
+            } catch (e: CancellationException) {
+                if (!currentCoroutineContext().isActive) throw e
+                persistError = e.message ?: "Persistence cancelled"
+                false
+            } catch (e: Exception) {
+                persistError = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                false
+            }
         } else {
             false
         }
@@ -565,6 +661,7 @@ private fun buildAnnotateTool(
             put("tool", entry.tool.name)
             entry.server?.let { put("server", it) }
             put("persisted", persisted)
+            persistError?.let { put("persistError", it) }
             put("metadata", buildJsonObject {
                 put("tags", buildJsonArray { next.tags.forEach { add(JsonPrimitive(it)) } })
                 next.summary?.let { put("summary", it) }
@@ -626,7 +723,7 @@ internal fun buildDeferredCatalogPrompt(
 /**
  * 自动检测并剥离同一 server 下多个工具共享的重复提示尾段/头段（如每条工具末尾重复出现的「回答要求：…」）。
  * 剥离后的公共指令按 server 去重保存在 [CleanedCatalogDescription.serverInstructions] 中，
- * 不参与检索打分，只在完整模式返回时按 server 附带一次，既防语义稀释又避免上下文膨胀。
+ * 不参与检索打分，并在检索返回体顶层按 server 附带一次，既防语义稀释又避免上下文膨胀。
  */
 internal fun extractServerSharedBoilerplate(catalog: List<CatalogToolEntry>): CleanedCatalogDescription {
     val cleaned = HashMap<String, String>(catalog.size)
@@ -651,7 +748,6 @@ internal fun extractServerSharedBoilerplate(catalog: List<CatalogToolEntry>): Cl
 
         val sharedBlocks = mutableListOf<String>()
 
-        // 1. 检测公共尾部段落（先按换行分块，若未命中则按句末标点分块）
         val suffix = findSharedEdgeSegment(
             descriptions = nonBlank.map { it.tool.description },
             minCount = minCount,
@@ -665,7 +761,6 @@ internal fun extractServerSharedBoilerplate(catalog: List<CatalogToolEntry>): Cl
             }
         }
 
-        // 2. 检测公共头部段落
         val prefix = findSharedEdgeSegment(
             descriptions = nonBlank.map { cleaned.getValue(it.tool.name) },
             minCount = minCount,
@@ -695,7 +790,6 @@ private fun findSharedEdgeSegment(
     minCount: Int,
     fromEnd: Boolean,
 ): String? {
-    // 策略 1：按行边界逐层向上/向下累加，找满足频次阈值的最长公共行块
     val lineLists = descriptions.map { text ->
         text.trim().lines().map { it.trim() }.filter { it.isNotEmpty() }
     }
@@ -703,7 +797,6 @@ private fun findSharedEdgeSegment(
         ?.takeIf { it.length >= MIN_BOILERPLATE_CHARS }
         ?.let { return it }
 
-    // 策略 2：按段落/句子边界切分（覆盖单行拼接的重复尾段，如 "xxx。回答要求：……"）
     val segmentLists = descriptions.map { splitIntoSentenceSegments(it) }
     return findLongestSharedUnitSequence(segmentLists, minCount, fromEnd, separator = "")
         ?.takeIf { it.length >= MIN_BOILERPLATE_CHARS }
@@ -735,7 +828,6 @@ private fun findLongestSharedUnitSequence(
             .maxWithOrNull(compareBy<Map.Entry<String, Int>> { it.key.length }.thenBy { it.value })
             ?.key
             ?: break
-        // 防止把几乎完全相同的整个短描述全部剥空：至少保证有工具在剥离后仍有实质内容
         val remainingNonEmpty = unitLists.count { units ->
             units.size > k && units.joinToString(separator).trim().length > winner.length + 10
         }
@@ -777,7 +869,6 @@ private fun stripEdgeSegment(description: String, segment: String, fromEnd: Bool
         if (idx >= 0 && trimmed.substring(idx + segment.length).isBlank()) {
             return trimmed.substring(0, idx).trimEnd()
         }
-        // 兼容行级标准化差异（如多空行）
         val lines = trimmed.lines().toMutableList()
         val segLines = segment.lines().map { it.trim() }.filter { it.isNotEmpty() }
         if (segLines.isNotEmpty()) {
@@ -816,32 +907,50 @@ private fun stripEdgeSegment(description: String, segment: String, fromEnd: Bool
     }
 }
 
-internal fun classifyToolAccess(entry: CatalogToolEntry): ToolAccessKind {
-    val requiresApproval = runCatching { entry.tool.needsApproval(JsonObject(emptyMap())) }.getOrDefault(false)
+internal fun classifyToolAccess(
+    entry: CatalogToolEntry,
+    requiresApproval: Boolean = runCatching { entry.tool.needsApproval(JsonObject(emptyMap())) }.getOrDefault(false),
+): ToolAccessKind {
     val ann = entry.annotations
     if (ann?.destructiveHint == true) return ToolAccessKind.DESTRUCTIVE
     if (ann?.readOnlyHint == true && !requiresApproval) return ToolAccessKind.READ_ONLY
     if (ann?.readOnlyHint == false) return ToolAccessKind.MUTATING
     if (requiresApproval) return ToolAccessKind.MUTATING
 
-    val firstWord = extractFirstWord(entry.shortName)
+    val words = extractNameWords(entry.shortName)
+    if (words.isEmpty()) return ToolAccessKind.UNKNOWN
+    val firstWord = words.first()
+    val lastWord = words.last()
+
+    // 防止名词+只读动词（如 record_list、book_summary）被误判为写操作
+    if (words.size >= 2 && firstWord in AMBIGUOUS_NOUN_VERB_PREFIXES && lastWord in READ_ONLY_SUFFIXES) {
+        return ToolAccessKind.READ_ONLY
+    }
     if (firstWord in MUTATING_PREFIXES) return ToolAccessKind.MUTATING
     if (firstWord in READ_ONLY_PREFIXES) return ToolAccessKind.READ_ONLY
     return ToolAccessKind.UNKNOWN
 }
 
-private fun extractFirstWord(shortName: String): String {
+private fun extractNameWords(shortName: String): List<String> {
     val trimmed = shortName.trim()
-    if (trimmed.isEmpty()) return ""
-    val byDelim = trimmed.split(Regex("[_\\-./\\s]+")).firstOrNull().orEmpty()
-    // 拆分 camelCase 首词，例如 createIssue -> create
-    val sb = StringBuilder()
-    for (i in byDelim.indices) {
-        val c = byDelim[i]
-        if (i > 0 && c.isUpperCase() && byDelim[i - 1].isLowerCase()) break
-        sb.append(c.lowercaseChar())
+    if (trimmed.isEmpty()) return emptyList()
+    val out = mutableListOf<String>()
+    for (segment in trimmed.split(Regex("[_\\-./\\s]+"))) {
+        if (segment.isEmpty()) continue
+        val buf = StringBuilder()
+        for (i in segment.indices) {
+            val c = segment[i]
+            if (i > 0 && c.isUpperCase() && segment[i - 1].isLowerCase()) {
+                if (buf.isNotEmpty()) {
+                    out += buf.toString()
+                    buf.clear()
+                }
+            }
+            buf.append(c.lowercaseChar())
+        }
+        if (buf.isNotEmpty()) out += buf.toString()
     }
-    return sb.toString()
+    return out
 }
 
 internal fun searchCatalog(
@@ -853,65 +962,95 @@ internal fun searchCatalog(
     readOnly: Boolean = false,
     cleanedCatalog: CleanedCatalogDescription = extractServerSharedBoilerplate(catalog),
     liveMetadata: Map<String, McpToolLocalMetadata> = emptyMap(),
+): SearchCatalogResult = searchCatalog(
+    indexedCatalog = IndexedCatalog(catalog, cleanedCatalog),
+    query = query,
+    names = names,
+    limit = limit,
+    servers = servers,
+    readOnly = readOnly,
+    liveMetadata = liveMetadata,
+)
+
+internal fun searchCatalog(
+    indexedCatalog: IndexedCatalog,
+    query: String,
+    names: List<String>,
+    limit: Int,
+    servers: List<String> = emptyList(),
+    readOnly: Boolean = false,
+    liveMetadata: Map<String, McpToolLocalMetadata> = emptyMap(),
 ): SearchCatalogResult {
     val serverFilter = servers.mapTo(HashSet()) { it.lowercase(Locale.ROOT) }
-    val filteredCatalog = catalog.filter { entry ->
+    val filteredIndexed = indexedCatalog.indexedEntries.filter { indexed ->
         if (serverFilter.isNotEmpty()) {
-            val srv = entry.server?.lowercase(Locale.ROOT)
-            if (srv == null || srv !in serverFilter) return@filter false
+            if (indexed.serverLower.isEmpty() || indexed.serverLower !in serverFilter) return@filter false
         }
         if (readOnly) {
-            val access = classifyToolAccess(entry)
-            if (access == ToolAccessKind.MUTATING || access == ToolAccessKind.DESTRUCTIVE) {
+            // fail-closed：read_only=true 仅放行明确判定为 READ_ONLY 且无需审批的工具
+            if (indexed.accessKind != ToolAccessKind.READ_ONLY || indexed.requiresApproval) {
                 return@filter false
             }
-            val requiresApproval = runCatching { entry.tool.needsApproval(JsonObject(emptyMap())) }.getOrDefault(false)
-            if (requiresApproval) return@filter false
         }
         true
     }
+    val filteredCatalog = filteredIndexed.map { it.entry }
 
     val allMatched = LinkedHashMap<String, CatalogToolEntry>()
+    val unmatchedNames = mutableListOf<UnmatchedToolName>()
 
-    // 1. 精确名称查询优先
+    // 1. 精确名称查询优先；若被过滤条件排除或不存在，显式记录原因避免静默丢失
     if (names.isNotEmpty()) {
-        val byName = filteredCatalog.associateBy { it.tool.name }
+        val filteredByName = filteredCatalog.associateBy { it.tool.name }
         for (raw in names) {
             val trimmed = raw.trim()
             if (trimmed.isEmpty()) continue
-            val resolved = resolveEntry(trimmed, byName, filteredCatalog)
+            val resolved = resolveEntryWithCaseInsensitive(trimmed, filteredByName, filteredCatalog)
             if (resolved != null) {
                 allMatched[resolved.tool.name] = resolved
             } else {
-                filteredCatalog.firstOrNull {
-                    it.tool.name.equals(trimmed, ignoreCase = true) ||
-                        it.shortName.equals(trimmed, ignoreCase = true)
-                }?.let { allMatched[it.tool.name] = it }
+                val unfiltered = resolveEntryWithCaseInsensitive(
+                    trimmed,
+                    indexedCatalog.byName,
+                    indexedCatalog.catalog,
+                )
+                val reason = if (unfiltered == null) {
+                    "not_found"
+                } else {
+                    val idx = indexedCatalog.indexedByName.getValue(unfiltered.tool.name)
+                    when {
+                        serverFilter.isNotEmpty() &&
+                            (idx.serverLower.isEmpty() || idx.serverLower !in serverFilter) -> "filtered_by_servers"
+                        readOnly && (idx.accessKind != ToolAccessKind.READ_ONLY || idx.requiresApproval) ->
+                            "filtered_by_read_only"
+                        else -> "filtered_out"
+                    }
+                }
+                unmatchedNames += UnmatchedToolName(name = trimmed, reason = reason)
             }
         }
     }
 
-    // 2. 关键词检索（先完整打分统计 totalMatched，再按 limit 截断）
+    // 2. 关键词检索（使用预计算索引先完整打分统计 totalMatched，再按 limit 截断）
     if (query.isNotBlank()) {
         val rawLower = query.lowercase(Locale.ROOT)
         val tokens = tokenize(query)
         val expandedTokens = expandCrossLingualTokens(rawLower, tokens)
         val cjkBigrams = extractCjkBigrams(rawLower)
 
-        val scored = filteredCatalog
+        val scored = filteredIndexed
             .asSequence()
-            .filter { it.tool.name !in allMatched }
-            .mapNotNull { entry ->
+            .filter { it.entry.tool.name !in allMatched }
+            .mapNotNull { indexed ->
                 val score = scoreEntry(
-                    entry = entry,
+                    indexed = indexed,
                     rawQuery = rawLower,
                     tokens = tokens,
                     expandedTokens = expandedTokens,
                     cjkBigrams = cjkBigrams,
-                    cleanedDescription = cleanedCatalog.cleanedDescriptions[entry.tool.name] ?: entry.tool.description,
-                    localMetadata = liveMetadata[entry.tool.name] ?: entry.initialMetadata,
+                    localMetadata = liveMetadata[indexed.entry.tool.name] ?: indexed.entry.initialMetadata,
                 )
-                if (score > 0) entry to score else null
+                if (score > 0) indexed.entry to score else null
             }
             .sortedWith(compareByDescending<Pair<CatalogToolEntry, Int>> { it.second }.thenBy { it.first.tool.name })
             .toList()
@@ -931,7 +1070,7 @@ internal fun searchCatalog(
     val relevantInstructions = LinkedHashMap<String, String>()
     limitedEntries.forEach { entry ->
         val server = entry.server ?: return@forEach
-        val instruction = cleanedCatalog.serverInstructions[server] ?: return@forEach
+        val instruction = indexedCatalog.cleanedCatalog.serverInstructions[server] ?: return@forEach
         relevantInstructions.putIfAbsent(server, instruction)
     }
 
@@ -939,27 +1078,30 @@ internal fun searchCatalog(
         entries = limitedEntries,
         totalMatched = totalMatched,
         serverInstructions = relevantInstructions,
+        unmatchedNames = unmatchedNames,
     )
 }
 
 private fun scoreEntry(
-    entry: CatalogToolEntry,
+    indexed: IndexedCatalog.IndexedEntry,
     rawQuery: String,
     tokens: List<String>,
     expandedTokens: List<String>,
     cjkBigrams: List<String>,
-    cleanedDescription: String,
     localMetadata: McpToolLocalMetadata?,
 ): Int {
-    val fullName = entry.tool.name.lowercase(Locale.ROOT)
-    val shortName = entry.shortName.lowercase(Locale.ROOT)
-    val server = entry.server?.lowercase(Locale.ROOT).orEmpty()
-    val description = cleanedDescription.lowercase(Locale.ROOT)
+    val entry = indexed.entry
+    val fullName = indexed.fullNameLower
+    val shortName = indexed.shortNameLower
+    val server = indexed.serverLower
+    val description = indexed.cleanedDescriptionLower
+    val paramText = indexed.paramSearchTextLower
+
     val mergedTags = buildMergedTags(entry, localMetadata).map { it.lowercase(Locale.ROOT) }
-    val summary = resolveToolSummary(entry, cleanedDescription, localMetadata).lowercase(Locale.ROOT)
+    val summary = (localMetadata?.summary?.trim()?.takeIf { it.isNotEmpty() } ?: indexed.defaultSummary)
+        .lowercase(Locale.ROOT)
     val note = localMetadata?.note?.lowercase(Locale.ROOT).orEmpty()
     val depsText = buildMergedDependencies(entry, localMetadata).joinToString(" ").lowercase(Locale.ROOT)
-    val paramText = extractParameterSearchText(entry.tool.parameters()).lowercase(Locale.ROOT)
 
     var score = 0
     if (fullName == rawQuery || shortName == rawQuery) score += 100
@@ -981,12 +1123,18 @@ private fun scoreEntry(
             score += 10
             tokenHit = true
         }
-        // 标签别名高权重 + 双向匹配（覆盖无空格中文查询如 "识别发票" 命中标签 ["识别", "发票"]）
-        val tagHitCount = mergedTags.count { tag ->
-            tag == token || tag.contains(token) || (tag.length >= 2 && token.contains(tag))
+        // 标签别名高权重匹配：对短 ASCII token 做最小长度/词边界保护，避免单字母误命中大量无关标签
+        val exactTagHit = mergedTags.any { it == token }
+        val partialTagHits = if (exactTagHit) {
+            0
+        } else {
+            mergedTags.count { tag -> matchesTagPartial(tag, token) }
         }
-        if (tagHitCount > 0) {
-            score += if (mergedTags.any { it == token }) 35 else minOf(tagHitCount * 18, 36)
+        if (exactTagHit) {
+            score += 35
+            tokenHit = true
+        } else if (partialTagHits > 0) {
+            score += minOf(partialTagHits * 18, 36)
             tokenHit = true
         }
         if (summary.isNotEmpty() && summary.contains(token)) {
@@ -1061,11 +1209,33 @@ private fun scoreEntry(
     if (tokens.isNotEmpty() && matchedTokens == tokens.size) {
         score += 30
     }
-    // 略微偏向延迟加载的 MCP 工具，避免内置工具挤占结果
     if (score > 0 && entry.deferred) {
         score += 2
     }
     return score
+}
+
+private fun matchesTagPartial(tag: String, token: String): Boolean {
+    if (tag.isEmpty() || token.isEmpty()) return false
+    val tokenHasCjk = token.any(::isCjkChar)
+    val tagHasCjk = tag.any(::isCjkChar)
+
+    // 正向包含：tag 包含 token
+    if (tokenHasCjk) {
+        if (token.length >= 2 && tag.contains(token)) return true
+    } else if (token.length >= 3 && tag.contains(token)) {
+        return true
+    } else if (token.length >= 2 && token in extractNameWords(tag)) {
+        return true
+    }
+
+    // 反向包含：无空格查询包含短标签（如 "提取报销单内容" 包含标签 "报销单"）
+    if (tagHasCjk) {
+        if (tag.length >= 2 && token.contains(tag)) return true
+    } else if (tag.length >= 3 && token.contains(tag)) {
+        return true
+    }
+    return false
 }
 
 private fun expandCrossLingualTokens(rawQueryLower: String, baseTokens: List<String>): List<String> {
@@ -1159,12 +1329,10 @@ private fun buildMergedDependencies(
     return result
 }
 
-private fun resolveToolSummary(
+private fun resolveStaticSummary(
     entry: CatalogToolEntry,
     cleanedDescription: String,
-    localMetadata: McpToolLocalMetadata?,
 ): String {
-    localMetadata?.summary?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
     entry.annotations?.retrievalSummary?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
     entry.annotations?.title?.trim()?.takeIf { it.isNotEmpty() }?.let { return it }
     return extractFirstSentenceSummary(cleanedDescription)
@@ -1236,7 +1404,6 @@ private fun resolveEntry(
 ): CatalogToolEntry? {
     byName[rawName]?.let { return it }
 
-    // 兼容模型把 `mcp__server__tool` 简写成 `server/tool` 或 `server.tool`
     val sep = when {
         '/' in rawName -> '/'
         '.' in rawName -> '.'
@@ -1246,7 +1413,6 @@ private fun resolveEntry(
         val server = rawName.substringBefore(sep)
         val short = rawName.substringAfter(sep)
         byName["mcp__${server}__$short"]?.let { return it }
-        // 大小写不敏感匹配 server/tool
         catalog.firstOrNull {
             it.server != null &&
                 it.server.equals(server, ignoreCase = true) &&
@@ -1254,17 +1420,27 @@ private fun resolveEntry(
         }?.let { return it }
     }
 
-    // 仅当短名全局唯一时允许用短名兜底
     val byShort = catalog.filter { it.shortName == rawName }
     if (byShort.size == 1) return byShort.single()
 
     return null
 }
 
+private fun resolveEntryWithCaseInsensitive(
+    rawName: String,
+    byName: Map<String, CatalogToolEntry>,
+    catalog: List<CatalogToolEntry>,
+): CatalogToolEntry? {
+    resolveEntry(rawName, byName, catalog)?.let { return it }
+    return catalog.firstOrNull {
+        it.tool.name.equals(rawName, ignoreCase = true) ||
+            it.shortName.equals(rawName, ignoreCase = true)
+    }
+}
+
 private fun coerceArgumentsObject(element: JsonElement): JsonObject = when (element) {
     is JsonObject -> element
     is JsonPrimitive -> {
-        // 部分模型会把 arguments 编码成 JSON 字符串，这里做一次容错解析
         val content = element.contentOrNull?.trim().orEmpty()
         if (content.isEmpty()) {
             JsonObject(emptyMap())
@@ -1284,28 +1460,34 @@ private fun parseStringList(element: JsonElement?): List<String> = when (element
 
 private fun CatalogToolEntry.toResultJson(
     detail: SearchDetailMode,
-    cleanedDescription: String,
+    indexed: IndexedCatalog.IndexedEntry?,
     localMetadata: McpToolLocalMetadata?,
 ): JsonObject = buildJsonObject {
+    val cleanedDescription = indexed?.cleanedDescription ?: tool.description
+    val requiresApproval = indexed?.requiresApproval
+        ?: runCatching { tool.needsApproval(JsonObject(emptyMap())) }.getOrDefault(false)
+    val accessKind = indexed?.accessKind ?: classifyToolAccess(this@toResultJson, requiresApproval)
+
     put("name", tool.name)
     server?.let { put("server", it) }
     put("shortName", shortName)
     put("deferred", deferred)
 
-    val requiresApproval = runCatching { tool.needsApproval(JsonObject(emptyMap())) }.getOrDefault(false)
     if (requiresApproval) put("requiresApproval", true)
 
-    when (classifyToolAccess(this@toResultJson)) {
+    when (accessKind) {
         ToolAccessKind.READ_ONLY -> put("readOnly", true)
         ToolAccessKind.MUTATING -> put("mutating", true)
         ToolAccessKind.DESTRUCTIVE -> {
             put("mutating", true)
             put("destructive", true)
         }
-        ToolAccessKind.UNKNOWN -> Unit
+        ToolAccessKind.UNKNOWN -> put("access", "unknown")
     }
 
-    val summary = resolveToolSummary(this@toResultJson, cleanedDescription, localMetadata)
+    val summary = localMetadata?.summary?.trim()?.takeIf { it.isNotEmpty() }
+        ?: indexed?.defaultSummary
+        ?: resolveStaticSummary(this@toResultJson, cleanedDescription)
     if (summary.isNotBlank()) put("summary", summary)
 
     val mergedTags = buildMergedTags(this@toResultJson, localMetadata)
@@ -1350,7 +1532,7 @@ private fun CatalogToolEntry.toResultJson(
     }
 }
 
-private fun buildUnknownToolError(name: String, candidates: List<CatalogToolEntry>): String {
+private fun buildUnknownToolError(name: String, candidates: IndexedCatalog): String {
     val suggestions = searchCatalog(candidates, query = name, names = emptyList(), limit = 5)
         .entries
         .map { it.tool.name }
@@ -1371,7 +1553,6 @@ private fun tokenize(text: String): List<String> {
     for (part in rawParts) {
         val lower = part.lowercase(Locale.ROOT)
         tokens += lower
-        // 拆分 camelCase 子词，例如 listBooks -> list, books
         val camelParts = part.split(Regex("(?<=[a-z])(?=[A-Z])"))
             .map { it.lowercase(Locale.ROOT) }
             .filter { it.length >= 2 }

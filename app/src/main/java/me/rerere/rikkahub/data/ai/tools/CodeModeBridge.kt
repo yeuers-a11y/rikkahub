@@ -438,7 +438,7 @@ internal object CodeModeBridge {
             val truncatedText = if (rawText.length > MAX_SINGLE_TOOL_TEXT_CHARS) {
                 rawText.take(MAX_SINGLE_TOOL_TEXT_CHARS) + "\n[Truncated at $MAX_SINGLE_TOOL_TEXT_CHARS chars]"
             } else {
-                appendParameterHintIfApplicable(tool, rawText)
+                rawText
             }
             traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = true)
             buildJsonObject {
@@ -854,21 +854,58 @@ def pip_install(*packages, upgrade=False, extra_args=None):
     importlib.invalidate_caches()
     return {"ok": True, "packages": pkgs, "site_packages": added_dirs}
 
-def _parse_iso_expiry(raw):
-    if not raw or not isinstance(raw, str):
+_DEFAULT_ARTIFACT_MAX_BYTES = 20 * 1024 * 1024
+
+def _parse_expiry(raw):
+    if raw is None or raw == "":
         return None
+    if isinstance(raw, bool):
+        raise ValueError("load_artifact: invalid expires_at value (boolean)")
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not math.isfinite(val) or val <= 0:
+            raise ValueError(f"load_artifact: invalid numeric expires_at '{raw}'")
+        secs = val / 1000.0 if val >= 1e11 else val
+        return datetime.datetime.fromtimestamp(secs, tz=datetime.timezone.utc)
+    if not isinstance(raw, str):
+        raise ValueError(f"load_artifact: unsupported expires_at type '{type(raw).__name__}'")
     text = raw.strip()
+    if not text:
+        return None
     if text.endswith("Z") or text.endswith("z"):
         text = text[:-1] + "+00:00"
     try:
         dt = datetime.datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt
     except Exception:
+        try:
+            val = float(text)
+            if math.isfinite(val) and val > 0:
+                secs = val / 1000.0 if val >= 1e11 else val
+                return datetime.datetime.fromtimestamp(secs, tz=datetime.timezone.utc)
+        except Exception:
+            pass
         return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=datetime.timezone.utc)
-    return dt
 
-def load_artifact(source, headers=None, timeout=30, as_text=False):
+def _decompress_bounded(raw_bytes, wbits, max_bytes):
+    decompressor = zlib.decompressobj(wbits)
+    out = decompressor.decompress(raw_bytes, max_bytes + 1)
+    if len(out) > max_bytes or decompressor.unconsumed_tail:
+        raise ToolError(
+            f"load_artifact: decompressed payload exceeds limit ({max_bytes} bytes)",
+            code="artifact_too_large",
+        )
+    tail = decompressor.flush()
+    if len(out) + len(tail) > max_bytes:
+        raise ToolError(
+            f"load_artifact: decompressed payload exceeds limit ({max_bytes} bytes)",
+            code="artifact_too_large",
+        )
+    return out + tail
+
+def load_artifact(source, headers=None, timeout=30, as_text=False, max_bytes=_DEFAULT_ARTIFACT_MAX_BYTES):
     artifact = None
     url = None
     fmt = None
@@ -882,7 +919,10 @@ def load_artifact(source, headers=None, timeout=30, as_text=False):
             artifact = source
         url = str(artifact.get("url") or "").strip()
         fmt = artifact.get("format")
-        expires_at = artifact.get("expires_at") or artifact.get("expiresAt")
+        if "expires_at" in artifact and artifact["expires_at"] is not None:
+            expires_at = artifact["expires_at"]
+        elif "expiresAt" in artifact and artifact["expiresAt"] is not None:
+            expires_at = artifact["expiresAt"]
     else:
         raise TypeError("load_artifact expects a URL string, an artifact dict, or a tool response dict containing 'artifact'")
 
@@ -892,7 +932,11 @@ def load_artifact(source, headers=None, timeout=30, as_text=False):
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"load_artifact: unsupported URL scheme '{parsed.scheme}'")
 
-    expiry_dt = _parse_iso_expiry(expires_at)
+    limit_bytes = int(max_bytes)
+    if limit_bytes <= 0:
+        raise ValueError("load_artifact: max_bytes must be positive")
+
+    expiry_dt = _parse_expiry(expires_at)
     if expiry_dt is not None:
         now = datetime.datetime.now(datetime.timezone.utc)
         if now >= expiry_dt.astimezone(datetime.timezone.utc):
@@ -910,9 +954,34 @@ def load_artifact(source, headers=None, timeout=30, as_text=False):
     req = urllib.request.Request(url, headers=req_headers, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
-            raw_bytes = resp.read()
+            content_len = resp.headers.get("Content-Length")
+            if content_len:
+                try:
+                    if int(content_len) > limit_bytes:
+                        raise ToolError(
+                            f"load_artifact: response size {content_len} bytes exceeds limit ({limit_bytes} bytes)",
+                            code="artifact_too_large",
+                        )
+                except ValueError:
+                    pass
+            chunks = []
+            total_read = 0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total_read += len(chunk)
+                if total_read > limit_bytes:
+                    raise ToolError(
+                        f"load_artifact: response exceeds limit ({limit_bytes} bytes)",
+                        code="artifact_too_large",
+                    )
+                chunks.append(chunk)
+            raw_bytes = b"".join(chunks)
             encoding = (resp.headers.get("Content-Encoding") or "").lower()
             content_type = (resp.headers.get("Content-Type") or "").lower()
+    except ToolError:
+        raise
     except urllib.error.HTTPError as e:
         body = ""
         try:
@@ -922,13 +991,26 @@ def load_artifact(source, headers=None, timeout=30, as_text=False):
         raise ToolError(f"load_artifact HTTP {e.code}: {body or e.reason}", code="http_error")
     except urllib.error.URLError as e:
         raise ToolError(f"load_artifact network error: {e.reason}", code="network_error")
+
     if "gzip" in encoding:
-        raw_bytes = gzip.decompress(raw_bytes)
+        try:
+            raw_bytes = _decompress_bounded(raw_bytes, 16 + zlib.MAX_WBITS, limit_bytes)
+        except ToolError:
+            raise
+        except Exception as e:
+            raise ToolError(f"load_artifact failed to decompress gzip payload: {e}", code="decompress_error")
     elif "deflate" in encoding:
         try:
-            raw_bytes = zlib.decompress(raw_bytes)
+            raw_bytes = _decompress_bounded(raw_bytes, zlib.MAX_WBITS, limit_bytes)
+        except ToolError:
+            raise
         except zlib.error:
-            raw_bytes = zlib.decompress(raw_bytes, -zlib.MAX_WBITS)
+            try:
+                raw_bytes = _decompress_bounded(raw_bytes, -zlib.MAX_WBITS, limit_bytes)
+            except ToolError:
+                raise
+            except Exception as e:
+                raise ToolError(f"load_artifact failed to decompress deflate payload: {e}", code="decompress_error")
 
     text = raw_bytes.decode("utf-8", errors="replace")
     if as_text:
@@ -1148,17 +1230,49 @@ function formatLocalExpiry(date) {
   );
 }
 
-function fetchHttpBuffer(rawUrl, headers, timeoutMs, redirectsLeft) {
+const DEFAULT_ARTIFACT_MAX_BYTES = 20 * 1024 * 1024;
+
+function parseArtifactExpiry(raw) {
+  if (raw === null || raw === undefined || raw === "") return null;
+  if (typeof raw === "boolean") {
+    throw new TypeError("loadArtifact: invalid expires_at value (boolean)");
+  }
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) {
+      throw new RangeError("loadArtifact: invalid numeric expires_at '" + raw + "'");
+    }
+    const ms = raw >= 1e11 ? raw : raw * 1000;
+    return new Date(ms);
+  }
+  if (typeof raw !== "string") {
+    throw new TypeError("loadArtifact: unsupported expires_at type '" + typeof raw + "'");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = new Date(trimmed);
+  if (!Number.isNaN(parsed.getTime())) return parsed;
+  const asNum = Number(trimmed);
+  if (Number.isFinite(asNum) && asNum > 0) {
+    return new Date(asNum >= 1e11 ? asNum : asNum * 1000);
+  }
+  return null;
+}
+
+function fetchHttpBuffer(rawUrl, headers, timeoutMs, maxBytes, redirectsLeft) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    const doneResolve = (v) => { if (!settled) { settled = true; resolve(v); } };
+    const doneReject = (e) => { if (!settled) { settled = true; reject(e); } };
+
     let parsed;
     try {
       parsed = new URL(rawUrl);
     } catch (_) {
-      reject(new Error("loadArtifact: invalid URL '" + rawUrl + "'"));
+      doneReject(new Error("loadArtifact: invalid URL '" + rawUrl + "'"));
       return;
     }
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      reject(new Error("loadArtifact: unsupported URL scheme '" + parsed.protocol + "'"));
+      doneReject(new Error("loadArtifact: unsupported URL scheme '" + parsed.protocol + "'"));
       return;
     }
     const transport = parsed.protocol === "https:" ? https : http;
@@ -1177,30 +1291,96 @@ function fetchHttpBuffer(rawUrl, headers, timeoutMs, redirectsLeft) {
         if (status >= 300 && status < 400 && res.headers.location && redirectsLeft > 0) {
           res.resume();
           const nextUrl = new URL(res.headers.location, parsed).toString();
-          fetchHttpBuffer(nextUrl, headers, timeoutMs, redirectsLeft - 1).then(resolve, reject);
+          fetchHttpBuffer(nextUrl, headers, timeoutMs, maxBytes, redirectsLeft - 1).then(doneResolve, doneReject);
+          return;
+        }
+        const contentLen = Number(res.headers["content-length"]);
+        if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+          res.resume();
+          req.destroy();
+          doneReject(
+            new ToolError(
+              "loadArtifact: response size " + contentLen + " bytes exceeds limit (" + maxBytes + " bytes)",
+              { code: "artifact_too_large" }
+            )
+          );
           return;
         }
         const chunks = [];
-        res.on("data", (c) => chunks.push(c));
-        res.on("end", () => {
-          const buf = Buffer.concat(chunks);
-          if (status < 200 || status >= 300) {
-            reject(new ToolError("loadArtifact HTTP " + status + ": " + buf.toString("utf8", 0, 500), { code: "http_error" }));
+        let totalBytes = 0;
+        res.on("data", (c) => {
+          totalBytes += c.length;
+          if (totalBytes > maxBytes) {
+            req.destroy();
+            doneReject(
+              new ToolError(
+                "loadArtifact: response exceeds limit (" + maxBytes + " bytes)",
+                { code: "artifact_too_large" }
+              )
+            );
             return;
           }
-          resolve({
+          chunks.push(c);
+        });
+        res.on("end", () => {
+          if (settled) return;
+          const buf = Buffer.concat(chunks);
+          if (status < 200 || status >= 300) {
+            doneReject(new ToolError("loadArtifact HTTP " + status + ": " + buf.toString("utf8", 0, 500), { code: "http_error" }));
+            return;
+          }
+          doneResolve({
             buffer: buf,
             contentType: String(res.headers["content-type"] || "").toLowerCase(),
             contentEncoding: String(res.headers["content-encoding"] || "").toLowerCase(),
           });
         });
-        res.on("error", reject);
+        res.on("error", doneReject);
       }
     );
-    req.on("timeout", () => req.destroy(new Error("loadArtifact timed out after " + timeoutMs + "ms")));
-    req.on("error", reject);
+    req.on("timeout", () => req.destroy(new ToolError("loadArtifact timed out after " + timeoutMs + "ms", { code: "timeout" })));
+    req.on("error", (err) => {
+      if (err instanceof ToolError) {
+        doneReject(err);
+      } else {
+        doneReject(new ToolError("loadArtifact network error: " + (err && err.message ? err.message : String(err)), { code: "network_error" }));
+      }
+    });
     req.end();
   });
+}
+
+function decompressBufferBounded(buf, encoding, maxBytes) {
+  const isSizeErr = (e) =>
+    e && (e.code === "ERR_BUFFER_OUT_OF_BOUNDS" || String(e.message || "").includes("maxOutputLength"));
+  if (encoding.includes("gzip")) {
+    try {
+      return zlib.gunzipSync(buf, { maxOutputLength: maxBytes });
+    } catch (e) {
+      if (isSizeErr(e)) {
+        throw new ToolError("loadArtifact: decompressed payload exceeds limit (" + maxBytes + " bytes)", { code: "artifact_too_large" });
+      }
+      throw new ToolError("loadArtifact failed to decompress gzip payload: " + (e && e.message ? e.message : String(e)), { code: "decompress_error" });
+    }
+  }
+  if (encoding.includes("deflate")) {
+    try {
+      return zlib.inflateSync(buf, { maxOutputLength: maxBytes });
+    } catch (e1) {
+      if (isSizeErr(e1)) {
+        throw new ToolError("loadArtifact: decompressed payload exceeds limit (" + maxBytes + " bytes)", { code: "artifact_too_large" });
+      }
+      try {
+        return zlib.inflateRawSync(buf, { maxOutputLength: maxBytes });
+      } catch (e2) {
+        if (isSizeErr(e2)) {
+          throw new ToolError("loadArtifact: decompressed payload exceeds limit (" + maxBytes + " bytes)", { code: "artifact_too_large" });
+        }
+        throw new ToolError("loadArtifact failed to decompress deflate payload: " + (e2 && e2.message ? e2.message : String(e2)), { code: "decompress_error" });
+      }
+    }
+  }
+  return buf;
 }
 
 async function loadArtifact(source, options = {}) {
@@ -1213,32 +1393,29 @@ async function loadArtifact(source, options = {}) {
     const artifact = source.artifact && typeof source.artifact === "object" ? source.artifact : source;
     url = String(artifact.url || "").trim();
     fmt = String(artifact.format || "").toLowerCase();
-    expiresAt = artifact.expires_at || artifact.expiresAt || null;
+    if (artifact.expires_at !== undefined && artifact.expires_at !== null) {
+      expiresAt = artifact.expires_at;
+    } else if (artifact.expiresAt !== undefined && artifact.expiresAt !== null) {
+      expiresAt = artifact.expiresAt;
+    }
   } else {
     throw new TypeError("loadArtifact expects a URL string, an artifact object, or a tool response containing 'artifact'");
   }
   if (!url) throw new Error("loadArtifact: artifact url is missing");
-  if (typeof expiresAt === "string" && expiresAt.trim()) {
-    const exp = new Date(expiresAt);
-    if (!Number.isNaN(exp.getTime()) && Date.now() >= exp.getTime()) {
-      throw new ToolError(
-        "Artifact expired at " + formatLocalExpiry(exp) + " (" + expiresAt + "); re-run the source tool to obtain a fresh link.",
-        { code: "artifact_expired" }
-      );
-    }
+  const exp = parseArtifactExpiry(expiresAt);
+  if (exp !== null && Date.now() >= exp.getTime()) {
+    throw new ToolError(
+      "Artifact expired at " + formatLocalExpiry(exp) + " (" + expiresAt + "); re-run the source tool to obtain a fresh link.",
+      { code: "artifact_expired" }
+    );
+  }
+  const maxBytes = Number((options && (options.maxBytes || options.max_bytes)) || DEFAULT_ARTIFACT_MAX_BYTES);
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    throw new RangeError("loadArtifact: maxBytes must be positive");
   }
   const timeoutMs = Number((options && (options.timeoutMs || options.timeout * 1000)) || 30000);
-  const res = await fetchHttpBuffer(url, options && options.headers, timeoutMs, 5);
-  let buf = res.buffer;
-  if (res.contentEncoding.includes("gzip")) {
-    buf = zlib.gunzipSync(buf);
-  } else if (res.contentEncoding.includes("deflate")) {
-    try {
-      buf = zlib.inflateSync(buf);
-    } catch (_) {
-      buf = zlib.inflateRawSync(buf);
-    }
-  }
+  const res = await fetchHttpBuffer(url, options && options.headers, timeoutMs, maxBytes, 5);
+  const buf = decompressBufferBounded(res.buffer, res.contentEncoding, maxBytes);
   const text = buf.toString("utf8");
   if (options && (options.asText || options.as_text)) return text;
   const trimmed = text.trimStart();

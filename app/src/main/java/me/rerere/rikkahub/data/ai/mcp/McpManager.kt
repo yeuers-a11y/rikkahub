@@ -171,24 +171,26 @@ class McpManager(
     /**
      * 更新单个 MCP 工具的全局本地检索元数据（标签别名、短摘要、使用笔记与依赖链）。
      * 该改动仅更新 `tools` 列表中的 `localMetadata`，不会改变连接参数，也不会触发 MCP 重连。
+     *
+     * @return 当且仅当目标 server 与工具存在且写入成功时返回 `true`。
      */
     suspend fun updateToolMetadata(
         serverId: Uuid,
         toolName: String,
         metadata: McpToolLocalMetadata?,
-    ) {
-        val normalized = metadata?.takeUnless { it.isEmpty() }
+    ): Boolean {
+        var matched = false
         settingsStore.update { old ->
-            old.copy(
-                mcpServers = old.mcpServers.map { server ->
-                    if (server.id != serverId) return@map server
-                    val updatedTools = server.commonOptions.tools.map { tool ->
-                        if (tool.name == toolName) tool.copy(localMetadata = normalized) else tool
-                    }
-                    server.clone(commonOptions = server.commonOptions.copy(tools = updatedTools))
-                }
+            val (updatedServers, found) = applyToolMetadataUpdate(
+                servers = old.mcpServers,
+                serverId = serverId,
+                toolName = toolName,
+                metadata = metadata,
             )
+            matched = found
+            if (found) old.copy(mcpServers = updatedServers) else old
         }
+        return matched
     }
 
     fun startAuthorization(config: McpServerConfig, context: Context) {
@@ -215,6 +217,32 @@ class McpManager(
         )
         return UIMessagePart.Image(url = filesManager.getFile(entity).toUri().toString())
     }
+}
+
+internal fun applyToolMetadataUpdate(
+    servers: List<McpServerConfig>,
+    serverId: Uuid,
+    toolName: String,
+    metadata: McpToolLocalMetadata?,
+): Pair<List<McpServerConfig>, Boolean> {
+    val normalized = metadata?.takeUnless { it.isEmpty() }
+    var matched = false
+    val updatedServers = servers.map { server ->
+        if (server.id != serverId) return@map server
+        var toolMatched = false
+        val updatedTools = server.commonOptions.tools.map { tool ->
+            if (tool.name == toolName) {
+                toolMatched = true
+                tool.copy(localMetadata = normalized)
+            } else {
+                tool
+            }
+        }
+        if (!toolMatched) return@map server
+        matched = true
+        server.clone(commonOptions = server.commonOptions.copy(tools = updatedTools))
+    }
+    return updatedServers to matched
 }
 
 internal fun buildMcpToolErrorException(

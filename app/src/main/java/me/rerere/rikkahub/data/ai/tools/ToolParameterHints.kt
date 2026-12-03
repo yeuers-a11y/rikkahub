@@ -158,27 +158,35 @@ internal fun parseToolErrorFromText(rawText: String, defaultCode: String = "tool
 }
 
 /**
- * 校验顶层必填字段；返回缺失的字段名列表。
+ * 校验顶层明确可验证的必填字段；返回缺失的字段名列表。
+ *
+ * 仅对同时满足「在 `properties` 中有声明」且「未在属性 schema 中声明非 null `default`」的必填字段做客户端前置拦截，
+ * 避免因服务端 schema 不规范（如 `required` 含未声明字段或依赖服务端默认值）导致合法调用被误杀。
  */
 internal fun findMissingRequiredParameters(schema: InputSchema?, args: JsonObject): List<String> {
     val objSchema = schema as? InputSchema.Obj ?: return emptyList()
     val required = objSchema.required.orEmpty()
     if (required.isEmpty()) return emptyList()
+    val properties = objSchema.properties
     return required.filter { key ->
+        val propSchema = properties[key] as? JsonObject ?: return@filter false
+        val defaultVal = propSchema["default"]
+        if (defaultVal != null && defaultVal.toString() != "null") return@filter false
         val value = args[key]
         value == null || value.toString() == "null"
     }
 }
 
 /**
- * 基于工具的 JSON Schema 构造最短可用入参示例（仅包含必填字段；若无必填字段则取前 2 个字段）。
+ * 基于工具的 JSON Schema 构造最短可用入参示例（优先包含 `properties` 中已声明的必填字段；若无则取前 2 个字段）。
  */
 internal fun buildMinimalParameterExample(schema: InputSchema?): JsonObject {
     val objSchema = schema as? InputSchema.Obj ?: return JsonObject(emptyMap())
     val properties = objSchema.properties
-    val required = objSchema.required.orEmpty().filter { it.isNotBlank() }
-    val keysToInclude = if (required.isNotEmpty()) {
-        required
+    val declaredRequired = objSchema.required.orEmpty()
+        .filter { it.isNotBlank() && it in properties }
+    val keysToInclude = if (declaredRequired.isNotEmpty()) {
+        declaredRequired
     } else {
         properties.keys.take(2)
     }
@@ -288,7 +296,10 @@ internal fun appendParameterHintIfApplicable(tool: Tool, message: String): Strin
 }
 
 /**
- * 检查工具返回文本中是否包含参数错误提示，若是则无损追加最短可用示例。
+ * 对工具正常返回文本做无损增强：
+ * - 若包含 `artifact` 对象，补充可读过期时间与代码模式拉取提示；
+ * - 仅当返回文本本身可被识别为结构化错误 JSON（例如 `{"error": ...}` / `{"ok": false}`）且命中参数校验错误时才附带最短示例，
+ *   绝不修改普通成功业务文本，避免误判正文中的 "is required" / "must be a" 等自然语言。
  */
 internal fun augmentToolOutputWithHints(
     tool: Tool,
@@ -299,16 +310,34 @@ internal fun augmentToolOutputWithHints(
     if (parts.isEmpty()) return parts
     return parts.map { part ->
         if (part !is UIMessagePart.Text) return@map part
-        var text = part.text
-        text = enrichArtifactTextIfPresent(text, codeModeEnabled = codeModeEnabled, zoneId = zoneId)
-        text = appendParameterHintIfApplicable(tool, text)
-        if (text == part.text) part else part.copy(text = text)
+        val trimmed = part.text.trim()
+        val parsed = if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+            runCatching { JsonInstant.parseToJsonElement(trimmed) }.getOrNull()
+        } else {
+            null
+        }
+        val structuredErr = parsed?.let(::detectStructuredToolError)
+        if (structuredErr != null) {
+            val hint = structuredErr.hint ?: extractParameterHintIfApplicable(tool, structuredErr.message)
+            return@map if (hint != null && !part.text.contains("Minimal example arguments:")) {
+                part.copy(text = "${part.text}\n[Hint] $hint")
+            } else {
+                part
+            }
+        }
+        val enriched = if (parsed != null && trimmed.contains("\"artifact\"")) {
+            val updated = enrichArtifactJson(parsed, codeModeEnabled = codeModeEnabled, zoneId = zoneId)
+            if (updated === parsed) part.text else updated.toString()
+        } else {
+            part.text
+        }
+        if (enriched == part.text) part else part.copy(text = enriched)
     }
 }
 
 /**
  * 无损增强 JSON 返回体中的 `artifact` 对象：
- * - 将 ISO-8601 `expires_at` 格式化为本地可读时间 `expires_at_readable`（如 `2026-12-03 14:20`）；
+ * - 将 `expires_at` / `expiresAt`（支持 ISO-8601 字符串与 Unix 秒/毫秒时间戳）格式化为本地可读时间 `expires_at_readable`；
  * - 若启用了代码模式且包含 `artifact.url`，补充 `code_mode_hint` 明示可用 `load_artifact(...)` 直接拉取完整数据。
  */
 internal fun enrichArtifactJson(
@@ -319,12 +348,11 @@ internal fun enrichArtifactJson(
     val root = element as? JsonObject ?: return element
     val artifact = root["artifact"] as? JsonObject ?: return element
     val url = (artifact["url"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-    val expiresAt = (artifact["expires_at"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
-        .ifEmpty { (artifact["expiresAt"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty() }
-    if (url.isEmpty() && expiresAt.isEmpty()) return element
+    val rawExpiry = artifact["expires_at"] ?: artifact["expiresAt"]
+    if (url.isEmpty() && rawExpiry == null) return element
 
-    val readableExpiry = if (expiresAt.isNotEmpty() && "expires_at_readable" !in artifact) {
-        formatIsoTimestampReadable(expiresAt, zoneId)
+    val readableExpiry = if (rawExpiry != null && "expires_at_readable" !in artifact) {
+        formatArtifactExpiryReadable(rawExpiry, zoneId)
     } else {
         null
     }
@@ -360,6 +388,26 @@ internal fun enrichArtifactTextIfPresent(
     val parsed = runCatching { JsonInstant.parseToJsonElement(trimmed) }.getOrNull() ?: return rawText
     val enriched = enrichArtifactJson(parsed, codeModeEnabled = codeModeEnabled, zoneId = zoneId)
     return if (enriched === parsed) rawText else enriched.toString()
+}
+
+internal fun formatArtifactExpiryReadable(raw: JsonElement, zoneId: ZoneId = ZoneId.systemDefault()): String? {
+    val primitive = raw as? JsonPrimitive ?: return null
+    if (primitive.isString) {
+        val text = primitive.content.trim()
+        if (text.isEmpty()) return null
+        return formatIsoTimestampReadable(text, zoneId)
+            ?: text.toDoubleOrNull()?.let { formatEpochTimestampReadable(it, zoneId) }
+    }
+    // 排除布尔值，仅处理 Unix 秒/毫秒数字时间戳
+    if (primitive.booleanOrNull != null) return null
+    return primitive.content.toDoubleOrNull()?.let { formatEpochTimestampReadable(it, zoneId) }
+}
+
+private fun formatEpochTimestampReadable(epochValue: Double, zoneId: ZoneId): String? {
+    if (!epochValue.isFinite() || epochValue <= 0.0) return null
+    val millis = if (epochValue >= 1e11) epochValue.toLong() else (epochValue * 1000.0).toLong()
+    val instant = runCatching { Instant.ofEpochMilli(millis) }.getOrNull() ?: return null
+    return LOCAL_TIME_FORMATTER.format(instant.atZone(zoneId))
 }
 
 internal fun formatIsoTimestampReadable(iso: String, zoneId: ZoneId = ZoneId.systemDefault()): String? {
