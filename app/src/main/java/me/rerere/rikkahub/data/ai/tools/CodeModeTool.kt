@@ -135,6 +135,7 @@ internal fun createCodeModeTool(
                 cwd = cwd,
                 timeoutMillis = timeoutSeconds * 1_000L,
                 allowedTools = callableTools,
+                workspaceDir = layout.workspaceDir,
                 startProcess = { command, processCwd ->
                     workspaceRepository.startProcess(workspaceId, command, processCwd)
                 },
@@ -156,18 +157,34 @@ private fun buildCodeModeSystemPrompt(
     appendLine(
         "Use `$CODE_EXECUTE_TOOL_NAME` when a task needs loops, branching, batch/parallel calls, filtering large outputs, or reading/writing workspace files alongside tool calls."
     )
-    appendLine("Pre-injected SDK inside the script:")
+    appendLine("Pre-injected SDK & call semantics:")
     appendLine(
-        "- Python: `call_tool(name, args_dict)`, `call_tools_parallel([(name, args_dict), ...])`, `mcp.<server>.<tool>(**kwargs)`, `tools.<tool_name>(**kwargs)`, `load_artifact(url_or_response, headers=None, timeout=30, as_text=False)`. Print concise output or end with a final expression."
+        "- Python (ALL calls are **synchronous** — do NOT use `await`; top-level `await` is not supported):"
     )
     appendLine(
-        "- JavaScript (Node.js): `await callTool(name, argsObj)`, `await Promise.all([...])`, `await mcp.<server>.<tool>(argsObj)`, `await tools.<toolName>(argsObj)`, `await loadArtifact(urlOrResponse, { headers, timeoutMs, asText })` (alias `load_artifact`). Use `return` for the final value."
+        "  - `call_tool(name, args_dict=None, **kwargs)` -> sync, returns parsed `dict`/`list` (JSON) or `str`."
     )
     appendLine(
-        "- Truncated tool responses with `artifact.url`: pass the response dict/object (or `artifact` / `artifact.url`) directly to `load_artifact(...)` to validate expiry, HTTP GET the full payload, and auto-parse JSON for local filtering/aggregation."
+        "  - `call_tools_parallel(calls, max_workers=8, return_errors=False)` -> sync (runs concurrently in threads), returns `list` in input order; each item is `(name, args_dict)` or `{\"name\": ..., \"args\": ...}`. Set `return_errors=True` to get `{\"error\": {\"code\", \"message\", ...}}` dicts instead of raising."
     )
     appendLine(
-        "- JSON tool responses are automatically parsed into native dicts/lists (Python) or objects/arrays (JS); tool errors raise `ToolError`."
+        "  - `mcp.<server>.<tool>(args_dict=None, **kwargs)` and `tools.<tool_name>(args_dict=None, **kwargs)` -> sync, accept dict or kwargs."
+    )
+    appendLine(
+        "  - `load_artifact(url_or_response, headers=None, timeout=30, as_text=False)` -> sync; pass a truncated tool response (or `artifact` / `artifact.url`) to validate expiry, HTTP GET the full payload, and auto-parse JSON."
+    )
+    appendLine(
+        "  - `pip_install(*packages, upgrade=False, extra_args=None)` -> sync; installs missing Python packages into the workspace-local `.pyuser` directory (or active `.venv`) without PEP 668 errors and makes them immediately importable in the same and future runs (use a larger `timeout` such as 120–180s for heavy packages like `pandas`/`matplotlib`)."
+    )
+    appendLine("  - Print concise output or end with a final expression.")
+    appendLine(
+        "- JavaScript / Node.js (ALL calls are **async** — top-level `await` IS supported): `await callTool(name, argsObj)` (alias `call_tool`), `await Promise.all([...])`, `await mcp.<server>.<tool>(argsObj)`, `await tools.<toolName>(argsObj)`, `await loadArtifact(urlOrResponse, { headers, timeoutMs, asText })` (alias `load_artifact`). Use `return` for the final value."
+    )
+    appendLine(
+        "- Errors & return shapes: JSON tool responses are parsed into native dicts/lists (Python) or objects/arrays (JS). ALL tool failures — including MCP `isError=true`, structured JSON error payloads (e.g. `{\"error\": {...}}`, `{\"caliber\": \"error\", ...}`), missing/invalid parameters, approval blocks, and transport errors — raise `ToolError` with `.code`, `.message`, `.hint`, `.data`, `.tool`, and `.to_dict()` (Python) / `.toJSON()` (JS)."
+    )
+    appendLine(
+        "- Stateless execution & workspace access: each `$CODE_EXECUTE_TOOL_NAME` call runs in a fresh process (variables and imports are NOT preserved across calls), while the workspace filesystem (`$workspaceDir`) IS persistent and shared with `workspace_shell`. Combine multi-step pipelines in one script when possible, or persist intermediate data to `.code_mode_cache/` (e.g. JSON). Scripts have direct access to workspace files (`open`/`pathlib`/`fs`) and shell commands (`subprocess`/`child_process`); `workspace_shell` is intentionally not exposed as a tool inside code mode."
     )
     appendLine(
         "- Tools requiring user approval cannot be called inside `$CODE_EXECUTE_TOOL_NAME`; call them directly instead."
@@ -179,7 +196,7 @@ private fun buildCodeModeSystemPrompt(
     }
     if (builtinCallableNames.isNotEmpty()) {
         appendLine(
-            "- Non-interactive built-in tools also callable in code: ${builtinCallableNames.joinToString(", ")}."
+            "- Non-interactive built-in tools pre-bound directly as top-level functions (also callable via `tools.<name>(...)` or `call_tool(\"<name>\", ...)`): ${builtinCallableNames.joinToString(", ")}."
         )
     }
 }

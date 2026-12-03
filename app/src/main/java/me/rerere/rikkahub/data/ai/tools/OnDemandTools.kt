@@ -17,6 +17,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
+import me.rerere.ai.core.ToolExecutionException
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.mcp.McpToolAnnotations
 import me.rerere.rikkahub.data.ai.mcp.McpToolLocalMetadata
@@ -406,6 +407,15 @@ private fun buildCallToolTool(
 
         val rawOutput = try {
             entry.tool.execute(args)
+        } catch (e: ToolExecutionException) {
+            val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution failed"
+            val hintedMsg = appendParameterHintIfApplicable(entry.tool, rawMsg)
+            throw ToolExecutionException(
+                message = hintedMsg,
+                code = e.code,
+                payload = if (hintedMsg == rawMsg) e.payload else null,
+                cause = e,
+            )
         } catch (e: CancellationException) {
             if (!currentCoroutineContext().isActive) throw e
             val msg = e.message ?: "Tool execution cancelled or timed out"

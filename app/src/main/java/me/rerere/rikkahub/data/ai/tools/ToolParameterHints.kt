@@ -4,6 +4,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -25,6 +26,8 @@ private val LOCAL_TIME_FORMATTER: DateTimeFormatter =
 private val PARAMETER_ERROR_PATTERNS = listOf(
     "参数不合法",
     "参数错误",
+    "入参校验",
+    "参数校验",
     "缺少参数",
     "缺少必填",
     "invalid param",
@@ -37,6 +40,122 @@ private val PARAMETER_ERROR_PATTERNS = listOf(
     "is required",
     "field required",
 )
+
+/**
+ * 工具返回体中解析出的统一结构化错误信息（供 MCP 客户端与代码模式共用）。
+ */
+internal data class StructuredToolError(
+    val code: String,
+    val message: String,
+    val hint: String? = null,
+    val data: JsonElement? = null,
+)
+
+/**
+ * 判断错误消息是否疑似参数校验失败。
+ */
+internal fun isParameterValidationError(message: String): Boolean {
+    val lower = message.lowercase(Locale.ROOT)
+    return PARAMETER_ERROR_PATTERNS.any { it in lower }
+}
+
+/**
+ * 识别工具 JSON 返回体中的业务错误形态（即使 MCP `isError` 未置位）：
+ * - `{"error": {"code": "forbidden", "message": "...", "hint"?: "..."}}`
+ * - `{"caliber": "error", "error": ..., "notes": [...]}`
+ * - `{"ok": false, "error": "..."}` / `{"error": "some message"}`（当 `ok` 不为 `true`）
+ */
+internal fun detectStructuredToolError(element: JsonElement): StructuredToolError? {
+    val root = element as? JsonObject ?: return null
+    val okFlag = (root["ok"] as? JsonPrimitive)?.booleanOrNull
+    if (okFlag == true) return null
+
+    val rawError = root["error"]
+    if (rawError is JsonObject && rawError.isNotEmpty()) {
+        val code = (rawError["code"] as? JsonPrimitive)?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: (root["code"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: "tool_error"
+        val message = (rawError["message"] as? JsonPrimitive)?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: (rawError["detail"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: rawError.toString()
+        val hint = (rawError["hint"] as? JsonPrimitive)?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        return StructuredToolError(
+            code = if (code == "tool_error" && isParameterValidationError(message)) "invalid_arguments" else code,
+            message = message,
+            hint = hint,
+            data = root,
+        )
+    }
+
+    if (rawError is JsonPrimitive && rawError.isString) {
+        val message = rawError.content.trim()
+        if (message.isNotEmpty()) {
+            val explicitCode = (root["code"] as? JsonPrimitive)?.contentOrNull?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: (root["error_code"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            val code = explicitCode ?: if (isParameterValidationError(message)) "invalid_arguments" else "tool_error"
+            val hint = (root["hint"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            return StructuredToolError(
+                code = code,
+                message = message,
+                hint = hint,
+                data = root,
+            )
+        }
+    }
+
+    val isCaliberError = (root["caliber"] as? JsonPrimitive)?.contentOrNull
+        ?.trim()
+        ?.equals("error", ignoreCase = true) == true
+    if (okFlag == false || isCaliberError) {
+        val message = (root["message"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: (root["detail"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            ?: (root["notes"] as? JsonArray)
+                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+                ?.takeIf { it.isNotEmpty() }
+                ?.joinToString("; ")
+            ?: root.toString()
+        val explicitCode = (root["code"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val code = explicitCode ?: if (isParameterValidationError(message)) "invalid_arguments" else "tool_error"
+        val hint = (root["hint"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        return StructuredToolError(
+            code = code,
+            message = message,
+            hint = hint,
+            data = root,
+        )
+    }
+
+    return null
+}
+
+/**
+ * 从原始错误文本解析结构化错误（当文本是 JSON 对象时提取 `code`/`message`/`hint`/`data`，否则返回规范化文本错误）。
+ */
+internal fun parseToolErrorFromText(rawText: String, defaultCode: String = "tool_error"): StructuredToolError {
+    val trimmed = rawText.trim()
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+        val parsed = runCatching { JsonInstant.parseToJsonElement(trimmed) }.getOrNull()
+        if (parsed != null) {
+            detectStructuredToolError(parsed)?.let { return it }
+            if (parsed is JsonObject) {
+                val msg = (parsed["message"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: (parsed["detail"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: trimmed
+                val code = (parsed["code"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: if (isParameterValidationError(msg)) "invalid_arguments" else defaultCode
+                val hint = (parsed["hint"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                return StructuredToolError(code = code, message = msg, hint = hint, data = parsed)
+            }
+        }
+    }
+    val msg = trimmed.ifEmpty { "Tool execution failed" }
+    val code = if (defaultCode == "tool_error" && isParameterValidationError(msg)) "invalid_arguments" else defaultCode
+    return StructuredToolError(code = code, message = msg)
+}
 
 /**
  * 校验顶层必填字段；返回缺失的字段名列表。
@@ -150,16 +269,22 @@ internal fun formatParameterExampleHint(tool: Tool, missingRequired: List<String
 }
 
 /**
+ * 若工具错误消息疑似参数校验失败，返回最短可用入参提示；否则返回 null。
+ */
+internal fun extractParameterHintIfApplicable(tool: Tool, message: String): String? {
+    if (message.contains("Minimal example arguments:")) return null
+    if (!isParameterValidationError(message)) return null
+    val schema = tool.parameters() as? InputSchema.Obj ?: return null
+    if (schema.properties.isEmpty()) return null
+    return formatParameterExampleHint(tool)
+}
+
+/**
  * 判断工具错误消息是否疑似参数校验失败；若是则追加最短可用示例以便模型一次纠错。
  */
 internal fun appendParameterHintIfApplicable(tool: Tool, message: String): String {
-    if (message.contains("Minimal example arguments:")) return message
-    val lower = message.lowercase(Locale.ROOT)
-    val looksLikeParamError = PARAMETER_ERROR_PATTERNS.any { it in lower }
-    if (!looksLikeParamError) return message
-    val schema = tool.parameters() as? InputSchema.Obj ?: return message
-    if (schema.properties.isEmpty()) return message
-    return "$message\n[Hint] ${formatParameterExampleHint(tool)}"
+    val hint = extractParameterHintIfApplicable(tool, message) ?: return message
+    return "$message\n[Hint] $hint"
 }
 
 /**
@@ -195,6 +320,7 @@ internal fun enrichArtifactJson(
     val artifact = root["artifact"] as? JsonObject ?: return element
     val url = (artifact["url"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
     val expiresAt = (artifact["expires_at"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        .ifEmpty { (artifact["expiresAt"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty() }
     if (url.isEmpty() && expiresAt.isEmpty()) return element
 
     val readableExpiry = if (expiresAt.isNotEmpty() && "expires_at_readable" !in artifact) {

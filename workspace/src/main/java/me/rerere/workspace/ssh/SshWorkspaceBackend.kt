@@ -213,20 +213,25 @@ class SshWorkspaceBackend(
     }
 
     // 远程登录 shell 不一定是 POSIX shell, 统一交给探测到的 shell 执行;
-    // 命令通过位置参数传入, eval "$2" 对命令文本只求值一次
+    // 命令通过位置参数传入, eval "$2" 对命令文本只求值一次;
+    // 同时配置工作区局部 PYTHONUSERBASE 与 PIP_BREAK_SYSTEM_PACKAGES=1，允许在 Debian/PEP 668 环境下免 sudo 安装依赖包
     private fun buildRemoteExecCommand(shell: String, workingDir: String, command: String): String =
         listOf(
             "env",
             "CI=true",
             "NO_COLOR=1",
             "PAGER=cat",
+            "PYTHONUSERBASE=$workspaceDir/.pyuser",
+            "PIP_BREAK_SYSTEM_PACKAGES=1",
+            "PIP_DISABLE_PIP_VERSION_CHECK=1",
             shell,
             "-l",
             "-c",
-            "cd -- \"\$1\" && eval \"\$2\"",
+            "PATH=\"\$3/.pyuser/bin:\$PATH\"; export PATH; cd -- \"\$1\" && eval \"\$2\"",
             "rikkahub",
             workingDir,
             command,
+            workspaceDir,
         ).joinToString(" ") { it.shellQuote() }
 
     private fun buildTrackedRemoteExecCommand(
@@ -239,14 +244,18 @@ class SshWorkspaceBackend(
         "CI=true",
         "NO_COLOR=1",
         "PAGER=cat",
+        "PYTHONUSERBASE=$workspaceDir/.pyuser",
+        "PIP_BREAK_SYSTEM_PACKAGES=1",
+        "PIP_DISABLE_PIP_VERSION_CHECK=1",
         shell,
         "-l",
         "-c",
-        "echo \"\$\$\" > \"\$3\"; trap 'rm -f \"\$3\"' EXIT; cd -- \"\$1\" && eval \"\$2\"",
+        "echo \"\$\$\" > \"\$3\"; trap 'rm -f \"\$3\"' EXIT; PATH=\"\$4/.pyuser/bin:\$PATH\"; export PATH; cd -- \"\$1\" && eval \"\$2\"",
         "rikkahub",
         workingDir,
         command,
         pidFile,
+        workspaceDir,
     ).joinToString(" ") { it.shellQuote() }
 
     // 递归终止记录的 shell PID 及其所有远端子进程（兼容 Linux / macOS / BusyBox）

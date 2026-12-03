@@ -19,12 +19,16 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import me.rerere.ai.core.ToolExecutionException
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.oauth.CustomTabsOAuthAuthorizationLauncher
 import me.rerere.oauth.OAuthHttpClient
 import me.rerere.oauth.OAuthLoopbackCallbackServer
 import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.data.ai.tools.detectStructuredToolError
+import me.rerere.rikkahub.data.ai.tools.parseToolErrorFromText
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.files.saveUploadFromBytes
@@ -122,17 +126,40 @@ class McpManager(
             sessionRegistry.callTool(serverId, toolName, args)
         } catch (e: CancellationException) {
             if (!currentCoroutineContext().isActive) throw e
-            return listOf(UIMessagePart.Text("Failed to execute MCP tool: ${e.message ?: e.javaClass.name}"))
+            throw ToolExecutionException(
+                message = "Failed to execute MCP tool '$toolName': ${e.message ?: e.javaClass.name}",
+                code = "timeout",
+                cause = e,
+            )
         } catch (e: McpClientUnavailableException) {
-            return listOf(UIMessagePart.Text("Failed to execute MCP tool: ${e.message ?: e.javaClass.name}"))
+            throw ToolExecutionException(
+                message = "Failed to execute MCP tool '$toolName': ${e.message ?: e.javaClass.name}",
+                code = "unavailable",
+                cause = e,
+            )
         }
-        return result.content.map { content ->
+        val parts = result.content.map { content ->
             when (content) {
                 is TextContent -> UIMessagePart.Text(content.text)
                 is ImageContent -> convertImageContentToFilePart(content)
                 else -> UIMessagePart.Text(JsonInstant.encodeToString(content))
             }
         }
+        val resolvedParts = if (parts.isEmpty() && result.structuredContent != null) {
+            listOf(UIMessagePart.Text(result.structuredContent.toString()))
+        } else {
+            parts
+        }
+        if (result.isError == true) {
+            val rawErrorText = resolvedParts
+                .filterIsInstance<UIMessagePart.Text>()
+                .joinToString("\n") { it.text }
+            throw buildMcpToolErrorException(
+                rawText = rawErrorText,
+                structuredContent = result.structuredContent,
+            )
+        }
+        return resolvedParts
     }
 
     suspend fun addClient(config: McpServerConfig) = sessionRegistry.addClient(config)
@@ -188,4 +215,19 @@ class McpManager(
         )
         return UIMessagePart.Image(url = filesManager.getFile(entity).toUri().toString())
     }
+}
+
+internal fun buildMcpToolErrorException(
+    rawText: String,
+    structuredContent: JsonElement? = null,
+): ToolExecutionException {
+    val fromStructured = structuredContent?.let(::detectStructuredToolError)
+    val parsed = fromStructured ?: parseToolErrorFromText(
+        rawText.ifBlank { structuredContent?.toString().orEmpty() }
+    )
+    return ToolExecutionException(
+        message = parsed.message,
+        code = parsed.code,
+        payload = parsed.data ?: structuredContent,
+    )
 }

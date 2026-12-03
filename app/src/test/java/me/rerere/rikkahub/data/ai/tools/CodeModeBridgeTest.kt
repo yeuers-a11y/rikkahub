@@ -7,6 +7,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
@@ -16,6 +17,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.mcp.buildMcpToolErrorException
 import me.rerere.workspace.HostShellRunner
 import me.rerere.workspace.WorkspaceShellContext
 import org.junit.Assert.assertEquals
@@ -31,6 +33,8 @@ import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.GZIPOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import kotlin.time.TimeSource
 
 class CodeModeBridgeTest {
@@ -432,4 +436,286 @@ class CodeModeBridgeTest {
                 server.stop(0)
             }
         }
+
+    @Test
+    fun `direct builtin tools and unified structured ToolError work in both python and javascript`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+        assumeTrue("node not installed", hasCommand("node"))
+
+        val allowedTools = mapOf(
+            "workspace_read_file" to Tool(
+                name = "workspace_read_file",
+                description = "Read workspace file",
+                parameters = {
+                    InputSchema.Obj(
+                        properties = buildJsonObject {
+                            put("path", buildJsonObject { put("type", "string") })
+                        },
+                        required = listOf("path"),
+                    )
+                },
+                execute = { args ->
+                    val path = args.jsonObject["path"]!!.jsonPrimitive.content
+                    listOf(UIMessagePart.Text("content-of:$path"))
+                },
+            ),
+            "get_time_info" to Tool(
+                name = "get_time_info",
+                description = "Current time",
+                execute = { listOf(UIMessagePart.Text("2026-12-03")) },
+            ),
+            "mcp__Finance__get_book" to Tool(
+                name = "mcp__Finance__get_book",
+                description = "Fetch finance book",
+                parameters = {
+                    InputSchema.Obj(
+                        properties = buildJsonObject {
+                            put("book_id", buildJsonObject { put("type", "string") })
+                        },
+                        required = listOf("book_id"),
+                    )
+                },
+                execute = { args ->
+                    when (val id = args.jsonObject["book_id"]?.jsonPrimitive?.content) {
+                        "ok" -> listOf(UIMessagePart.Text("""{"ok":true,"error":null,"id":"ok","name":"测试账套"}"""))
+                        "forbidden" -> listOf(
+                            UIMessagePart.Text(
+                                """{"caliber":"error","notes":["没有该账套的访问权限"],"error":{"code":"forbidden","message":"没有该账套的访问权限"},"artifact":null}"""
+                            )
+                        )
+                        "server_validation" -> throw buildMcpToolErrorException("入参校验未通过：book_id：缺少必填字段")
+                        else -> listOf(UIMessagePart.Text("""{"id":"$id"}"""))
+                    }
+                },
+            ),
+        )
+
+        val pyResult = CodeModeBridge.execute(
+            code = """
+                direct_read = workspace_read_file(path="a.txt")
+                dict_read = workspace_read_file({"path": "b.txt"})
+                direct_time = get_time_info()
+                ok_book = call_tool("mcp__Finance__get_book", book_id="ok")
+
+                forbidden_info = None
+                try:
+                    mcp.Finance.get_book(book_id="forbidden")
+                except ToolError as e:
+                    forbidden_info = {
+                        "code": e.code,
+                        "message": e.message,
+                        "caliber": e.data.get("caliber") if isinstance(e.data, dict) else None,
+                        "dictCode": e.to_dict()["error"]["code"],
+                    }
+
+                validation_info = None
+                try:
+                    mcp.Finance.get_book(book_id="server_validation")
+                except ToolError as e:
+                    validation_info = {
+                        "code": e.code,
+                        "hasHint": bool(e.hint and "Minimal example arguments" in e.hint),
+                    }
+
+                batch = call_tools_parallel([
+                    ("mcp__Finance__get_book", {"book_id": "ok"}),
+                    ("mcp__Finance__get_book", {"book_id": "forbidden"}),
+                    ("mcp__Finance__get_book", {}),
+                ], return_errors=True)
+
+                {
+                    "directRead": direct_read,
+                    "dictRead": dict_read,
+                    "directTime": direct_time,
+                    "okName": ok_book["name"],
+                    "forbidden": forbidden_info,
+                    "validation": validation_info,
+                    "batchOk": batch[0]["id"],
+                    "batchForbiddenCode": batch[1]["error"]["code"],
+                    "batchMissingCode": batch[2]["error"]["code"],
+                }
+            """.trimIndent(),
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+            timeoutMillis = 15_000L,
+            allowedTools = allowedTools,
+            workspaceDir = tempFolder.root.absolutePath,
+            startProcess = ::startHostProcess,
+        )
+
+        assertTrue("Python failed: ${pyResult.error}", pyResult.ok)
+        val pyObj = pyResult.result.jsonObject
+        assertEquals("content-of:a.txt", pyObj["directRead"]!!.jsonPrimitive.content)
+        assertEquals("content-of:b.txt", pyObj["dictRead"]!!.jsonPrimitive.content)
+        assertEquals("2026-12-03", pyObj["directTime"]!!.jsonPrimitive.content)
+        assertEquals("测试账套", pyObj["okName"]!!.jsonPrimitive.content)
+        val forbidden = pyObj["forbidden"]!!.jsonObject
+        assertEquals("forbidden", forbidden["code"]!!.jsonPrimitive.content)
+        assertEquals("没有该账套的访问权限", forbidden["message"]!!.jsonPrimitive.content)
+        assertEquals("error", forbidden["caliber"]!!.jsonPrimitive.content)
+        assertEquals("forbidden", forbidden["dictCode"]!!.jsonPrimitive.content)
+        val validation = pyObj["validation"]!!.jsonObject
+        assertEquals("invalid_arguments", validation["code"]!!.jsonPrimitive.content)
+        assertTrue(validation["hasHint"]!!.jsonPrimitive.boolean)
+        assertEquals("ok", pyObj["batchOk"]!!.jsonPrimitive.content)
+        assertEquals("forbidden", pyObj["batchForbiddenCode"]!!.jsonPrimitive.content)
+        assertEquals("invalid_arguments", pyObj["batchMissingCode"]!!.jsonPrimitive.content)
+        assertTrue(
+            "Expected failed traces for forbidden/validation calls",
+            pyResult.toolCalls.count { !it.ok } >= 4,
+        )
+
+        val jsResult = CodeModeBridge.execute(
+            code = """
+                const directRead = await workspace_read_file({ path: "js.txt" });
+                const directTime = await get_time_info();
+                let forbidden = null;
+                try {
+                  await mcp.Finance.get_book({ book_id: "forbidden" });
+                } catch (e) {
+                  forbidden = {
+                    isToolError: e instanceof ToolError,
+                    code: e.code,
+                    message: e.rawMessage,
+                    caliber: e.data && e.data.caliber,
+                    jsonCode: e.toJSON().error.code,
+                  };
+                }
+                return { directRead, directTime, forbidden };
+            """.trimIndent(),
+            language = CodeModeLanguage.JAVASCRIPT,
+            cwd = "",
+            timeoutMillis = 15_000L,
+            allowedTools = allowedTools,
+            workspaceDir = tempFolder.root.absolutePath,
+            startProcess = ::startHostProcess,
+        )
+
+        assertTrue("JS failed: ${jsResult.error}", jsResult.ok)
+        val jsObj = jsResult.result.jsonObject
+        assertEquals("content-of:js.txt", jsObj["directRead"]!!.jsonPrimitive.content)
+        assertEquals("2026-12-03", jsObj["directTime"]!!.jsonPrimitive.content)
+        val jsForbidden = jsObj["forbidden"]!!.jsonObject
+        assertTrue(jsForbidden["isToolError"]!!.jsonPrimitive.boolean)
+        assertEquals("forbidden", jsForbidden["code"]!!.jsonPrimitive.content)
+        assertEquals("error", jsForbidden["caliber"]!!.jsonPrimitive.content)
+        assertEquals("forbidden", jsForbidden["jsonCode"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `python load_artifact raises ToolError with http_error on non-2xx`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/missing.json") { exchange ->
+            val body = "not found".toByteArray(Charsets.UTF_8)
+            exchange.sendResponseHeaders(404, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.start()
+        val url = "http://127.0.0.1:${server.address.port}/missing.json"
+        try {
+            val res = CodeModeBridge.execute(
+                code = """
+                    info = None
+                    try:
+                        load_artifact("$url")
+                    except ToolError as e:
+                        info = {"code": e.code, "has404": "404" in e.message}
+                    info
+                """.trimIndent(),
+                language = CodeModeLanguage.PYTHON,
+                cwd = "",
+                timeoutMillis = 10_000L,
+                allowedTools = emptyMap(),
+                startProcess = ::startHostProcess,
+            )
+            assertTrue("Python failed: ${res.error}", res.ok)
+            assertEquals("http_error", res.result.jsonObject["code"]!!.jsonPrimitive.content)
+            assertTrue(res.result.jsonObject["has404"]!!.jsonPrimitive.boolean)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `python pip_install installs local wheel into workspace pyuser and persists across runs`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+        val hasPip = runCatching {
+            ProcessBuilder("python3", "-m", "pip", "--version").start().waitFor() == 0
+        }.getOrDefault(false)
+        assumeTrue("python3 -m pip not available", hasPip)
+
+        val whlFile = File(tempFolder.root, "rikka_demo_pkg-1.0.0-py3-none-any.whl")
+        ZipOutputStream(whlFile.outputStream()).use { zos ->
+            fun addEntry(name: String, content: String) {
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(content.toByteArray(Charsets.UTF_8))
+                zos.closeEntry()
+            }
+            addEntry("rikka_demo_pkg/__init__.py", "def answer():\n    return 42\n")
+            addEntry(
+                "rikka_demo_pkg-1.0.0.dist-info/METADATA",
+                "Metadata-Version: 2.1\nName: rikka-demo-pkg\nVersion: 1.0.0\n",
+            )
+            addEntry(
+                "rikka_demo_pkg-1.0.0.dist-info/WHEEL",
+                "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+            )
+            addEntry("rikka_demo_pkg-1.0.0.dist-info/RECORD", "")
+        }
+
+        val workspacePath = tempFolder.root.absolutePath
+        val firstRun = CodeModeBridge.execute(
+            code = """
+                res = pip_install(${whlFile.absolutePath.replace(
+                "\\",
+                "\\\\"
+            ).let { "\"$it\"" }}, extra_args=["--no-index", "--no-deps"])
+                import rikka_demo_pkg
+                {"installed": res["ok"], "answer": rikka_demo_pkg.answer()}
+            """.trimIndent(),
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+            timeoutMillis = 20_000L,
+            allowedTools = emptyMap(),
+            workspaceDir = workspacePath,
+            startProcess = ::startHostProcess,
+        )
+        assertTrue("First run failed: ${firstRun.error}\nstderr=${firstRun.stderr}", firstRun.ok)
+        assertTrue(firstRun.result.jsonObject["installed"]!!.jsonPrimitive.boolean)
+        assertEquals(42, firstRun.result.jsonObject["answer"]!!.jsonPrimitive.int)
+
+        // 第二次独立 code_execute 无需重新安装即可直接 import
+        val secondRun = CodeModeBridge.execute(
+            code = """
+                import rikka_demo_pkg
+                {"answer": rikka_demo_pkg.answer()}
+            """.trimIndent(),
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+            timeoutMillis = 10_000L,
+            allowedTools = emptyMap(),
+            workspaceDir = workspacePath,
+            startProcess = ::startHostProcess,
+        )
+        assertTrue("Second run failed: ${secondRun.error}\nstderr=${secondRun.stderr}", secondRun.ok)
+        assertEquals(42, secondRun.result.jsonObject["answer"]!!.jsonPrimitive.int)
+    }
+
+    @Test
+    fun `buildMcpToolErrorException parses structured json and plain text validation errors`() {
+        val forbidden = buildMcpToolErrorException(
+            """{"caliber":"error","error":{"code":"forbidden","message":"没有该账套的访问权限"}}"""
+        )
+        assertEquals("forbidden", forbidden.code)
+        assertEquals("没有该账套的访问权限", forbidden.message)
+        assertTrue(forbidden.payload != null)
+
+        val paramErr = buildMcpToolErrorException("入参校验未通过：book_id：缺少必填字段")
+        assertEquals("invalid_arguments", paramErr.code)
+        assertEquals("入参校验未通过：book_id：缺少必填字段", paramErr.message)
+        val asThrowable: Throwable = paramErr
+        assertTrue(asThrowable is IllegalStateException)
+    }
 }

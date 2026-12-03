@@ -18,6 +18,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -27,6 +28,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.Tool
+import me.rerere.ai.core.ToolExecutionException
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.workspace.WorkspaceProcess
@@ -125,10 +127,14 @@ internal object CodeModeBridge {
         timeoutMillis: Long,
         allowedTools: Map<String, Tool>,
         maxToolCalls: Int = MAX_TOOL_CALLS_PER_RUN,
+        workspaceDir: String? = null,
         startProcess: suspend (command: String, cwd: String) -> WorkspaceProcess,
     ): CodeModeExecutionResult {
-        val launchCommand = buildLaunchCommand(language)
+        val launchCommand = buildLaunchCommand(language, workspaceDir = workspaceDir)
         val process = startProcess(launchCommand, cwd)
+        val builtinToolNames = allowedTools.keys
+            .filterNot { it.startsWith("mcp__") }
+            .sorted()
 
         val closed = AtomicBoolean(false)
         fun forceClose() {
@@ -208,6 +214,11 @@ internal object CodeModeBridge {
                             put("type", "init")
                             put("code", code)
                             put("maxStdoutChars", MAX_STDOUT_CHARS)
+                            if (builtinToolNames.isNotEmpty()) {
+                                put("builtinTools", buildJsonArray {
+                                    builtinToolNames.forEach { add(JsonPrimitive(it)) }
+                                })
+                            }
                         })
                     }
 
@@ -357,14 +368,14 @@ internal object CodeModeBridge {
         if (count > maxToolCalls) {
             val msg = "Tool call limit exceeded (max $maxToolCalls tool calls per code_execute run)."
             traces += CodeModeToolTrace(name = toolName, durationMs = 0L, ok = false, error = msg)
-            return rpcError(reqId, msg)
+            return rpcError(reqId, code = "limit_exceeded", message = msg, tool = toolName)
         }
 
         val tool = resolveAllowedTool(toolName, allowedTools)
         if (tool == null) {
             val msg = "Tool '$toolName' is not available inside $CODE_EXECUTE_TOOL_NAME."
             traces += CodeModeToolTrace(name = toolName, durationMs = 0L, ok = false, error = msg)
-            return rpcError(reqId, msg)
+            return rpcError(reqId, code = "tool_not_found", message = msg, tool = toolName)
         }
 
         // 审批红线：任何需要用户确认的工具都不能在脚本内静默绕过
@@ -374,14 +385,21 @@ internal object CodeModeBridge {
                 "Tool '${tool.name}' requires user approval and cannot be called inside $CODE_EXECUTE_TOOL_NAME. " +
                     "Invoke it directly (or via $CALL_TOOL_NAME) so the user can approve it."
             traces += CodeModeToolTrace(name = tool.name, durationMs = 0L, ok = false, error = msg)
-            return rpcError(reqId, msg)
+            return rpcError(reqId, code = "approval_required", message = msg, tool = tool.name)
         }
 
         val missingRequired = findMissingRequiredParameters(tool.parameters(), args)
         if (missingRequired.isNotEmpty()) {
-            val msg = formatParameterExampleHint(tool, missingRequired)
-            traces += CodeModeToolTrace(name = tool.name, durationMs = 0L, ok = false, error = msg)
-            return rpcError(reqId, msg)
+            val hint = formatParameterExampleHint(tool, missingRequired)
+            val msg = "Missing required parameter(s) for '${tool.name}': ${missingRequired.joinToString(", ")}."
+            traces += CodeModeToolTrace(name = tool.name, durationMs = 0L, ok = false, error = hint)
+            return rpcError(
+                reqId = reqId,
+                code = "invalid_arguments",
+                message = msg,
+                hint = hint,
+                tool = tool.name,
+            )
         }
 
         val mark = TimeSource.Monotonic.markNow()
@@ -394,16 +412,33 @@ internal object CodeModeBridge {
                 extraParts.addAll(nonTextParts)
             }
             val rawText = textParts.joinToString("\n") { it.text }
+            // 若工具返回的是合法的 JSON 对象/数组，直接以结构化 JSON 传给脚本便于过滤与遍历
+            val rawParsedJson = if (rawText.length <= MAX_SINGLE_TOOL_TEXT_CHARS) {
+                tryParseStructuredJson(rawText)
+            } else {
+                null
+            }
+            // 统一识别工具返回体中的业务错误形态（如 {"caliber":"error","error":{"code":"forbidden",...}} 或 {"ok":false,...}）
+            val structuredErr = rawParsedJson?.let(::detectStructuredToolError)
+            if (structuredErr != null) {
+                val hint = structuredErr.hint ?: extractParameterHintIfApplicable(tool, structuredErr.message)
+                val traceMsg = formatTraceError(structuredErr.code, structuredErr.message, hint)
+                traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = traceMsg)
+                return rpcError(
+                    reqId = reqId,
+                    code = structuredErr.code,
+                    message = structuredErr.message,
+                    hint = hint,
+                    data = structuredErr.data,
+                    tool = tool.name,
+                )
+            }
+
+            val parsedJson = rawParsedJson?.let { enrichArtifactJson(it, codeModeEnabled = true) }
             val truncatedText = if (rawText.length > MAX_SINGLE_TOOL_TEXT_CHARS) {
                 rawText.take(MAX_SINGLE_TOOL_TEXT_CHARS) + "\n[Truncated at $MAX_SINGLE_TOOL_TEXT_CHARS chars]"
             } else {
                 appendParameterHintIfApplicable(tool, rawText)
-            }
-            // 若工具返回的是合法的 JSON 对象/数组，直接以结构化 JSON 传给脚本便于过滤与遍历
-            val parsedJson = if (rawText.length <= MAX_SINGLE_TOOL_TEXT_CHARS) {
-                tryParseStructuredJson(rawText)?.let { enrichArtifactJson(it, codeModeEnabled = true) }
-            } else {
-                null
             }
             traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = true)
             buildJsonObject {
@@ -419,18 +454,52 @@ internal object CodeModeBridge {
                     put("attachedParts", nonTextParts.size)
                 }
             }
+        } catch (e: ToolExecutionException) {
+            val elapsedMs = mark.elapsedNow().inWholeMilliseconds
+            val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution failed"
+            val payloadHint = e.payload?.let(::detectStructuredToolError)?.hint
+            val hint = payloadHint ?: extractParameterHintIfApplicable(tool, rawMsg)
+            val resolvedCode = if (e.code == "tool_error" && isParameterValidationError(rawMsg)) {
+                "invalid_arguments"
+            } else {
+                e.code
+            }
+            val traceMsg = formatTraceError(resolvedCode, rawMsg, hint)
+            traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = traceMsg)
+            rpcError(
+                reqId = reqId,
+                code = resolvedCode,
+                message = rawMsg,
+                hint = hint,
+                data = e.payload,
+                tool = tool.name,
+            )
         } catch (e: CancellationException) {
             if (!currentCoroutineContext().isActive) throw e
             val elapsedMs = mark.elapsedNow().inWholeMilliseconds
-            val msg = appendParameterHintIfApplicable(tool, e.message ?: "Tool execution cancelled or timed out")
-            traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = msg)
-            rpcError(reqId, msg)
+            val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution cancelled or timed out"
+            val hint = extractParameterHintIfApplicable(tool, rawMsg)
+            val traceMsg = formatTraceError("timeout", rawMsg, hint)
+            traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = traceMsg)
+            rpcError(reqId = reqId, code = "timeout", message = rawMsg, hint = hint, tool = tool.name)
         } catch (e: Throwable) {
             val elapsedMs = mark.elapsedNow().inWholeMilliseconds
             val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
-            val msg = appendParameterHintIfApplicable(tool, rawMsg)
-            traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = msg)
-            rpcError(reqId, msg)
+            val hint = extractParameterHintIfApplicable(tool, rawMsg)
+            val code = if (isParameterValidationError(rawMsg)) "invalid_arguments" else "tool_error"
+            val traceMsg = formatTraceError(code, rawMsg, hint)
+            traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = traceMsg)
+            rpcError(reqId = reqId, code = code, message = rawMsg, hint = hint, tool = tool.name)
+        }
+    }
+
+    private fun formatTraceError(code: String, message: String, hint: String?): String = buildString {
+        if (code.isNotBlank() && code != "tool_error") {
+            append('[').append(code).append("] ")
+        }
+        append(message)
+        if (!hint.isNullOrBlank() && hint !in message) {
+            append("\n[Hint] ").append(hint)
         }
     }
 
@@ -460,22 +529,64 @@ internal object CodeModeBridge {
         return if (parsed is JsonObject || parsed is JsonArray) parsed else null
     }
 
-    private fun rpcError(reqId: Int, message: String): JsonObject = buildJsonObject {
+    private fun rpcError(
+        reqId: Int,
+        code: String,
+        message: String,
+        hint: String? = null,
+        data: JsonElement? = null,
+        tool: String? = null,
+    ): JsonObject = buildJsonObject {
         put("type", "response")
         put("id", reqId)
         put("ok", false)
-        put("error", message)
+        val display = if (!hint.isNullOrBlank() && hint !in message) {
+            "$message\n[Hint] $hint"
+        } else {
+            message
+        }
+        put("error", display)
+        put("errorCode", code)
+        put("errorMessage", message)
+        if (!hint.isNullOrBlank()) put("hint", hint)
+        if (data != null) put("data", data)
+        if (!tool.isNullOrBlank()) put("tool", tool)
     }
 
-    internal fun buildLaunchCommand(language: CodeModeLanguage): String = when (language) {
-        CodeModeLanguage.PYTHON -> """
-            command -v python3 >/dev/null 2>&1 || { echo "python3 is not installed in this workspace" >&2; exit 127; }
+    internal fun buildLaunchCommand(
+        language: CodeModeLanguage,
+        workspaceDir: String? = null,
+    ): String = when (language) {
+        CodeModeLanguage.PYTHON -> {
+            val wsExpr = workspaceDir?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }?.shellSingleQuote()
+                ?: "\"${'$'}PWD\""
+            """
+            _ws=$wsExpr
+            _py=""
+            for _cand in "${'$'}{VIRTUAL_ENV:+${'$'}VIRTUAL_ENV/bin/python}" ".venv/bin/python" "venv/bin/python" "${'$'}_ws/.venv/bin/python" "${'$'}_ws/venv/bin/python"; do
+                if [ -n "${'$'}_cand" ] && [ -x "${'$'}_cand" ]; then
+                    _py="${'$'}_cand"
+                    break
+                fi
+            done
+            if [ -z "${'$'}_py" ]; then
+                _py=${'$'}(command -v python3 2>/dev/null || true)
+            fi
+            [ -n "${'$'}_py" ] || { echo "python3 is not installed in this workspace" >&2; exit 127; }
+            export PYTHONUSERBASE="${'$'}{PYTHONUSERBASE:-${'$'}_ws/.pyuser}"
+            export PIP_BREAK_SYSTEM_PACKAGES=1
+            export PIP_DISABLE_PIP_VERSION_CHECK=1
+            if [ -d "${'$'}PYTHONUSERBASE/bin" ]; then
+                PATH="${'$'}PYTHONUSERBASE/bin:${'$'}PATH"
+                export PATH
+            fi
             _tmp="${'$'}{TMPDIR:-/tmp}"
             _out=${'$'}(mktemp "${'$'}{_tmp%/}/rikkahub-code.XXXXXX") || exit 1
             trap 'rm -f "${'$'}_out"' EXIT
             exec 3>&1 4<&0
-            RIKKAHUB_CODE_OUT="${'$'}_out" python3 -u -c ${PYTHON_BOOTSTRAP.shellSingleQuote()} 0</dev/null 1>"${'$'}_out"
-        """.trimIndent()
+            RIKKAHUB_CODE_OUT="${'$'}_out" "${'$'}_py" -u -c ${PYTHON_BOOTSTRAP.shellSingleQuote()} 0</dev/null 1>"${'$'}_out"
+            """.trimIndent()
+        }
 
         CodeModeLanguage.JAVASCRIPT -> """
             command -v node >/dev/null 2>&1 || { echo "node is not installed in this workspace" >&2; exit 127; }
@@ -490,7 +601,7 @@ internal object CodeModeBridge {
     private fun String.shellSingleQuote(): String = "'" + replace("'", "'\\''") + "'"
 
     private const val PYTHON_BOOTSTRAP = """
-import ast, concurrent.futures, datetime, gzip, json, math, os, sys, threading, traceback, urllib.parse, urllib.request, zlib
+import ast, builtins, concurrent.futures, datetime, gzip, importlib, importlib.util, json, keyword, math, os, shutil, site, subprocess, sys, threading, traceback, urllib.error, urllib.parse, urllib.request, zlib
 
 PREFIX = "$RPC_FRAME_PREFIX"
 _rpc_out = os.fdopen(3, "w", encoding="utf-8", buffering=1)
@@ -506,7 +617,26 @@ if _out_path and os.path.exists(_out_path):
         pass
 
 class ToolError(RuntimeError):
-    pass
+    def __init__(self, message, code="tool_error", hint=None, data=None, tool=None):
+        self.code = str(code or "tool_error")
+        self.message = str(message or "Tool call failed")
+        self.hint = str(hint) if hint else None
+        self.data = data
+        self.tool = str(tool) if tool else None
+        display = self.message
+        if self.hint and self.hint not in display:
+            display = f"{display}\n[Hint] {self.hint}"
+        super().__init__(display)
+
+    def to_dict(self):
+        err = {"code": self.code, "message": self.message}
+        if self.hint:
+            err["hint"] = self.hint
+        if self.tool:
+            err["tool"] = self.tool
+        if self.data is not None:
+            err["data"] = self.data
+        return {"error": err}
 
 _write_lock = threading.Lock()
 _state_lock = threading.Lock()
@@ -565,51 +695,76 @@ def _reader_loop():
         if not done_already:
             os._exit(137)
 
-def call_tool(name, args=None):
+def call_tool(name, args=None, **kwargs):
     global _next_id
     if args is None:
-        args = {}
-    if not isinstance(args, dict):
+        payload = {}
+    elif isinstance(args, dict):
+        payload = dict(args)
+    else:
         raise TypeError("call_tool args must be a dict")
+    if kwargs:
+        payload.update(kwargs)
     ev = threading.Event()
     slot = [ev, None]
     with _state_lock:
         if _closed:
-            raise ToolError("Host RPC channel closed")
+            raise ToolError("Host RPC channel closed", code="rpc_closed", tool=str(name))
         req_id = _next_id
         _next_id += 1
         _pending[req_id] = slot
-    _send({"type": "call", "id": req_id, "name": str(name), "args": args})
+    _send({"type": "call", "id": req_id, "name": str(name), "args": payload})
     ev.wait()
-    resp = slot[1] or {"ok": False, "error": "No response from host"}
+    resp = slot[1] or {"ok": False, "error": "No response from host", "errorCode": "rpc_closed"}
     if not resp.get("ok"):
-        raise ToolError(resp.get("error") or "Tool call failed")
+        raise ToolError(
+            message=resp.get("errorMessage") or resp.get("error") or "Tool call failed",
+            code=resp.get("errorCode") or "tool_error",
+            hint=resp.get("hint"),
+            data=resp.get("data"),
+            tool=resp.get("tool") or str(name),
+        )
     if "json" in resp:
         return resp["json"]
     return resp.get("text", "")
 
-def call_tools_parallel(calls, max_workers=8):
+def call_tools_parallel(calls, max_workers=8, return_errors=False):
     items = list(calls)
     if not items:
         return []
     def _run(item):
-        if isinstance(item, dict):
-            return call_tool(item["name"], item.get("args") or item.get("arguments") or {})
-        name, args = item
-        return call_tool(name, args)
+        try:
+            if isinstance(item, dict):
+                return call_tool(item["name"], item.get("args") or item.get("arguments") or {})
+            if isinstance(item, (list, tuple)):
+                if len(item) == 1:
+                    return call_tool(item[0], {})
+                name, args = item
+                return call_tool(name, args)
+            raise TypeError("Each call item must be (name, args_dict) or {'name': ..., 'args': ...}")
+        except ToolError as e:
+            if return_errors:
+                return e.to_dict()
+            raise
     workers = max(1, min(int(max_workers), len(items), 16))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         return list(ex.map(_run, items))
+
+def _make_tool_fn(tool_name):
+    def _invoke(_args=None, **kwargs):
+        if _args is not None and not isinstance(_args, dict):
+            raise TypeError(f"{tool_name} positional args must be a dict")
+        payload = dict(_args) if isinstance(_args, dict) else {}
+        payload.update(kwargs)
+        return call_tool(tool_name, payload)
+    _invoke.__name__ = str(tool_name)
+    return _invoke
 
 class _McpServerProxy:
     def __init__(self, server):
         self._server = server
     def __getattr__(self, tool_name):
-        def _invoke(_args=None, **kwargs):
-            payload = dict(_args) if isinstance(_args, dict) else {}
-            payload.update(kwargs)
-            return call_tool(f"mcp__{self._server}__{tool_name}", payload)
-        return _invoke
+        return _make_tool_fn(f"mcp__{self._server}__{tool_name}")
 
 class _McpRootProxy:
     def __getattr__(self, server):
@@ -617,11 +772,87 @@ class _McpRootProxy:
 
 class _ToolsProxy:
     def __getattr__(self, tool_name):
-        def _invoke(_args=None, **kwargs):
-            payload = dict(_args) if isinstance(_args, dict) else {}
-            payload.update(kwargs)
-            return call_tool(tool_name, payload)
-        return _invoke
+        return _make_tool_fn(tool_name)
+
+def pip_install(*packages, upgrade=False, extra_args=None):
+    pkgs = []
+    for p in packages:
+        if isinstance(p, (list, tuple)):
+            pkgs.extend(str(x).strip() for x in p if str(x).strip())
+        elif p is not None and str(p).strip():
+            pkgs.append(str(p).strip())
+    if not pkgs:
+        raise ValueError("pip_install requires at least one package name")
+
+    in_venv = (
+        getattr(sys, "base_prefix", sys.prefix) != sys.prefix
+        or hasattr(sys, "real_prefix")
+        or bool(os.environ.get("VIRTUAL_ENV"))
+    )
+    user_base = os.environ.get("PYTHONUSERBASE") or os.path.abspath(".pyuser")
+    proc_env = dict(os.environ)
+    proc_env["PIP_BREAK_SYSTEM_PACKAGES"] = "1"
+    proc_env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    if not in_venv:
+        proc_env["PYTHONUSERBASE"] = user_base
+
+    if importlib.util.find_spec("pip") is not None:
+        base_cmd = [sys.executable, "-m", "pip", "install"]
+    elif shutil.which("pip3"):
+        base_cmd = [shutil.which("pip3"), "install"]
+    elif shutil.which("pip"):
+        base_cmd = [shutil.which("pip"), "install"]
+    else:
+        raise ToolError("pip is not available in this workspace Python environment", code="pip_unavailable")
+
+    cmd = list(base_cmd)
+    used_target = None
+    if not in_venv:
+        if getattr(site, "ENABLE_USER_SITE", False):
+            cmd.append("--user")
+        else:
+            used_target = os.path.join(user_base, "site-packages")
+            os.makedirs(used_target, exist_ok=True)
+            cmd.extend(["--target", used_target])
+    if upgrade:
+        cmd.append("--upgrade")
+    if extra_args:
+        cmd.extend(str(a) for a in extra_args)
+    cmd.extend(pkgs)
+
+    proc = subprocess.run(cmd, env=proc_env, capture_output=True, text=True)
+    if proc.returncode != 0:
+        err_text = (proc.stderr or proc.stdout or f"pip exited with code {proc.returncode}").strip()
+        if len(err_text) > 4000:
+            err_text = err_text[-4000:]
+        raise ToolError(
+            f"pip_install({', '.join(pkgs)}) failed (exit {proc.returncode}): {err_text}",
+            code="pip_install_failed",
+        )
+
+    added_dirs = []
+    if used_target:
+        site.addsitedir(used_target)
+        if used_target not in sys.path:
+            sys.path.insert(0, used_target)
+        added_dirs.append(used_target)
+    elif not in_venv:
+        os.environ["PYTHONUSERBASE"] = user_base
+        site.USER_BASE = user_base
+        site.USER_SITE = None
+        user_site = site.getusersitepackages()
+        if user_site and os.path.isdir(user_site):
+            site.addsitedir(user_site)
+            if user_site not in sys.path:
+                sys.path.insert(0, user_site)
+            added_dirs.append(user_site)
+        user_bin = os.path.join(user_base, "bin")
+        if os.path.isdir(user_bin):
+            cur_path = os.environ.get("PATH", "")
+            if user_bin not in cur_path.split(os.pathsep):
+                os.environ["PATH"] = user_bin + os.pathsep + cur_path if cur_path else user_bin
+    importlib.invalidate_caches()
+    return {"ok": True, "packages": pkgs, "site_packages": added_dirs}
 
 def _parse_iso_expiry(raw):
     if not raw or not isinstance(raw, str):
@@ -666,7 +897,10 @@ def load_artifact(source, headers=None, timeout=30, as_text=False):
         now = datetime.datetime.now(datetime.timezone.utc)
         if now >= expiry_dt.astimezone(datetime.timezone.utc):
             local_str = expiry_dt.astimezone().strftime("%Y-%m-%d %H:%M")
-            raise ToolError(f"Artifact expired at {local_str} ({expires_at}); re-run the source tool to obtain a fresh link.")
+            raise ToolError(
+                f"Artifact expired at {local_str} ({expires_at}); re-run the source tool to obtain a fresh link.",
+                code="artifact_expired",
+            )
 
     req_headers = {"Accept-Encoding": "gzip, deflate", "User-Agent": "RikkaHub-CodeMode/1.0"}
     if isinstance(headers, dict):
@@ -674,10 +908,20 @@ def load_artifact(source, headers=None, timeout=30, as_text=False):
             req_headers[str(k)] = str(v)
 
     req = urllib.request.Request(url, headers=req_headers, method="GET")
-    with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
-        raw_bytes = resp.read()
-        encoding = (resp.headers.get("Content-Encoding") or "").lower()
-        content_type = (resp.headers.get("Content-Type") or "").lower()
+    try:
+        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+            raw_bytes = resp.read()
+            encoding = (resp.headers.get("Content-Encoding") or "").lower()
+            content_type = (resp.headers.get("Content-Type") or "").lower()
+    except urllib.error.HTTPError as e:
+        body = ""
+        try:
+            body = e.read(500).decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        raise ToolError(f"load_artifact HTTP {e.code}: {body or e.reason}", code="http_error")
+    except urllib.error.URLError as e:
+        raise ToolError(f"load_artifact network error: {e.reason}", code="network_error")
     if "gzip" in encoding:
         raw_bytes = gzip.decompress(raw_bytes)
     elif "deflate" in encoding:
@@ -738,10 +982,22 @@ env = {
     "call_tools_parallel": call_tools_parallel,
     "load_artifact": load_artifact,
     "loadArtifact": load_artifact,
+    "pip_install": pip_install,
     "mcp": _McpRootProxy(),
     "tools": _ToolsProxy(),
     "ToolError": ToolError,
 }
+
+# 将非交互内置工具直接注入脚本顶层命名空间（与 tools.<name> / call_tool("<name>", ...) 等价）
+for _tname in (init_msg.get("builtinTools") or []):
+    if (
+        isinstance(_tname, str)
+        and _tname.isidentifier()
+        and not keyword.iskeyword(_tname)
+        and _tname not in env
+        and not hasattr(builtins, _tname)
+    ):
+        env[_tname] = _make_tool_fn(_tname)
 
 try:
     tree = ast.parse(code, "<code_mode>", "exec")
@@ -786,9 +1042,24 @@ if (outPath && fs.existsSync(outPath)) {
 }
 
 class ToolError extends Error {
-  constructor(message) {
-    super(message);
+  constructor(message, options = {}) {
+    const baseMsg = String(message || "Tool call failed");
+    const hint = options && options.hint ? String(options.hint) : null;
+    const display = hint && !baseMsg.includes(hint) ? baseMsg + "\n[Hint] " + hint : baseMsg;
+    super(display);
     this.name = "ToolError";
+    this.code = String((options && options.code) || "tool_error");
+    this.rawMessage = baseMsg;
+    this.hint = hint;
+    this.data = options && Object.prototype.hasOwnProperty.call(options, "data") ? options.data : null;
+    this.tool = options && options.tool ? String(options.tool) : null;
+  }
+  toJSON() {
+    const err = { code: this.code, message: this.rawMessage };
+    if (this.hint) err.hint = this.hint;
+    if (this.tool) err.tool = this.tool;
+    if (this.data !== null) err.data = this.data;
+    return { error: err };
   }
 }
 
@@ -914,7 +1185,7 @@ function fetchHttpBuffer(rawUrl, headers, timeoutMs, redirectsLeft) {
         res.on("end", () => {
           const buf = Buffer.concat(chunks);
           if (status < 200 || status >= 300) {
-            reject(new ToolError("loadArtifact HTTP " + status + ": " + buf.toString("utf8", 0, 500)));
+            reject(new ToolError("loadArtifact HTTP " + status + ": " + buf.toString("utf8", 0, 500), { code: "http_error" }));
             return;
           }
           resolve({
@@ -951,7 +1222,8 @@ async function loadArtifact(source, options = {}) {
     const exp = new Date(expiresAt);
     if (!Number.isNaN(exp.getTime()) && Date.now() >= exp.getTime()) {
       throw new ToolError(
-        "Artifact expired at " + formatLocalExpiry(exp) + " (" + expiresAt + "); re-run the source tool to obtain a fresh link."
+        "Artifact expired at " + formatLocalExpiry(exp) + " (" + expiresAt + "); re-run the source tool to obtain a fresh link.",
+        { code: "artifact_expired" }
       );
     }
   }
@@ -983,7 +1255,7 @@ async function loadArtifact(source, options = {}) {
 
 rl.on("close", () => {
   for (const [, p] of pending) {
-    p.reject(new ToolError("Host RPC channel closed"));
+    p.reject(new ToolError("Host RPC channel closed", { code: "rpc_closed" }));
   }
   pending.clear();
   if (!finished) {
@@ -992,6 +1264,12 @@ rl.on("close", () => {
 });
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const JS_RESERVED = new Set([
+  "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete",
+  "do", "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "import",
+  "in", "instanceof", "let", "new", "null", "return", "static", "super", "switch", "this", "throw",
+  "true", "try", "typeof", "var", "void", "while", "with", "yield", "arguments", "eval",
+]);
 
 rl.on("line", async (line) => {
   const trimmed = line.trim();
@@ -1006,8 +1284,25 @@ rl.on("line", async (line) => {
     initialized = true;
     const maxStdout = Number(msg.maxStdoutChars || 65536);
     try {
-      const fn = new AsyncFunction("callTool", "call_tool", "loadArtifact", "load_artifact", "mcp", "tools", "ToolError", msg.code || "");
-      const ret = await fn(callTool, callTool, loadArtifact, loadArtifact, mcp, tools, ToolError);
+      const argNames = ["callTool", "call_tool", "loadArtifact", "load_artifact", "mcp", "tools", "ToolError"];
+      const argValues = [callTool, callTool, loadArtifact, loadArtifact, mcp, tools, ToolError];
+      const usedNames = new Set(argNames);
+      if (Array.isArray(msg.builtinTools)) {
+        for (const name of msg.builtinTools) {
+          if (
+            typeof name === "string" &&
+            /^[A-Za-z_${'$'}][A-Za-z0-9_${'$'}]*${'$'}/.test(name) &&
+            !JS_RESERVED.has(name) &&
+            !usedNames.has(name)
+          ) {
+            usedNames.add(name);
+            argNames.push(name);
+            argValues.push((args = {}) => callTool(name, args));
+          }
+        }
+      }
+      const fn = new AsyncFunction(...argNames, msg.code || "");
+      const ret = await fn(...argValues);
       await new Promise((r) => process.stdout.write("", r));
       finished = true;
       sendFrame({
@@ -1036,7 +1331,14 @@ rl.on("line", async (line) => {
     if (!p) return;
     pending.delete(msg.id);
     if (!msg.ok) {
-      p.reject(new ToolError(msg.error || "Tool call failed"));
+      p.reject(
+        new ToolError(msg.errorMessage || msg.error || "Tool call failed", {
+          code: msg.errorCode || "tool_error",
+          hint: msg.hint || null,
+          data: Object.prototype.hasOwnProperty.call(msg, "data") ? msg.data : null,
+          tool: msg.tool || null,
+        })
+      );
     } else if (Object.prototype.hasOwnProperty.call(msg, "json")) {
       p.resolve(msg.json);
     } else {

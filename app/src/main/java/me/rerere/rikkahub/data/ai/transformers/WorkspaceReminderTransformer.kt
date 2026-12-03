@@ -208,6 +208,9 @@ private fun buildWorkspacePrompt(
             "- The Rootfs distribution is $distro. Use its native package manager when you need to install missing tools."
         )
     }
+    appendLine(
+        "- You may install needed Python packages into `/workspace/.pyuser` via `pip install --user <pkg>` in `workspace_shell` (or `pip_install(\"<pkg>\")` in `code_execute`); installed packages persist across runs and are automatically on `sys.path` and `PATH`."
+    )
     appendShellLine(shell)
     appendLine("- Available tools:")
     appendLine("  - `workspace_read_file`: read file contents.")
@@ -286,6 +289,9 @@ internal fun buildSshWorkspacePrompt(
     if (distro != null) {
         appendLine("- The remote operating system is $distro.")
     }
+    appendLine(
+        "- You may install needed Python packages into the workspace-local user site (`${layout.workspaceDir}/.pyuser`) via `pip install --user <pkg>` in `workspace_shell` (or `pip_install(\"<pkg>\")` in `code_execute`); installed packages persist across runs and are automatically on `sys.path` and `PATH` without needing `sudo` or a separate venv."
+    )
     appendShellLine(shell)
     appendLine("- Available tools:")
     appendLine("  - `workspace_read_file`: read file contents.")
