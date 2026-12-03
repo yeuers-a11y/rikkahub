@@ -3,6 +3,10 @@
 公司内部的基线配置（默认助手、AI 提供商和模型、MCP 服务）由后台统一维护，用户装好 App 就能直接用，
 不用一台一台去手机上配。
 
+> 本文讲的是**协议**：字段什么意思、客户端怎么合并。
+> 怎么把这套服务部署起来看 [deployment.md](deployment.md)，
+> 服务端接口清单看 [../tools/config-server/README.md](../tools/config-server/README.md)。
+
 ## 工作方式
 
 ```
@@ -65,6 +69,8 @@ https://setup.xins.live/rikkahub.json
 | `assistants` | 数组 | 助手 |
 | `workspaces` | 数组 | SSH 工作区（远程工作区） |
 | `skills` | 数组 | 下发的技能清单（内容包按 `downloadPath` 增量下载） |
+| `defaults` | 对象，可选 | 设置页「默认模型和提示词」里的几个模型槽位（`chatModel` / `fastModel` / `translateModel` / `ocrModel`），不填就保留用户原来的选择 |
+| `toolHarness` | 对象，可选 | 工具调度策略：`onDemandTools`（按需加载工具）、`onDemandThreshold`（工具数超过多少才按需加载，默认 8）、`codeMode`（工作区代码模式）。老后台不返回时客户端保留现有配置 |
 | `codeExpiresAt` | 字符串，可选 | 这个识别码的到期时间（ISO-8601）。只在按用户下发的响应里出现，老后台不返回 |
 
 完整的示例见 [`remote-config.example.json`](remote-config.example.json)。
@@ -186,10 +192,15 @@ https://setup.xins.live/rikkahub.json
     "privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----\n..."
   },
   "remoteRoot": "/srv/rikkahub",
-  "remoteDirNaming": "code"
+  "remoteDirNaming": "code",
+  "remoteSkillsDir": "/srv/rikkahub-skills"
 }
 ```
 
+- `remoteDir` 不用手填：服务端按 `remoteRoot` + `remoteDirNaming` 算好放在下发结果里，
+  客户端只消费算好的值
+- `remoteSkillsDir`（可选）：同机共享的**只读**技能目录（绝对路径），
+  让 SSH 工作区能直接读取并执行技能脚本，不用每个用户各存一份
 - `type`：目前只有 `ssh`
 - `authType`：`password` / `private_key`。选 `private_key` 时 `privateKey` 必填
 - `hostKey`：服务器主机公钥（算法 + Base64 公钥）。填了客户端就不用再让人手动确认指纹；
@@ -260,10 +271,38 @@ https://setup.xins.live/rikkahub.json
 }
 ```
 
+> `sha256` / `size` / `downloadPath` 不用手填：保存配置时服务端按技能库里的真实文件补全，
+> 技能没安装就直接拒绝保存。手写配置时只放 `name` / `locked` / `enabled` 也够。
+
 - 技能包下载地址：`GET /skills/<name>.zip?user=<识别码>`，走与 `/rikkahub.json` 相同的识别码鉴权与限流
 - 客户端只在本地缺失或 `sha256` 变化时重新下载并原子解压到技能目录，避免每次同步重复传输
 - **自动保持启用**：客户端技能默认是禁用的，但所有由后台下发并落盘成功的技能都会自动在助手的 `enabledSkills` 中保持启用
 - **取消下发即删除禁用**：后台取消勾选或删除技能后，客户端下次同步会自动删除该受管技能目录并从助手移除启用状态（不影响内置技能或用户本地技能）
+
+### defaults
+
+设置页「默认模型和提示词」里的四个模型槽位。不填就保留用户原来的选择：
+
+```json
+{
+  "chatModel":      { "providerKey": "company-gateway", "modelKey": "glm-4-6" },
+  "fastModel":      { "providerKey": "company-gateway", "modelKey": "glm-4-6" },
+  "translateModel": { "providerKey": "company-gateway", "modelKey": "glm-4-6" },
+  "ocrModel":       { "providerKey": "company-gateway", "modelKey": "glm-4-6" }
+}
+```
+
+`providerKey` / `modelKey` 必须指向配置里真实存在的条目，否则服务端保存时直接拒绝。
+
+### toolHarness
+
+工具调度策略。不下发这个字段时，客户端保留自己的设置：
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `onDemandTools` | `true` | 工具按需加载：工具很多时只把索引给模型，需要时再拉取完整定义 |
+| `onDemandThreshold` | `8` | 工具数量超过这个值才启用按需加载 |
+| `codeMode` | `true` | 工作区代码模式：让模型写脚本通过桥接执行，而不是逐个调工具 |
 
 ## 用户专属配置
 

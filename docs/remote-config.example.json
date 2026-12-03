@@ -57,7 +57,8 @@
       "modelKey": "glm-4-6",
       "mcpServerKeys": [
         "internal-search"
-      ]
+      ],
+      "workspaceKey": "dev-box"
     }
   ],
   "workspaces": [
@@ -79,7 +80,32 @@
         "key": "AAAAC3NzaC1lZDI1NTE5AAAAI在这里填主机公钥"
       },
       "remoteRoot": "/srv/rikkahub",
-      "remoteDirNaming": "code"
+      "remoteDirNaming": "code",
+      "remoteSkillsDir": "/srv/rikkahub-skills"
     }
-  ]
+  ],
+  "skills": [],
+  "defaults": {
+    "chatModel": {
+      "providerKey": "company-gateway",
+      "modelKey": "glm-4-6"
+    },
+    "fastModel": {
+      "providerKey": "company-gateway",
+      "modelKey": "glm-4-6"
+    },
+    "translateModel": {
+      "providerKey": "company-gateway",
+      "modelKey": "glm-4-6"
+    },
+    "ocrModel": {
+      "providerKey": "company-gateway",
+      "modelKey": "glm-4-6"
+    }
+  },
+  "toolHarness": {
+    "onDemandTools": true,
+    "onDemandThreshold": 8,
+    "codeMode": true
+  }
 }

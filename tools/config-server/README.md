@@ -3,6 +3,11 @@
 给自维护版 RikkaHub 用的配置下发服务。维护一份 JSON，客户端定期拉取，把公司内部的基线配置
 （默认助手、AI 提供商和模型、MCP 服务）合并进本地设置。
 
+> 本文是这个服务的**接口参考与运维笔记**。
+> 从零部署（HTTPS 反代、launchd/systemd 常驻、远程工作区同机部署、签发识别码）看
+> [../../docs/deployment.md](../../docs/deployment.md)，
+> 下发协议的字段含义看 [../../docs/remote-config.md](../../docs/remote-config.md)。
+
 ## 启动
 
 ```bash

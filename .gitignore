@@ -11,3 +11,6 @@ local.properties
 .cursor
 .history
 .kotlin
+
+# 本地运维数据（配置下发服务的配置、用户识别码、管理员密码、日志）
+/.local/
