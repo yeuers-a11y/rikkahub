@@ -25,6 +25,8 @@ data class SshWorkspaceSettings(
     val encryptedPassphrase: String? = null,
     /** 经跳板机连接; 为 null 表示直连, 旧数据没有这个字段 */
     val jumpHost: SshJumpHostSettings? = null,
+    /** 同机部署的共享只读技能目录（绝对路径），配置后会注入工作区提示词供脚本调用 */
+    val remoteSkillsDir: String? = null,
 )
 
 /** 跳板机的持久化配置, 凭据同样只存密文 */

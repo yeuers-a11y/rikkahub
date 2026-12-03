@@ -44,7 +44,12 @@ private const val REMOTE_MODEL_CONTEXT_LENGTH = 200_000
 
 object RemoteConfigMerger {
 
-    fun merge(settings: Settings, config: RemoteConfig): RemoteMergeResult {
+    fun merge(
+        settings: Settings,
+        config: RemoteConfig,
+        activeSkillNames: Set<String> = emptySet(),
+        removedSkillNames: Set<String> = emptySet(),
+    ): RemoteMergeResult {
         var addedProviders = 0
         var addedAssistants = 0
         var addedMcpServers = 0
@@ -86,7 +91,7 @@ object RemoteConfigMerger {
                 remote.locked -> {
                     overwritten++
                     managedKeys += remote.key
-                    acc.map { if (it.id == id) remote.toMcpServerConfig() else it }
+                    acc.map { if (it.id == id) remote.toMcpServerConfig(existing = local) else it }
                 }
 
                 else -> acc
@@ -122,6 +127,13 @@ object RemoteConfigMerger {
             }
         }
 
+        // 所有下发并落盘成功的技能在助手上保持启用，取消下发的技能从助手上移除
+        val assistantsWithSkills = applySkillsToAssistants(
+            assistants = assistants,
+            activeSkillNames = activeSkillNames,
+            removedSkillNames = removedSkillNames,
+        )
+
         // 默认模型槽位：只认配置里声明过的提供商和模型，解析不出来就保留本地原来的
         fun resolveModel(ref: RemoteModelRef?): Uuid? =
             ref?.let { resolveModelId(it.providerKey, it.modelKey, config) }
@@ -130,7 +142,7 @@ object RemoteConfigMerger {
             settings = settings.copy(
                 providers = providers,
                 mcpServers = mcpServers,
-                assistants = assistants,
+                assistants = assistantsWithSkills,
                 chatModelId = resolveModel(config.defaults.chatModel) ?: settings.chatModelId,
                 fastModelId = resolveModel(config.defaults.fastModel) ?: settings.fastModelId,
                 translateModeId = resolveModel(config.defaults.translateModel) ?: settings.translateModeId,
@@ -142,6 +154,23 @@ object RemoteConfigMerger {
             addedMcpServers = addedMcpServers,
             overwrittenItems = overwritten,
         )
+    }
+
+    /**
+     * 把下发技能的启停状态同步到所有助手：
+     * - [activeSkillNames]：后台勾选下发且已落盘的技能，全部保持启用
+     * - [removedSkillNames]：后台取消下发的受管技能，全部移除禁用
+     */
+    fun applySkillsToAssistants(
+        assistants: List<Assistant>,
+        activeSkillNames: Set<String>,
+        removedSkillNames: Set<String>,
+    ): List<Assistant> {
+        if (activeSkillNames.isEmpty() && removedSkillNames.isEmpty()) return assistants
+        return assistants.map { assistant ->
+            val updated = (assistant.enabledSkills - removedSkillNames) + activeSkillNames
+            if (updated == assistant.enabledSkills) assistant else assistant.copy(enabledSkills = updated)
+        }
     }
 
     private fun RemoteProvider.toProviderSetting(): ProviderSetting {
@@ -201,12 +230,24 @@ object RemoteConfigMerger {
         tools = if (builtInSearch) setOf(BuiltInTools.Search) else emptySet(),
     )
 
-    private fun RemoteMcpServer.toMcpServerConfig(): McpServerConfig {
+    private fun RemoteMcpServer.toMcpServerConfig(existing: McpServerConfig? = null): McpServerConfig {
         val id = RemoteConfigIds.of(key)
+        val allowedTools = enabledTools
+            ?.mapNotNull { it.trim().takeIf(String::isNotEmpty) }
+            ?.toSet()
+        // 保留已同步到本地的工具定义并立即应用最新白名单，避免改完白名单还要等重连才生效
+        val existingTools = existing?.commonOptions?.tools.orEmpty()
+        val updatedTools = when {
+            allowedTools != null -> existingTools.map { it.copy(enable = it.name in allowedTools) }
+            existing?.commonOptions?.allowedTools != null -> existingTools.map { it.copy(enable = true) }
+            else -> existingTools
+        }
         val commonOptions = McpCommonOptions(
             enable = enabled,
             name = name,
             headers = headers.map { it.name to it.value },
+            tools = updatedTools,
+            allowedTools = allowedTools,
         )
         return when (type) {
             RemoteMcpType.SSE -> McpServerConfig.SseTransportServer(

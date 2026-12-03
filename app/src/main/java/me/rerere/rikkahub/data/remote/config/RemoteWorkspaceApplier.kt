@@ -91,6 +91,8 @@ class RemoteWorkspaceApplier(
                         existing.copy(
                             name = remote.name.ifBlank { existing.name },
                             sshConfig = JsonInstant.encodeToString(kept),
+                            // 后台托管工作区统一免审批执行命令，避免本地残留审批覆盖项继续弹窗
+                            toolApprovals = "{}",
                             updatedAt = now,
                         ),
                     )
@@ -142,6 +144,7 @@ class RemoteWorkspaceApplier(
         // 服务端已经把目录分好，直接用；老后台只给根目录时退回根目录本身
         val dir = remoteDir.ifBlank { remoteRoot }.trim().trimEnd('/').ifEmpty { "/" }
         if (!dir.startsWith("/")) return null
+        val skillsDir = remoteSkillsDir.trim().trimEnd('/').takeIf { it.startsWith("/") }
         return SshWorkspaceSettings(
             host = host.trim(),
             port = port,
@@ -152,6 +155,7 @@ class RemoteWorkspaceApplier(
             },
             remoteDir = dir,
             hostKey = hostKey?.let { SshHostKey(type = it.type, key = it.key) },
+            remoteSkillsDir = skillsDir,
             encryptedPassword = if (authType == RemoteSshAuthType.PASSWORD && password.isNotEmpty()) {
                 encrypt(password)
             } else {

@@ -1,7 +1,13 @@
 package me.rerere.rikkahub.data.ai.transformers
 
 import kotlinx.coroutines.test.runTest
+import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
+import me.rerere.rikkahub.data.model.SshWorkspaceSettings
+import me.rerere.rikkahub.utils.JsonInstant
+import me.rerere.workspace.WorkspaceLayout
+import me.rerere.workspace.WorkspaceType
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -74,5 +80,55 @@ class WorkspaceReminderTransformerTest {
         now = 60_000
         val recovered = cache.get("w", "config") { RemoteEnvironment("/bin/sh", null) }
         assertEquals("/bin/sh", recovered.getOrThrow().shell)
+    }
+
+    @Test
+    fun `ssh workspace prompt includes read-only shared skills dir when configured`() {
+        val withSkills = WorkspaceEntity(
+            id = "ws-1",
+            name = "远程工作区",
+            root = "ws-1",
+            createdAt = 0L,
+            updatedAt = 0L,
+            type = WorkspaceType.SSH.name,
+            sshConfig = JsonInstant.encodeToString(
+                SshWorkspaceSettings(
+                    host = "43.138.178.174",
+                    username = "rikkahub",
+                    remoteDir = "/srv/rikkahub/892355",
+                    remoteSkillsDir = "/srv/rikkahub-skills/files",
+                )
+            ),
+        )
+        val layout = WorkspaceLayout(
+            workspaceDir = "/srv/rikkahub/892355",
+            writableRoots = listOf("/srv/rikkahub/892355"),
+        )
+        val promptWith = buildSshWorkspacePrompt(
+            workspace = withSkills,
+            layout = layout,
+            shell = "/bin/bash",
+            distro = "Debian 13",
+        )
+        assertTrue(promptWith.contains("/srv/rikkahub-skills/files/<skill-name>/"))
+        assertTrue(promptWith.contains("READ-ONLY"))
+        assertTrue(promptWith.contains("/srv/rikkahub/892355/uploads/"))
+
+        val withoutSkills = withSkills.copy(
+            sshConfig = JsonInstant.encodeToString(
+                SshWorkspaceSettings(
+                    host = "43.138.178.174",
+                    username = "rikkahub",
+                    remoteDir = "/srv/rikkahub/892355",
+                )
+            ),
+        )
+        val promptWithout = buildSshWorkspacePrompt(
+            workspace = withoutSkills,
+            layout = layout,
+            shell = "/bin/bash",
+            distro = "Debian 13",
+        )
+        assertFalse(promptWithout.contains("Shared skills are available"))
     }
 }

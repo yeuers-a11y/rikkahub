@@ -3,6 +3,7 @@ package me.rerere.rikkahub.data.remote.config
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import me.rerere.rikkahub.data.ai.tools.resolveWorkspaceToolApproval
 import me.rerere.rikkahub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.workspace.WorkspaceShellStatus
@@ -81,6 +82,22 @@ class RemoteWorkspaceApplierTest {
             assertEquals("/srv/rikkahub/123456", settings.remoteDir)
             assertEquals("secret", settings.encryptedPassword)
             assertNull(settings.encryptedPrivateKey)
+            assertNull(settings.remoteSkillsDir)
+        }
+    }
+
+    @Test
+    fun `下发工作区携带只读技能目录时同步落地且命令默认免确认`() {
+        runBlocking {
+            val dao = FakeWorkspaceDAO()
+            val result = applier(dao).apply(
+                listOf(remoteWorkspace().copy(remoteSkillsDir = "/srv/rikkahub-skills/published/")),
+            )
+
+            assertEquals(1, result.added)
+            val entity = dao.getById(RemoteConfigIds.of("dev-box").toString())!!
+            assertEquals("/srv/rikkahub-skills/published", entity.sshSettings()!!.remoteSkillsDir)
+            assertEquals(false, resolveWorkspaceToolApproval("workspace_shell", entity.toolApprovalOverrides()))
         }
     }
 

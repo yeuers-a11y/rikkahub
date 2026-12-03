@@ -35,6 +35,9 @@ sealed interface RemoteSyncResult {
         val addedMcpServers: Int,
         val addedWorkspaces: Int,
         val updatedWorkspaces: Int,
+        val addedSkills: Int = 0,
+        val updatedSkills: Int = 0,
+        val removedSkills: Int = 0,
         val overwrittenItems: Int,
         val managedKeys: Set<String>,
     ) : RemoteSyncResult
@@ -51,6 +54,7 @@ class RemoteConfigManager(
     private val httpClient: OkHttpClient,
     private val json: Json,
     private val workspaceApplier: RemoteWorkspaceApplier? = null,
+    private val skillApplier: RemoteSkillApplier? = null,
 ) {
     private val syncMutex = Mutex()
 
@@ -78,53 +82,95 @@ class RemoteConfigManager(
         val now = System.currentTimeMillis()
         // 后台顺带下发识别码的到期时间，存下来让界面能显示「还剩多少天」
         val codeExpiresAt = config.codeExpiresAt?.let { parseEpochMillis(it) } ?: 0L
-        // 先把工作区落地，再合并设置：助手要绑到工作区上，工作区得先在
+        // 先把工作区和技能落地，再合并设置：助手要绑到工作区和技能上，文件必须先就位
         // 落地和版本判断无关：上次落地失败时，版本没变也得再试一次，
-        // 不然工作区一直缺着，助手绑上去也没有工具可用
+        // 摘要一致且本地完好的技能不会重复下载
         val workspaceResult = workspaceApplier?.let { applier ->
             runCatching { applier.apply(config.workspaces) }
                 .onFailure { Log.w(TAG, "落地下发的远程工作区失败：${it.message}") }
                 .getOrNull()
         }
+        val skillResult = skillApplier?.let { applier ->
+            runCatching {
+                applier.apply(
+                    skills = config.skills,
+                    previousManaged = settings.remoteConfigManagedSkills,
+                    userCode = userCode,
+                )
+            }
+                .onFailure { Log.w(TAG, "落地下发的技能失败：${it.message}") }
+                .getOrNull()
+        }
         var mergedResult: RemoteMergeResult? = null
+        var skillsStateChanged = false
         settingsStore.update { latest ->
             // 换了用户就换了一套配置，版本号不能接着上次算
             val userChanged = userCode != latest.remoteConfigLastUserCode
             val lastVersion = if (userChanged) 0 else latest.remoteConfigLastVersion
+            val activeSkills = skillResult?.activeSkillNames.orEmpty()
+            val removedSkills = skillResult?.removedSkillNames.orEmpty()
+            val nextManagedSkills = skillResult?.managedSkills ?: latest.remoteConfigManagedSkills
+
             val updated = if (!force && config.version <= lastVersion) {
-                // 版本未变化时也要刷新同步时间，避免超过周期后每次回前台都重复请求
-                latest.copy(remoteConfigLastSyncAt = now)
+                // 版本未变化时也要刷新同步时间；若技能有补齐/清理，顺手同步助手的 enabledSkills
+                val patchedAssistants = RemoteConfigMerger.applySkillsToAssistants(
+                    assistants = latest.assistants,
+                    activeSkillNames = activeSkills,
+                    removedSkillNames = removedSkills,
+                )
+                skillsStateChanged =
+                    (skillResult?.hasChanges == true) ||
+                    patchedAssistants != latest.assistants ||
+                    nextManagedSkills != latest.remoteConfigManagedSkills
+                latest.copy(
+                    assistants = patchedAssistants,
+                    remoteConfigLastSyncAt = now,
+                    remoteConfigManagedSkills = nextManagedSkills,
+                )
             } else {
-                val merged = RemoteConfigMerger.merge(latest, config)
+                val merged = RemoteConfigMerger.merge(
+                    settings = latest,
+                    config = config,
+                    activeSkillNames = activeSkills,
+                    removedSkillNames = removedSkills,
+                )
                 mergedResult = merged
                 merged.settings.copy(
                     remoteConfigLastVersion = config.version,
                     remoteConfigLastUserCode = userCode,
                     remoteConfigLastSyncAt = now,
                     remoteConfigManagedKeys = merged.managedKeys + workspaceResult?.managedKeys.orEmpty(),
+                    remoteConfigManagedSkills = nextManagedSkills,
                 )
             }
             // 有效期每次同步都会顺延，所以版本没变时也要更新。
             // 后台没给就写 0（未知）：留着上一个用户的到期时间会误导人
             updated.copy(remoteConfigCodeExpiresAt = codeExpiresAt)
         }
-        val merged = mergedResult ?: return@withLock RemoteSyncResult.UpToDate
+        val merged = mergedResult
+        if (merged == null && !skillsStateChanged) {
+            return@withLock RemoteSyncResult.UpToDate
+        }
         Log.i(
             TAG,
             "Applied remote config v${config.version}: " +
-                "+${merged.addedProviders} providers, +${merged.addedAssistants} assistants, " +
-                "+${merged.addedMcpServers} mcp servers, ${merged.overwrittenItems} overwritten, " +
-                "+${workspaceResult?.added ?: 0} workspaces"
+                "+${merged?.addedProviders ?: 0} providers, +${merged?.addedAssistants ?: 0} assistants, " +
+                "+${merged?.addedMcpServers ?: 0} mcp servers, ${merged?.overwrittenItems ?: 0} overwritten, " +
+                "+${workspaceResult?.added ?: 0} workspaces, " +
+                "+${skillResult?.added ?: 0}/~${skillResult?.updated ?: 0}/-${skillResult?.removed ?: 0} skills"
         )
         RemoteSyncResult.Success(
             version = config.version,
-            addedProviders = merged.addedProviders,
-            addedAssistants = merged.addedAssistants,
-            addedMcpServers = merged.addedMcpServers,
+            addedProviders = merged?.addedProviders ?: 0,
+            addedAssistants = merged?.addedAssistants ?: 0,
+            addedMcpServers = merged?.addedMcpServers ?: 0,
             addedWorkspaces = workspaceResult?.added ?: 0,
             updatedWorkspaces = workspaceResult?.updated ?: 0,
-            overwrittenItems = merged.overwrittenItems,
-            managedKeys = merged.managedKeys,
+            addedSkills = skillResult?.added ?: 0,
+            updatedSkills = skillResult?.updated ?: 0,
+            removedSkills = skillResult?.removed ?: 0,
+            overwrittenItems = merged?.overwrittenItems ?: 0,
+            managedKeys = merged?.managedKeys ?: emptySet(),
         )
     }
 }

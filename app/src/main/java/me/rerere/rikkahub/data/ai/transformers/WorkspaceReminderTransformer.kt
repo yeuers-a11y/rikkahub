@@ -255,14 +255,15 @@ private fun buildWorkspacePrompt(
     append("</workspace>")
 }
 
-private fun buildSshWorkspacePrompt(
+internal fun buildSshWorkspacePrompt(
     workspace: WorkspaceEntity,
     layout: WorkspaceLayout,
     shell: String,
     distro: String?,
-    cwd: String?,
+    cwd: String? = null,
 ): String = buildString {
-    val address = workspace.sshSettings()?.let { "${it.username}@${it.host}" } ?: "the remote host"
+    val sshSettings = workspace.sshSettings()
+    val address = sshSettings?.let { "${it.username}@${it.host}" } ?: "the remote host"
     appendLine("<workspace>")
     appendLine(
         "You have access to a persistent remote workspace named \"${workspace.name}\" on a real machine, reached over SSH as `$address`."
@@ -286,6 +287,15 @@ private fun buildSshWorkspacePrompt(
     appendLine(
         "- There are no file write or edit tools in this workspace. Create and modify files with `workspace_shell`, for example a quoted heredoc (`cat > file <<'EOF'`) for new content, or `sed`, `patch` or a short script for targeted edits. Prefer targeted edits over rewriting whole files."
     )
+    appendLine(
+        "- Files and images uploaded by the user in chat are automatically synced to `${layout.workspaceDir}/uploads/` (their exact absolute paths appear in `<UploadFile path=\"...\">` or `<UploadImage path=\"...\" />`). You can pass these absolute paths directly to workspace tools or server-side MCP tools (such as OCR)."
+    )
+    val skillsDir = sshSettings?.remoteSkillsDir?.trim()?.trimEnd('/')?.takeIf { it.startsWith("/") }
+    if (skillsDir != null) {
+        appendLine(
+            "- Shared skills are available at `$skillsDir/<skill-name>/` with their `SKILL.md` and supporting files (such as `scripts/` and `references/`). Treat `$skillsDir` as READ-ONLY: you may read files and run scripts there when following a skill's instructions, but never modify, overwrite, or delete anything there."
+        )
+    }
     if (!cwd.isNullOrBlank()) {
         appendLine(
             "- Current working directory: `$cwd`. Use this as the default context for file operations and shell commands."

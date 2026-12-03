@@ -38,6 +38,7 @@ import me.rerere.rikkahub.data.remote.SettingsSocks5Authenticator
 import me.rerere.rikkahub.data.remote.SponsorAPI
 import me.rerere.rikkahub.data.remote.config.RemoteConfigManager
 import me.rerere.rikkahub.data.remote.config.RemoteConfigSync
+import me.rerere.rikkahub.data.remote.config.RemoteSkillApplier
 import me.rerere.rikkahub.data.remote.config.RemoteWorkspaceApplier
 import me.rerere.rikkahub.data.sync.BackupManager
 import me.rerere.rikkahub.data.sync.S3Sync
@@ -273,6 +274,7 @@ val dataSourceModule = module {
             httpClient = get(named("remoteConfig")),
             json = get(),
             workspaceApplier = get(),
+            skillApplier = get(),
         )
     }
 
@@ -281,6 +283,14 @@ val dataSourceModule = module {
         RemoteWorkspaceApplier(
             dao = get(),
             sshPool = get(),
+        )
+    }
+
+    // 把下发的技能包增量下载并落盘到本地技能目录
+    single {
+        RemoteSkillApplier(
+            skillManager = get(),
+            httpClient = get(named("remoteConfig")),
         )
     }
 

@@ -4,7 +4,9 @@ import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.ClaudePromptCacheTtl
 import me.rerere.ai.provider.ProviderSetting
+import me.rerere.rikkahub.data.ai.mcp.McpCommonOptions
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
+import me.rerere.rikkahub.data.ai.mcp.McpTool
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
 import org.junit.Assert.assertEquals
@@ -347,5 +349,81 @@ class RemoteConfigMergerTest {
         assertEquals(listOf("glm-4.6"), models.map { it.modelId })
         val assistant = result.settings.assistants.first { it.id == RemoteConfigIds.of("default") }
         assertNull(assistant.chatModelId)
+    }
+
+    @Test
+    fun `下发的技能在所有助手上自动保持启用，取消下发的技能自动禁用`() {
+        val existingId = RemoteConfigIds.of("default")
+        val local = Settings(
+            assistants = listOf(
+                Assistant(
+                    id = existingId,
+                    name = "已有助手",
+                    enabledSkills = setOf("old-remote", "builtin-keep"),
+                )
+            )
+        )
+        val result = RemoteConfigMerger.merge(
+            settings = local,
+            config = RemoteConfig(
+                version = 2,
+                // 即使助手本身是 locked=false，新增下发的技能也必须自动启用
+                assistants = listOf(remoteAssistant("default", locked = false)),
+            ),
+            activeSkillNames = setOf("pdf", "docx"),
+            removedSkillNames = setOf("old-remote"),
+        )
+
+        val assistant = result.settings.assistants.first { it.id == existingId }
+        assertEquals(setOf("builtin-keep", "pdf", "docx"), assistant.enabledSkills)
+    }
+
+    @Test
+    fun `MCP 下发 enabledTools 白名单时只启用名单内工具并保留已同步的工具定义`() {
+        val mcpId = RemoteConfigIds.of("search")
+        val existingServer = McpServerConfig.StreamableHTTPServer(
+            id = mcpId,
+            url = "https://mcp.example.com/mcp",
+            commonOptions = McpCommonOptions(
+                name = "内部搜索",
+                tools = listOf(
+                    McpTool(name = "tool_keep", enable = true),
+                    McpTool(name = "tool_drop", enable = true),
+                ),
+            ),
+        )
+        val result = RemoteConfigMerger.merge(
+            settings = Settings(mcpServers = listOf(existingServer)),
+            config = RemoteConfig(
+                version = 2,
+                mcpServers = listOf(
+                    remoteMcp("search", locked = true).copy(enabledTools = listOf("tool_keep")),
+                ),
+            ),
+        )
+
+        val merged = result.settings.mcpServers.first { it.id == mcpId }
+        assertEquals(setOf("tool_keep"), merged.commonOptions.allowedTools)
+        assertEquals(
+            mapOf("tool_keep" to true, "tool_drop" to false),
+            merged.commonOptions.tools.associate { it.name to it.enable },
+        )
+
+        // 关闭白名单（enabledTools = null）后自动恢复启用全部工具
+        val unrestricted = RemoteConfigMerger.merge(
+            settings = result.settings,
+            config = RemoteConfig(
+                version = 3,
+                mcpServers = listOf(
+                    remoteMcp("search", locked = true).copy(enabledTools = null),
+                ),
+            ),
+        )
+        val restored = unrestricted.settings.mcpServers.first { it.id == mcpId }
+        assertNull(restored.commonOptions.allowedTools)
+        assertEquals(
+            mapOf("tool_keep" to true, "tool_drop" to true),
+            restored.commonOptions.tools.associate { it.name to it.enable },
+        )
     }
 }

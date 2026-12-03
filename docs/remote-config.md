@@ -64,6 +64,7 @@ https://setup.xins.live/rikkahub.json
 | `mcpServers` | 数组 | MCP 服务 |
 | `assistants` | 数组 | 助手 |
 | `workspaces` | 数组 | SSH 工作区（远程工作区） |
+| `skills` | 数组 | 下发的技能清单（内容包按 `downloadPath` 增量下载） |
 | `codeExpiresAt` | 字符串，可选 | 这个识别码的到期时间（ISO-8601）。只在按用户下发的响应里出现，老后台不返回 |
 
 完整的示例见 [`remote-config.example.json`](remote-config.example.json)。
@@ -127,11 +128,13 @@ https://setup.xins.live/rikkahub.json
   "name": "内部知识库",
   "enabled": true,
   "url": "https://mcp.example.com/mcp",
-  "headers": [{ "name": "Authorization", "value": "Bearer xxxx" }]
+  "headers": [{ "name": "Authorization", "value": "Bearer xxxx" }],
+  "enabledTools": ["search_docs", "read_doc"]
 }
 ```
 
 - `type`：`streamable_http` / `sse`
+- `enabledTools`（可选）：工具白名单。省略或为 `null` 时启用该 MCP 的全部工具；设为数组时仅启用列表内的工具（含空数组表示全部禁用），上游未来新增的工具也会默认保持禁用
 - 需要 OAuth 授权的 MCP 服务没法靠下发配置完成授权，只能下发不需要授权的
 
 ### assistants
@@ -240,6 +243,27 @@ https://setup.xins.live/rikkahub.json
 - 覆盖的条目必须勾了「强制覆盖」（`locked: true`），否则客户端会保留本地已有条目，覆盖不生效；
   服务端会在保存时直接报错
 - 目录、主机、端口不接受个人覆盖
+
+### skills
+
+下发给客户端的技能清单。因为技能可能带有脚本、参考文档和二进制附件，不把文件内容内联到 JSON 里，
+而是在 `rikkahub.json` 中下发清单，客户端按 `sha256` 增量拉取对应的 `.zip` 包：
+
+```json
+{
+  "name": "pdf",
+  "locked": true,
+  "enabled": true,
+  "sha256": "e3b0c442...",
+  "size": 48120,
+  "downloadPath": "/skills/pdf.zip"
+}
+```
+
+- 技能包下载地址：`GET /skills/<name>.zip?user=<识别码>`，走与 `/rikkahub.json` 相同的识别码鉴权与限流
+- 客户端只在本地缺失或 `sha256` 变化时重新下载并原子解压到技能目录，避免每次同步重复传输
+- **自动保持启用**：客户端技能默认是禁用的，但所有由后台下发并落盘成功的技能都会自动在助手的 `enabledSkills` 中保持启用
+- **取消下发即删除禁用**：后台取消勾选或删除技能后，客户端下次同步会自动删除该受管技能目录并从助手移除启用状态（不影响内置技能或用户本地技能）
 
 ## 用户专属配置
 

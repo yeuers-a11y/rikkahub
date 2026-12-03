@@ -16,6 +16,16 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  createSkillStore,
+  discoverSkillsFromFiles,
+  extractTarGz,
+  extractZip,
+  fetchGitHubArchive,
+  MAX_ARCHIVE_BYTES,
+  parseGitHubUrl,
+  validateSkillName,
+} from "./skills.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "../..");
@@ -28,6 +38,38 @@ const CONFIG_PATH = path.resolve(
 const USERS_PATH = path.resolve(
   process.env.USERS ?? path.join(ROOT, ".local/config/users.json"),
 );
+const SKILLS_DIR = path.resolve(
+  process.env.SKILLS_DIR ?? path.join(path.dirname(CONFIG_PATH), "skills"),
+);
+const skillStore = createSkillStore(SKILLS_DIR);
+
+/** 导入扫描暂存（扫描预览 → 勾选安装两步之间暂存文件，避免把二进制文件传回浏览器） */
+const skillScans = new Map();
+const SKILL_SCAN_TTL_MS = 15 * 60 * 1000;
+const MAX_SKILL_SCANS = 10;
+
+function putSkillScan(scan) {
+  const now = Date.now();
+  for (const [id, item] of skillScans) {
+    if (now - item.createdAt > SKILL_SCAN_TTL_MS) skillScans.delete(id);
+  }
+  while (skillScans.size >= MAX_SKILL_SCANS) {
+    skillScans.delete(skillScans.keys().next().value);
+  }
+  const scanId = crypto.randomBytes(12).toString("hex");
+  skillScans.set(scanId, { ...scan, createdAt: now });
+  return scanId;
+}
+
+function getSkillScan(scanId) {
+  const item = skillScans.get(scanId);
+  if (!item) return null;
+  if (Date.now() - item.createdAt > SKILL_SCAN_TTL_MS) {
+    skillScans.delete(scanId);
+    return null;
+  }
+  return item;
+}
 /**
  * 作废的识别码。
  *
@@ -136,6 +178,7 @@ const CODE_HARD_MAX_DAYS = Math.max(
 const USAGE_WRITE_INTERVAL_MS = 60 * 60 * 1000;
 
 /** 最近请求日志，给管理页看谁在下发 */
+const SERVER_STARTED_AT = Date.now();
 const logs = [];
 
 function log(entry) {
@@ -287,6 +330,7 @@ function emptyConfig() {
     assistants: [],
     mcpServers: [],
     workspaces: [],
+    skills: [],
   };
 }
 
@@ -316,9 +360,12 @@ async function readConfig() {
     const text = await fs.readFile(CONFIG_PATH, "utf8");
     const parsed = JSON.parse(text);
     lastGoodConfig = { ...emptyConfig(), ...parsed };
-    // 文件里的 workspaces 可能被手改成 null 或对象，这里统一成数组
+    // 文件里的 workspaces / skills 可能被手改成 null 或对象，这里统一成数组
     lastGoodConfig.workspaces = Array.isArray(lastGoodConfig.workspaces)
       ? lastGoodConfig.workspaces
+      : [];
+    lastGoodConfig.skills = Array.isArray(lastGoodConfig.skills)
+      ? lastGoodConfig.skills
       : [];
     return lastGoodConfig;
   } catch (error) {
@@ -501,6 +548,8 @@ function assignWorkspaceDirs(config, userCode, userName, base) {
       workspace.port = original.port;
       workspace.remoteRoot = original.remoteRoot;
       workspace.remoteDirNaming = original.remoteDirNaming ?? "code";
+      if (original.remoteSkillsDir) workspace.remoteSkillsDir = original.remoteSkillsDir;
+      else delete workspace.remoteSkillsDir;
     }
     workspace.remoteDir = resolveRemoteDir(workspace, userCode, userName);
   }
@@ -606,11 +655,21 @@ function sanitize(config) {
       }
       return picked;
     }),
-    mcpServers: list(config.mcpServers).map((mcp) => ({
-      ...pick(mcp, ["key", "locked", "type", "name", "enabled", "url"]),
-      headers: headers(mcp.headers),
-    })),
+    mcpServers: list(config.mcpServers).map((mcp) => {
+      const item = {
+        ...pick(mcp, ["key", "locked", "type", "name", "enabled", "url"]),
+        headers: headers(mcp.headers),
+      };
+      // enabledTools 存在（数组）时表示白名单模式，仅启用列表里的工具；缺省/null 表示启用全部工具
+      if (Array.isArray(mcp?.enabledTools)) {
+        item.enabledTools = [...new Set(mcp.enabledTools.map((t) => String(t ?? "").trim()).filter(Boolean))];
+      }
+      return item;
+    }),
     workspaces,
+    skills: list(config.skills).map((skill) => ({
+      ...pick(skill, ["name", "locked", "enabled", "sha256", "size", "downloadPath"]),
+    })),
     defaults: sanitizeDefaults(config.defaults),
   };
 }
@@ -650,6 +709,7 @@ function sanitizeWorkspace(workspace) {
       "passphrase",
       "remoteRoot",
       "remoteDirNaming",
+      "remoteSkillsDir",
     ]),
   };
   const key = hostKey(workspace?.hostKey);
@@ -748,6 +808,13 @@ function validate(config) {
     else if (!/^https?:\/\//i.test(mcp.url)) {
       errors.push(`${at}.url 必须以 http:// 或 https:// 开头`);
     }
+    if (mcp.enabledTools !== undefined && mcp.enabledTools !== null) {
+      if (!Array.isArray(mcp.enabledTools)) {
+        errors.push(`${at}.enabledTools 必须是字符串数组`);
+      } else if (mcp.enabledTools.some((t) => typeof t !== "string" || !t.trim())) {
+        errors.push(`${at}.enabledTools 里不能有空工具名`);
+      }
+    }
   }
 
   // 工作区的 key 先收齐，助手要引用它们
@@ -824,6 +891,9 @@ function validate(config) {
     else if (!workspace.remoteRoot.startsWith("/")) {
       errors.push(`${at}.remoteRoot 必须是绝对路径（以 / 开头）`);
     }
+    if (workspace.remoteSkillsDir && !String(workspace.remoteSkillsDir).startsWith("/")) {
+      errors.push(`${at}.remoteSkillsDir 必须是绝对路径（以 / 开头）`);
+    }
     if (
       workspace.remoteDirNaming &&
       !WORKSPACE_DIR_NAMING.includes(workspace.remoteDirNaming)
@@ -841,6 +911,18 @@ function validate(config) {
       }
       errors.push(...validateSshAuth(jat, jump));
       errors.push(...validateHostKey(`${jat}.hostKey`, jump.hostKey));
+    }
+  }
+
+  const seenSkillNames = new Set();
+  for (const [index, skill] of (config.skills ?? []).entries()) {
+    const at = `skills[${index}]`;
+    const nameError = validateSkillName(skill?.name);
+    if (nameError) errors.push(`${at}.name 无效：${nameError}`);
+    else if (seenSkillNames.has(skill.name)) errors.push(`${at}.name 重复：${skill.name}`);
+    else seenSkillNames.add(skill.name);
+    if (skill?.downloadPath && (typeof skill.downloadPath !== "string" || skill.downloadPath.includes(".."))) {
+      errors.push(`${at}.downloadPath 无效`);
     }
   }
 
@@ -956,6 +1038,215 @@ async function probeMcp({ type, url, headers }) {
   }
 }
 
+/** 从 JSON 或 SSE 文本中提取最后一个匹配的 JSON-RPC 对象 */
+function parseMcpRpcPayload(text, expectedId = null) {
+  const candidates = [];
+  const dataLines = text
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice(5).trim())
+    .filter(Boolean);
+  for (const chunk of dataLines.length > 0 ? dataLines : [text.trim()]) {
+    if (!chunk) continue;
+    try {
+      candidates.push(JSON.parse(chunk));
+    } catch {
+      // 跳过非 JSON 心跳/注释行
+    }
+  }
+  if (expectedId !== null) {
+    const matched = candidates.find((item) => item && item.id === expectedId);
+    if (matched) return matched;
+  }
+  return candidates[0] ?? null;
+}
+
+/**
+ * 拉取一个 MCP 服务暴露的全部工具列表（供管理后台精细勾选启用哪些工具）。
+ * 支持 streamable_http（含分页 nextCursor）与传统 SSE 传输协议。
+ */
+async function fetchMcpTools({ type, url, headers }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  const headerMap = { Accept: "application/json, text/event-stream" };
+  for (const header of headers ?? []) {
+    if (header?.name) headerMap[header.name] = header.value ?? "";
+  }
+  try {
+    if (!url) return { ok: false, error: "没有填写地址" };
+    if (type === "sse") {
+      return await fetchMcpToolsViaSse(url, headerMap, controller.signal);
+    }
+
+    const postRpc = async (body) => {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: { ...headerMap, "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify(body),
+      });
+      const text = await response.text();
+      return { response, text };
+    };
+
+    const init = await postRpc({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "rikkahub-config-server", version: "1.0.0" },
+      },
+    });
+    if (!init.response.ok) {
+      return {
+        ok: false,
+        status: init.response.status,
+        error: `HTTP ${init.response.status}：${init.text.slice(0, 200)}`,
+      };
+    }
+    const sid = init.response.headers.get("mcp-session-id");
+    if (sid) headerMap["mcp-session-id"] = sid;
+    const initRpc = parseMcpRpcPayload(init.text, 1);
+    if (initRpc?.error) {
+      return { ok: false, error: initRpc.error.message ?? "MCP initialize 失败" };
+    }
+
+    // 按 MCP 规范发送 initialized 通知（部分服务端要求收到后才允许 tools/list）
+    await postRpc({ jsonrpc: "2.0", method: "notifications/initialized" }).catch(() => {});
+
+    const allTools = [];
+    let cursor = undefined;
+    for (let page = 0; page < 10; page++) {
+      const reqId = 2 + page;
+      const list = await postRpc({
+        jsonrpc: "2.0",
+        id: reqId,
+        method: "tools/list",
+        params: cursor ? { cursor } : {},
+      });
+      if (!list.response.ok) {
+        return {
+          ok: false,
+          status: list.response.status,
+          error: `拉取工具失败 HTTP ${list.response.status}：${list.text.slice(0, 200)}`,
+        };
+      }
+      const rpc = parseMcpRpcPayload(list.text, reqId);
+      if (rpc?.error) {
+        return { ok: false, error: rpc.error.message ?? "tools/list 返回错误" };
+      }
+      const tools = Array.isArray(rpc?.result?.tools) ? rpc.result.tools : [];
+      for (const tool of tools) {
+        if (tool?.name) {
+          allTools.push({
+            name: String(tool.name),
+            description: String(tool.description ?? ""),
+          });
+        }
+      }
+      cursor = rpc?.result?.nextCursor;
+      if (!cursor) break;
+    }
+
+    return { ok: true, tools: allTools };
+  } catch (error) {
+    return {
+      ok: false,
+      error: error.name === "AbortError" ? "连接超时" : error.message,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchMcpToolsViaSse(sseUrl, headerMap, signal) {
+  const response = await fetch(sseUrl, { headers: headerMap, signal });
+  if (!response.ok) {
+    response.body?.cancel().catch(() => {});
+    return { ok: false, status: response.status, error: `HTTP ${response.status}` };
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let currentEvent = "message";
+  let dataLines = [];
+  let messageEndpoint = null;
+  let initDone = false;
+  const tools = [];
+
+  const postToEndpoint = async (body) => {
+    const res = await fetch(messageEndpoint, {
+      method: "POST",
+      headers: { ...headerMap, "Content-Type": "application/json" },
+      signal,
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(`POST ${res.status}`);
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (line === "") {
+          const data = dataLines.join("\n").trim();
+          dataLines = [];
+          const eventName = currentEvent;
+          currentEvent = "message";
+          if (!data) continue;
+          if (eventName === "endpoint" && !messageEndpoint) {
+            messageEndpoint = new URL(data, sseUrl).toString();
+            await postToEndpoint({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "initialize",
+              params: {
+                protocolVersion: "2024-11-05",
+                capabilities: {},
+                clientInfo: { name: "rikkahub-config-server", version: "1.0.0" },
+              },
+            });
+          } else {
+            let rpc = null;
+            try {
+              rpc = JSON.parse(data);
+            } catch {
+              continue;
+            }
+            if (rpc?.id === 1 && !initDone) {
+              if (rpc.error) return { ok: false, error: rpc.error.message ?? "initialize 失败" };
+              initDone = true;
+              await postToEndpoint({ jsonrpc: "2.0", method: "notifications/initialized" }).catch(() => {});
+              await postToEndpoint({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
+            } else if (rpc?.id === 2) {
+              if (rpc.error) return { ok: false, error: rpc.error.message ?? "tools/list 失败" };
+              for (const tool of rpc?.result?.tools ?? []) {
+                if (tool?.name) {
+                  tools.push({ name: String(tool.name), description: String(tool.description ?? "") });
+                }
+              }
+              return { ok: true, tools };
+            }
+          }
+        } else if (line.startsWith("event:")) {
+          currentEvent = line.slice(6).trim();
+        } else if (line.startsWith("data:")) {
+          dataLines.push(line.slice(5).trim());
+        }
+      }
+    }
+    return { ok: false, error: "SSE 连接提前关闭，未拿到工具列表" };
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+}
+
 function sendJson(res, status, body) {
   const text = JSON.stringify(body, null, 2);
   res.writeHead(status, {
@@ -966,13 +1257,13 @@ function sendJson(res, status, body) {
   res.end(text);
 }
 
-function readBody(req) {
+function readBody(req, maxBytes = 4 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     req.on("data", (chunk) => {
       size += chunk.length;
-      if (size > 4 * 1024 * 1024) {
+      if (size > maxBytes) {
         reject(new Error("请求体太大"));
         req.destroy();
         return;
@@ -984,18 +1275,190 @@ function readBody(req) {
   });
 }
 
+/**
+ * 校验客户端请求携带的 6 位用户识别码（/rikkahub.json 与 /skills/*.zip 共用）。
+ * 失败时直接返回 { ok: false, status, error }；成功返回 { ok: true, userCode, user }。
+ */
+async function authenticateClientUser(url, ip) {
+  const userCode = (url.searchParams.get("user") ?? "").trim();
+  const users = await readUsers();
+  // 必须严格校验格式并用 Object.hasOwn，防止传入 toString/__proto__ 等原型属性绕过鉴权
+  const user =
+    USER_CODE_PATTERN.test(userCode) && Object.hasOwn(users, userCode) ? users[userCode] : null;
+  if (!user) {
+    // 无效尝试：同步计费，超预算回 429，否则回 401
+    if (!chargeInvalidAttempt(ip)) {
+      return { ok: false, status: 429, error: "识别码试错次数过多，请稍后再试" };
+    }
+    return { ok: false, status: 401, error: userCode ? "用户识别码无效" : "缺少用户识别码" };
+  }
+  // 识别码到期后不再下发。码本身是对的，只是过期了，所以不计入失败次数
+  if (codeState(user).expired) {
+    return { ok: false, status: 403, error: "识别码已过期，请联系管理员续期" };
+  }
+  return { ok: true, userCode, user };
+}
+
+/**
+ * 用技能库的真实元数据补全 config.skills（sha256、size、downloadPath）。
+ * 保存配置时检查所有勾选下发的技能必须已在技能库中安装，避免下发 404 条目。
+ */
+function enrichConfigSkills(skills, skillIndex, { filterEnabled = false, requireInstalled = false } = {}) {
+  const errors = [];
+  const enriched = [];
+  for (const [index, skill] of (skills ?? []).entries()) {
+    const enabled = skill.enabled !== false;
+    if (filterEnabled && !enabled) continue;
+    const meta = Object.hasOwn(skillIndex, skill.name) ? skillIndex[skill.name] : null;
+    if (!meta) {
+      if (requireInstalled) {
+        errors.push(`skills[${index}] 指向未安装的技能：${skill.name}`);
+      }
+      continue;
+    }
+    enriched.push({
+      name: meta.name,
+      locked: skill.locked !== false,
+      enabled,
+      sha256: meta.sha256,
+      size: meta.size,
+      downloadPath: `/skills/${encodeURIComponent(meta.name)}.zip`,
+    });
+  }
+  return { skills: enriched, errors };
+}
+
+/**
+ * 将当前配置里已勾选下发的技能同步到只读公开目录（published/），
+ * 未勾选下发的技能只留在 0700 的私有技能库（files/）中，避免同机 SSH 工作区里的 AI 看到未下发技能。
+ */
+async function syncPublishedSkillsForConfig(config) {
+  const activeNames = (config?.skills ?? [])
+    .filter((item) => item && item.enabled !== false && item.name)
+    .map((item) => item.name);
+  await skillStore.syncPublishedSkills(activeNames);
+}
+
+/**
+ * 对配置对象里的敏感凭据打码脱敏，供后台预览（不影响实际下发）。
+ * 保留极少量前后字符以便管理员核对是不是期望的那把密钥。
+ */
+function maskSecretValue(value) {
+  const text = String(value ?? "");
+  if (!text) return "";
+  if (text.includes("PRIVATE KEY")) return "-----BEGIN PRIVATE KEY----- (已脱敏) -----END PRIVATE KEY-----";
+  if (text.length <= 8) return "••••••••";
+  return `${text.slice(0, 4)}••••${text.slice(-4)}`;
+}
+
+function maskSensitiveConfig(config) {
+  const clone = JSON.parse(JSON.stringify(config ?? {}));
+  const maskHeaders = (list) => {
+    for (const item of list ?? []) {
+      if (item && typeof item.value === "string" && item.value) {
+        item.value = maskSecretValue(item.value);
+      }
+    }
+  };
+  for (const provider of clone.providers ?? []) {
+    if (provider.apiKey) provider.apiKey = maskSecretValue(provider.apiKey);
+    maskHeaders(provider.customHeaders);
+  }
+  for (const mcp of clone.mcpServers ?? []) {
+    maskHeaders(mcp.headers);
+  }
+  for (const ws of clone.workspaces ?? []) {
+    if (ws.password) ws.password = maskSecretValue(ws.password);
+    if (ws.privateKey) ws.privateKey = maskSecretValue(ws.privateKey);
+    if (ws.passphrase) ws.passphrase = maskSecretValue(ws.passphrase);
+    if (ws.jumpHost) {
+      if (ws.jumpHost.password) ws.jumpHost.password = maskSecretValue(ws.jumpHost.password);
+      if (ws.jumpHost.privateKey) ws.jumpHost.privateKey = maskSecretValue(ws.jumpHost.privateKey);
+      if (ws.jumpHost.passphrase) ws.jumpHost.passphrase = maskSecretValue(ws.jumpHost.passphrase);
+    }
+  }
+  return clone;
+}
+
+/**
+ * 组装某位用户最终拉取到的生效配置（/rikkahub.json 与 /api/users/:code/preview 共用）。
+ */
+function buildEffectiveUserConfig(base, userCode, user, skillIndex) {
+  const config = applyUserOverrides(base, user);
+  assignWorkspaceDirs(config, userCode, user?.name, base);
+  config.skills = enrichConfigSkills(config.skills, skillIndex, { filterEnabled: true }).skills;
+  config.version = base.version + (Number(user?.version) || 0);
+  const expiresAt = codeState(user).expiresAt;
+  if (expiresAt) config.codeExpiresAt = new Date(expiresAt).toISOString();
+  return config;
+}
+
+/**
+ * 当基础配置里某 MCP 未填请求头（仅按用户单独配了覆盖头）时，
+ * 供测试连接与拉取工具列表借用首个用户的覆盖头（绝不回传给浏览器）。
+ */
+async function findFallbackMcpHeaders(mcpKey) {
+  if (!mcpKey) return null;
+  const users = await readUsers();
+  return (
+    Object.values(users)
+      .map((u) => u?.overrides?.mcpServers?.[mcpKey]?.headers)
+      .find((list) => Array.isArray(list) && list.length > 0) ?? null
+  );
+}
+
+/**
+ * 当已在下发清单中的技能被重新导入/更新时，同步刷新 config.skills 中的 sha256/size 并递增版本号，
+ * 这样客户端下次同步会自动拉取新版技能包。
+ */
+async function syncUpdatedSkillsToConfig(updatedEntries) {
+  if (!updatedEntries || updatedEntries.length === 0) return null;
+  const byName = new Map(updatedEntries.map((entry) => [entry.name, entry]));
+  const current = await readConfig();
+  let changed = false;
+  const nextSkills = (current.skills ?? []).map((item) => {
+    const entry = byName.get(item.name);
+    if (!entry) return item;
+    if (item.sha256 !== entry.sha256 || item.size !== entry.size) {
+      changed = true;
+      return {
+        ...item,
+        sha256: entry.sha256,
+        size: entry.size,
+        downloadPath: `/skills/${encodeURIComponent(entry.name)}.zip`,
+      };
+    }
+    return item;
+  });
+  if (!changed) return null;
+  current.skills = nextSkills;
+  current.version += 1;
+  await writeConfig(current);
+  await syncPublishedSkillsForConfig(current);
+  return current.version;
+}
+
 const server = http.createServer(async (req, res) => {
   const started = Date.now();
   const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
   const ip = clientIp(req);
   let status = 200;
   let failure = null;
+  let logKind = "admin";
+  let logUserCode = null;
 
   try {
-    // 图标随便看；下发接口用识别码鉴权；其余（管理页、后台接口）都要密码
+    // 图标随便看；下发接口（配置与技能包）用识别码鉴权；其余（管理页、后台接口）都要密码
     const isPublicAsset =
       url.pathname === "/logo.png" || url.pathname === "/favicon.ico";
-    const isClientEndpoint = url.pathname === "/rikkahub.json";
+    const isSkillDownload =
+      req.method === "GET" && url.pathname.startsWith("/skills/") && url.pathname.endsWith(".zip");
+    const isClientEndpoint = url.pathname === "/rikkahub.json" || isSkillDownload;
+    if (isClientEndpoint) {
+      logKind = "client";
+      const rawCode = (url.searchParams.get("user") ?? "").trim();
+      if (USER_CODE_PATTERN.test(rawCode)) logUserCode = rawCode;
+    }
     if (!isPublicAsset && !isClientEndpoint && !isAuthorized(req)) {
       status = 401;
       res.writeHead(401, {
@@ -1014,37 +1477,28 @@ const server = http.createServer(async (req, res) => {
         "Cache-Control": "no-store",
       });
       res.end(html);
+    } else if (req.method === "GET" && (url.pathname === "/app.css" || url.pathname === "/app.js")) {
+      const filename = url.pathname.slice(1);
+      const content = await fs.readFile(path.join(HERE, filename), "utf8");
+      const contentType = filename.endsWith(".css")
+        ? "text/css; charset=utf-8"
+        : "application/javascript; charset=utf-8";
+      res.writeHead(200, {
+        "Content-Type": contentType,
+        "Content-Length": Buffer.byteLength(content),
+        "Cache-Control": "no-store",
+      });
+      res.end(content);
     } else if (req.method === "GET" && url.pathname === "/rikkahub.json") {
       // 客户端拉取配置的唯一入口。必须带有效的用户识别码，否则一律拒绝：
       // 配置里有 API Key，不能谁扫到地址就能拿走
-      const userCode = (url.searchParams.get("user") ?? "").trim();
-      const users = await readUsers();
-      // 必须严格校验格式并用 Object.hasOwn，防止传入 toString/__proto__ 等原型属性绕过鉴权
-      const user =
-        USER_CODE_PATTERN.test(userCode) && Object.hasOwn(users, userCode) ? users[userCode] : null;
-      if (!user) {
-        // 无效尝试：同步计费，超预算回 429，否则回 401
-        if (!chargeInvalidAttempt(ip)) {
-          status = 429;
-          sendJson(res, 429, { error: "识别码试错次数过多，请稍后再试" });
-          return;
-        }
-        status = 401;
-        sendJson(res, 401, {
-          error: userCode ? "用户识别码无效" : "缺少用户识别码",
-        });
+      const auth = await authenticateClientUser(url, ip);
+      if (!auth.ok) {
+        status = auth.status;
+        sendJson(res, auth.status, { error: auth.error });
         return;
       }
-      // 成功不清零失败计数：否则只要持有一个有效码，
-      // 交替使用「有效码 + 错误码」就能把失败计数无限清零，限流形同虚设
-      // 有效码也不看限流状态：别人刷爆预算不该连累正常用户
-
-      // 识别码到期后不再下发。码本身是对的，只是过期了，所以不计入失败次数
-      if (codeState(user).expired) {
-        status = 403;
-        sendJson(res, 403, { error: "识别码已过期，请联系管理员续期" });
-        return;
-      }
+      const { userCode, user } = auth;
       // 记一次使用时间并自动续期（码值不变，到期时间顺延）
       let codeExpiresAt = codeState(user).expiresAt;
       try {
@@ -1060,13 +1514,11 @@ const server = http.createServer(async (req, res) => {
         log({ level: "error", message: `记录使用时间失败：${error.message}` });
       }
       const base = await readConfig();
-      const config = applyUserOverrides(base, user);
-      // 远程目录按用户分：同一个工作区，不同用户连过去看到的是各自的子目录
-      assignWorkspaceDirs(config, userCode, user?.name, base);
-      // 基础配置和用户覆盖各自递增版本号，累加后仍然单调递增
-      config.version = base.version + (Number(user.version) || 0);
-      // 顺带把有效期告诉客户端，App 里可以显示「还剩多少天」
-      if (codeExpiresAt) config.codeExpiresAt = new Date(codeExpiresAt).toISOString();
+      const skillIndex = await skillStore.readIndex();
+      const userForBuild = codeExpiresAt
+        ? { ...user, codeExpiresAt: new Date(codeExpiresAt).toISOString() }
+        : user;
+      const config = buildEffectiveUserConfig(base, userCode, userForBuild, skillIndex);
       const text = `${JSON.stringify(config, null, 2)}\n`;
       res.writeHead(200, {
         "Content-Type": "application/json; charset=utf-8",
@@ -1077,16 +1529,58 @@ const server = http.createServer(async (req, res) => {
         "X-Code-Expires-At": codeExpiresAt ? new Date(codeExpiresAt).toISOString() : "",
       });
       res.end(text);
-    } else if (req.method === "GET" && url.pathname === "/favicon.ico") {
-      const icon = await fs.readFile(path.join(ROOT, "app/src/main/res/mipmap-xxxhdpi/ic_launcher.png"));
+    } else if (isSkillDownload) {
+      // 客户端按需下载技能包：与 /rikkahub.json 走同一套识别码鉴权与限流
+      const auth = await authenticateClientUser(url, ip);
+      if (!auth.ok) {
+        status = auth.status;
+        sendJson(res, auth.status, { error: auth.error });
+        return;
+      }
+      let skillName;
+      try {
+        skillName = decodeURIComponent(url.pathname.slice("/skills/".length, -".zip".length));
+      } catch {
+        status = 400;
+        sendJson(res, 400, { error: "无效的技能名" });
+        return;
+      }
+      if (validateSkillName(skillName)) {
+        status = 400;
+        sendJson(res, 400, { error: "无效的技能名" });
+        return;
+      }
+      // 只允许下载当前勾选下发的技能，未下发的技能库条目不对外暴露
+      const base = await readConfig();
+      const active = (base.skills ?? []).some(
+        (item) => item.name === skillName && item.enabled !== false,
+      );
+      if (!active) {
+        status = 404;
+        sendJson(res, 404, { error: "该技能未下发或不存在" });
+        return;
+      }
+      const bundle = await skillStore.readSkillBundle(skillName);
+      if (!bundle) {
+        status = 404;
+        sendJson(res, 404, { error: "技能包不存在" });
+        return;
+      }
       res.writeHead(200, {
-        "Content-Type": "image/png",
-        "Content-Length": icon.length,
-        "Cache-Control": "no-cache",
+        "Content-Type": "application/zip",
+        "Content-Length": bundle.buffer.length,
+        ETag: `"${bundle.meta.sha256}"`,
+        "Cache-Control": "no-store",
       });
-      res.end(icon);
-    } else if (req.method === "GET" && url.pathname === "/logo.png") {
-      const icon = await fs.readFile(path.join(ROOT, "app/src/main/res/mipmap-xxxhdpi/ic_launcher.png"));
+      res.end(bundle.buffer);
+    } else if (req.method === "GET" && (url.pathname === "/favicon.ico" || url.pathname === "/logo.png")) {
+      // 独立部署到服务器时没有仓库里的 app/ 目录，优先读同目录的 logo.png
+      let icon;
+      try {
+        icon = await fs.readFile(path.join(HERE, "logo.png"));
+      } catch {
+        icon = await fs.readFile(path.join(ROOT, "app/src/main/res/mipmap-xxxhdpi/ic_launcher.png"));
+      }
       res.writeHead(200, {
         "Content-Type": "image/png",
         "Content-Length": icon.length,
@@ -1112,14 +1606,23 @@ const server = http.createServer(async (req, res) => {
         }
       }
       const revokedCodes = await readRevokedCodes();
+      const installedSkills = await skillStore.listSkills();
+      const publishedSkills = (config.skills ?? [])
+        .filter((item) => item && item.enabled !== false)
+        .map((item) => item.name);
       sendJson(res, 200, {
         configPath: CONFIG_PATH,
+        skillsDir: SKILLS_DIR,
+        uptimeSeconds: Math.floor((Date.now() - SERVER_STARTED_AT) / 1000),
         version: config.version,
         schemaVersion: config.schemaVersion,
         providers: config.providers.length,
         assistants: config.assistants.length,
         mcpServers: config.mcpServers.length,
         workspaces: (config.workspaces ?? []).length,
+        skills: publishedSkills.length,
+        publishedSkills,
+        installedSkills: installedSkills.length,
         endpoint: "/rikkahub.json",
         userCount: Object.keys(users).length,
         expiredUserCount,
@@ -1137,9 +1640,58 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: `JSON 解析失败：${error.message}` });
         return;
       }
-      const result = await probeMcp(parsed ?? {});
+      const probeStart = Date.now();
+      let result = await probeMcp(parsed ?? {});
+      let usedUserFallback = false;
+      if (
+        !result.ok &&
+        (result.status === 401 || result.status === 403 || !(parsed?.headers ?? []).length) &&
+        parsed?.key
+      ) {
+        const fallbackHeaders = await findFallbackMcpHeaders(parsed.key);
+        if (fallbackHeaders) {
+          result = await probeMcp({ ...parsed, headers: fallbackHeaders });
+          usedUserFallback = true;
+        }
+      }
       status = result.ok ? 200 : 502;
-      sendJson(res, status, result);
+      sendJson(res, status, {
+        ...result,
+        ms: Date.now() - probeStart,
+        ...(usedUserFallback ? { usedUserFallback: true } : {}),
+      });
+    } else if (req.method === "POST" && url.pathname === "/api/mcp/tools") {
+      const body = await readBody(req);
+      let parsed;
+      try {
+        parsed = JSON.parse(body);
+      } catch (error) {
+        status = 400;
+        sendJson(res, 400, { error: `JSON 解析失败：${error.message}` });
+        return;
+      }
+      const fetchStart = Date.now();
+      let result = await fetchMcpTools(parsed ?? {});
+      let usedUserFallback = false;
+      // 部分 MCP 服务在基础配置里没填密钥、只给每个用户单独配了覆盖头（如 Finance/Memory）：
+      // 拉取工具遇到 401/403 时，自动借用 users.json 里该 MCP 的首个用户覆盖头重试（不把密钥透回前端）
+      if (
+        !result.ok &&
+        (result.status === 401 || result.status === 403 || !(parsed?.headers ?? []).length) &&
+        parsed?.key
+      ) {
+        const fallbackHeaders = await findFallbackMcpHeaders(parsed.key);
+        if (fallbackHeaders) {
+          result = await fetchMcpTools({ ...parsed, headers: fallbackHeaders });
+          usedUserFallback = true;
+        }
+      }
+      status = result.ok ? 200 : 502;
+      sendJson(res, status, {
+        ...result,
+        ms: Date.now() - fetchStart,
+        ...(usedUserFallback ? { usedUserFallback: true } : {}),
+      });
     } else if (req.method === "GET" && url.pathname === "/api/users") {
       const users = await readUsers();
       const base = await readConfig();
@@ -1352,6 +1904,36 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       sendJson(res, 200, { saved: true, users: saved });
+    } else if (
+      req.method === "GET" &&
+      url.pathname.startsWith("/api/users/") &&
+      url.pathname.endsWith("/preview")
+    ) {
+      const code = decodeURIComponent(
+        url.pathname.slice("/api/users/".length, -"/preview".length),
+      ).trim();
+      if (!USER_CODE_PATTERN.test(code)) {
+        status = 400;
+        sendJson(res, 400, { error: `识别码必须是 ${USER_CODE_LENGTH} 位数字` });
+        return;
+      }
+      const users = await readUsers();
+      const user = Object.hasOwn(users, code) ? users[code] : null;
+      if (!user) {
+        status = 404;
+        sendJson(res, 404, { error: "没有这个用户" });
+        return;
+      }
+      const base = await readConfig();
+      const skillIndex = await skillStore.readIndex();
+      const effective = buildEffectiveUserConfig(base, code, user, skillIndex);
+      const mask = url.searchParams.get("mask") !== "0";
+      sendJson(res, 200, {
+        code,
+        name: user.name ?? "",
+        masked: mask,
+        config: mask ? maskSensitiveConfig(effective) : effective,
+      });
     } else if (req.method === "DELETE" && url.pathname.startsWith("/api/users/")) {
       // 删掉用户，并把它的码作废。
       // 作废是必须的：这个码不能再被生成出来发给另一个人，
@@ -1383,6 +1965,16 @@ const server = http.createServer(async (req, res) => {
       }
       sendJson(res, 200, { deleted: true, code, revoked: [code] });
     } else if (req.method === "POST" && url.pathname === "/api/users/generate") {
+      let initialName = "";
+      try {
+        const body = await readBody(req, 16 * 1024);
+        if (body && body.trim()) {
+          const parsed = JSON.parse(body);
+          if (typeof parsed?.name === "string") initialName = parsed.name.trim().slice(0, 64);
+        }
+      } catch {
+        // 允许空请求体（兼容旧调用方）
+      }
       const now = Date.now();
       let code = null;
       // 走串行写：生成码的同时可能有客户端在同步、更新 lastUsedAt，直接整表写回会丢更新。
@@ -1392,7 +1984,7 @@ const server = http.createServer(async (req, res) => {
         code = generateUserCode(users, revoked);
         if (!code) return false;
         users[code] = {
-          name: "",
+          name: initialName,
           version: 0,
           overrides: {},
           codeIssuedAt: new Date(now).toISOString(),
@@ -1407,10 +1999,267 @@ const server = http.createServer(async (req, res) => {
       }
       sendJson(res, 200, {
         code,
+        name: initialName,
         codeExpiresAt: new Date(now + CODE_TTL_DAYS * DAY_MS).toISOString(),
       });
     } else if (req.method === "GET" && url.pathname === "/api/logs") {
-      sendJson(res, 200, logs.slice(-50).reverse());
+      sendJson(res, 200, logs.slice(-80).reverse());
+    } else if (req.method === "GET" && url.pathname === "/api/skills") {
+      const skills = await skillStore.listSkills();
+      sendJson(res, 200, { skills });
+    } else if (req.method === "POST" && url.pathname === "/api/skills/inspect") {
+      // 允许较大的请求体，用于上传本地 .zip 技能包（Base64 膨胀约 1.33x）
+      const body = await readBody(req, Math.ceil(MAX_ARCHIVE_BYTES * 1.4));
+      let parsed;
+      try {
+        parsed = JSON.parse(body);
+      } catch (error) {
+        status = 400;
+        sendJson(res, 400, { error: `JSON 解析失败：${error.message}` });
+        return;
+      }
+      let discovered = [];
+      let sourceMeta = null;
+      try {
+        if (parsed?.url) {
+          const info = parseGitHubUrl(parsed.url);
+          if (!info) {
+            status = 400;
+            sendJson(res, 400, {
+              error: "不支持的链接，请填写 GitHub 仓库或子目录地址（例如 https://github.com/anthropics/skills）",
+            });
+            return;
+          }
+          const archive = await fetchGitHubArchive(info);
+          // GitHub 归档顶层自带 <repo>-<ref>/ 目录，剥离一层后才是仓库根路径
+          const files = extractTarGz(archive, { stripComponents: 1 });
+          discovered = discoverSkillsFromFiles(files, info.subpath);
+          sourceMeta = {
+            type: "github",
+            url: info.canonicalUrl,
+            owner: info.owner,
+            repo: info.repo,
+            ref: info.ref,
+            subpath: info.subpath,
+          };
+        } else if (parsed?.contentBase64) {
+          const filename = String(parsed.filename ?? "upload").trim();
+          const buffer = Buffer.from(String(parsed.contentBase64), "base64");
+          if (buffer.length === 0) {
+            status = 400;
+            sendJson(res, 400, { error: "上传的文件为空" });
+            return;
+          }
+          if (buffer.length > MAX_ARCHIVE_BYTES) {
+            status = 400;
+            sendJson(res, 400, { error: "上传文件超过体积上限" });
+            return;
+          }
+          const isZip =
+            filename.toLowerCase().endsWith(".zip") ||
+            (buffer.length >= 4 && buffer[0] === 0x50 && buffer[1] === 0x4b);
+          const files = isZip
+            ? extractZip(buffer)
+            : new Map([["SKILL.md", buffer]]);
+          discovered = discoverSkillsFromFiles(files);
+          sourceMeta = {
+            type: "upload",
+            filename,
+          };
+        } else {
+          status = 400;
+          sendJson(res, 400, { error: "请提供 GitHub 链接或上传技能文件" });
+          return;
+        }
+      } catch (error) {
+        status = 400;
+        failure = error.message;
+        sendJson(res, 400, { error: error.message });
+        return;
+      }
+
+      if (discovered.length === 0) {
+        status = 404;
+        sendJson(res, 404, { error: "未在目标中发现任何 SKILL.md 技能文件" });
+        return;
+      }
+
+      const existing = await skillStore.readIndex();
+      const scanId = putSkillScan({ source: sourceMeta, candidates: discovered });
+      sendJson(res, 200, {
+        scanId,
+        source: sourceMeta,
+        skills: discovered.map((item) => ({
+          id: item.id,
+          valid: item.valid,
+          error: item.error,
+          name: item.name,
+          description: item.description,
+          compatibility: item.compatibility,
+          subpath: item.subpath,
+          fileCount: item.fileCount,
+          size: item.size,
+          exists: item.valid && Object.hasOwn(existing, item.name),
+        })),
+      });
+    } else if (req.method === "POST" && url.pathname === "/api/skills/install") {
+      const body = await readBody(req);
+      let parsed;
+      try {
+        parsed = JSON.parse(body);
+      } catch (error) {
+        status = 400;
+        sendJson(res, 400, { error: `JSON 解析失败：${error.message}` });
+        return;
+      }
+      const scan = getSkillScan(String(parsed?.scanId ?? ""));
+      if (!scan) {
+        status = 410;
+        sendJson(res, 410, { error: "扫描结果已过期，请重新识别" });
+        return;
+      }
+      const selectedIds = new Set(Array.isArray(parsed?.skillIds) ? parsed.skillIds : []);
+      if (selectedIds.size === 0) {
+        status = 400;
+        sendJson(res, 400, { error: "请至少勾选一个技能" });
+        return;
+      }
+      const targets = scan.candidates.filter((item) => selectedIds.has(item.id) && item.valid);
+      if (targets.length === 0) {
+        status = 400;
+        sendJson(res, 400, { error: "所选条目里没有通过校验的技能" });
+        return;
+      }
+      const installed = [];
+      for (const item of targets) {
+        const source =
+          scan.source?.type === "github"
+            ? { ...scan.source, subpath: item.subpath }
+            : scan.source;
+        const entry = await skillStore.installSkill({
+          name: item.name,
+          description: item.description,
+          compatibility: item.compatibility,
+          files: item.files,
+          source,
+        });
+        installed.push(entry);
+      }
+      // 如果覆盖安装了已经在下发清单里的技能，顺手同步 sha256 并推高版本
+      const bumpedVersion = await syncUpdatedSkillsToConfig(installed);
+      sendJson(res, 200, {
+        installed,
+        ...(bumpedVersion !== null ? { configVersion: bumpedVersion } : {}),
+      });
+    } else if (
+      req.method === "GET" &&
+      url.pathname.startsWith("/api/skills/") &&
+      url.pathname.endsWith("/preview")
+    ) {
+      let skillName;
+      try {
+        skillName = decodeURIComponent(
+          url.pathname.slice("/api/skills/".length, -"/preview".length),
+        );
+      } catch {
+        status = 400;
+        sendJson(res, 400, { error: "无效的技能名" });
+        return;
+      }
+      const preview = await skillStore.readSkillPreview(skillName);
+      if (!preview) {
+        status = 404;
+        sendJson(res, 404, { error: "没有这个技能" });
+        return;
+      }
+      sendJson(res, 200, preview);
+    } else if (
+      req.method === "POST" &&
+      url.pathname.startsWith("/api/skills/") &&
+      url.pathname.endsWith("/update")
+    ) {
+      let skillName;
+      try {
+        skillName = decodeURIComponent(
+          url.pathname.slice("/api/skills/".length, -"/update".length),
+        );
+      } catch {
+        status = 400;
+        sendJson(res, 400, { error: "无效的技能名" });
+        return;
+      }
+      const existing = await skillStore.getSkill(skillName);
+      if (!existing) {
+        status = 404;
+        sendJson(res, 404, { error: "没有这个技能" });
+        return;
+      }
+      if (existing.source?.type !== "github") {
+        status = 400;
+        sendJson(res, 400, { error: "本地上传的技能不支持在线更新，请重新上传覆盖" });
+        return;
+      }
+      try {
+        const archive = await fetchGitHubArchive(existing.source);
+        const files = extractTarGz(archive, { stripComponents: 1 });
+        const discovered = discoverSkillsFromFiles(files, existing.source.subpath ?? "");
+        const matched = discovered.find((item) => item.valid && item.name === skillName);
+        if (!matched) {
+          status = 404;
+          sendJson(res, 404, { error: `上游仓库中未找到同名有效技能：${skillName}` });
+          return;
+        }
+        const prevSha = existing.sha256;
+        const entry = await skillStore.installSkill({
+          name: matched.name,
+          description: matched.description,
+          compatibility: matched.compatibility,
+          files: matched.files,
+          source: { ...existing.source, subpath: matched.subpath },
+        });
+        const bumpedVersion = await syncUpdatedSkillsToConfig([entry]);
+        sendJson(res, 200, {
+          updated: true,
+          changed: prevSha !== entry.sha256,
+          skill: entry,
+          ...(bumpedVersion !== null ? { configVersion: bumpedVersion } : {}),
+        });
+      } catch (error) {
+        status = 502;
+        failure = error.message;
+        sendJson(res, 502, { error: `更新失败：${error.message}` });
+      }
+    } else if (req.method === "DELETE" && url.pathname.startsWith("/api/skills/")) {
+      let skillName;
+      try {
+        skillName = decodeURIComponent(url.pathname.slice("/api/skills/".length));
+      } catch {
+        status = 400;
+        sendJson(res, 400, { error: "无效的技能名" });
+        return;
+      }
+      const deleted = await skillStore.removeSkill(skillName);
+      if (!deleted) {
+        status = 404;
+        sendJson(res, 404, { error: "没有这个技能" });
+        return;
+      }
+      // 如果这个技能原本在勾选下发的清单里，一并移除并推高版本，让客户端自动删除并禁用
+      const current = await readConfig();
+      const before = (current.skills ?? []).length;
+      current.skills = (current.skills ?? []).filter((item) => item.name !== skillName);
+      let configVersion = null;
+      if (current.skills.length !== before) {
+        current.version += 1;
+        await writeConfig(current);
+        configVersion = current.version;
+      }
+      await syncPublishedSkillsForConfig(current);
+      sendJson(res, 200, {
+        deleted: true,
+        name: skillName,
+        ...(configVersion !== null ? { configVersion } : {}),
+      });
     } else if (req.method === "PUT" && url.pathname === "/api/config") {
       const body = await readBody(req);
       let parsed;
@@ -1423,30 +2272,44 @@ const server = http.createServer(async (req, res) => {
       }
       const candidate = sanitize({ ...emptyConfig(), ...parsed });
       const errors = validate(candidate);
+      const skillIndex = await skillStore.readIndex();
+      const enrichedSkills = enrichConfigSkills(candidate.skills, skillIndex, {
+        requireInstalled: true,
+      });
+      errors.push(...enrichedSkills.errors);
       if (errors.length > 0) {
         status = 400;
         failure = errors.join("; ");
         sendJson(res, 400, { error: "配置校验未通过", errors });
         return;
       }
+      candidate.skills = enrichedSkills.skills;
       const current = await readConfig();
       // 保存即发布：版本号单调递增，客户端只在版本变大时才应用
       candidate.version = Math.max(current.version + 1, Number(candidate.version) || 0);
       await writeConfig(candidate);
+      await syncPublishedSkillsForConfig(candidate);
       sendJson(res, 200, { saved: true, version: candidate.version });
     } else if (req.method === "POST" && url.pathname === "/api/config/bump") {
       // 手动改过 JSON 文件后调这个接口发布：必须走和 PUT /api/config 同一套
       // sanitize + validate，否则手改坏的配置会被原样推给所有手机
       const current = sanitize(await readConfig());
       const errors = validate(current);
+      const skillIndex = await skillStore.readIndex();
+      const enrichedSkills = enrichConfigSkills(current.skills, skillIndex, {
+        requireInstalled: true,
+      });
+      errors.push(...enrichedSkills.errors);
       if (errors.length > 0) {
         status = 400;
         failure = errors.join("; ");
         sendJson(res, 400, { error: "配置校验未通过，版本号未改动", errors });
         return;
       }
+      current.skills = enrichedSkills.skills;
       current.version += 1;
       await writeConfig(current);
+      await syncPublishedSkillsForConfig(current);
       sendJson(res, 200, { version: current.version });
     } else {
       status = 404;
@@ -1457,11 +2320,13 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 500, { error: error.message });
   } finally {
     log({
+      kind: logKind,
       method: req.method,
       path: url.pathname,
       ip,
       status,
       ms: Date.now() - started,
+      ...(logUserCode ? { userCode: logUserCode } : {}),
       ...(failure ? { error: failure } : {}),
     });
   }
@@ -1474,6 +2339,9 @@ const isEntryPoint = process.argv[1] && path.resolve(process.argv[1]) === fileUR
 
 if (isEntryPoint) {
   await loadAdminPassword();
+  await syncPublishedSkillsForConfig(await readConfig()).catch((error) => {
+    log({ level: "error", message: `启动同步已下发技能目录失败：${error.message}` });
+  });
   server.listen(PORT, HOST, () => {
     const addresses = Object.values(os.networkInterfaces())
       .flat()
@@ -1493,6 +2361,7 @@ if (isEntryPoint) {
       console.log(`  局域网:   http://${address}:${PORT}/rikkahub.json`);
     }
     console.log(`  配置文件: ${CONFIG_PATH}`);
+    console.log(`  技能目录: ${SKILLS_DIR}`);
     console.log("按 Ctrl+C 停止");
     if (process.env.TRUST_PROXY && !process.env.TRUSTED_PROXIES) {
       console.warn(
@@ -1510,11 +2379,14 @@ if (isEntryPoint) {
 export {
   applyUserOverrides,
   assignWorkspaceDirs,
+  buildEffectiveUserConfig,
   clientIp,
+  enrichConfigSkills,
   forwardedIp,
   codeState,
   generateUserCode,
   chargeInvalidAttempt,
+  maskSensitiveConfig,
   rateLimitSnapshot,
   resolveRemoteDir,
   sanitize,

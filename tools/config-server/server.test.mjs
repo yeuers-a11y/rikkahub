@@ -9,12 +9,14 @@ import test from "node:test";
 import {
   applyUserOverrides,
   assignWorkspaceDirs,
+  buildEffectiveUserConfig,
   CODE_HARD_MAX_DAYS,
   CODE_TTL_DAYS,
   codeState,
   forwardedIp,
   generateUserCode,
   KEY_PATTERN,
+  maskSensitiveConfig,
   MAX_GLOBAL_FAILS_PER_HOUR,
   chargeInvalidAttempt,
   resolveRemoteDir,
@@ -76,6 +78,25 @@ test("MCP 地址必须是 http/https", () => {
   const config = baseConfig();
   config.mcpServers[0].url = "file:///etc/passwd";
   assert.ok(validate(config).some((error) => error.includes("必须以 http")));
+});
+
+test("MCP enabledTools 白名单支持去重保留，非数组或空工具名会被拒绝", () => {
+  const config = baseConfig();
+  config.mcpServers[0].enabledTools = ["tool_a", " tool_b ", "tool_a", ""];
+  const cleaned = sanitize(config);
+  assert.deepEqual(cleaned.mcpServers[0].enabledTools, ["tool_a", "tool_b"]);
+  assert.deepEqual(validate(cleaned), []);
+
+  // 空数组是合法白名单（表示禁用该 MCP 全部工具），不应被删掉
+  config.mcpServers[0].enabledTools = [];
+  const emptyCleaned = sanitize(config);
+  assert.deepEqual(emptyCleaned.mcpServers[0].enabledTools, []);
+  assert.deepEqual(validate(emptyCleaned), []);
+
+  // 非法值被 validate 拦截
+  const bad = baseConfig();
+  bad.mcpServers[0].enabledTools = [""];
+  assert.ok(validate(bad).some((error) => error.includes("enabledTools")));
 });
 
 test("引用断裂的助手会被拒绝", () => {
@@ -315,6 +336,51 @@ test("助手可以指定用哪个工作区", () => {
   config.assistants[0].workspaceKey = "other-box";
   assert.deepEqual(validate(config), []);
   assert.equal(sanitize(config).assistants[0].workspaceKey, "other-box");
+});
+
+test("maskSensitiveConfig 对密钥、私钥与请求头值脱敏，且不修改原对象", () => {
+  const src = workspaceConfig();
+  src.providers[0].apiKey = "sk-1234567890abcdef";
+  src.mcpServers[0].headers = [{ name: "Authorization", value: "Bearer secret-token-9999" }];
+  src.workspaces[0].password = "super-secret-pass";
+  src.workspaces[0].privateKey = "-----BEGIN OPENSSH PRIVATE KEY-----\nabc\n-----END OPENSSH PRIVATE KEY-----";
+  const masked = maskSensitiveConfig(src);
+  assert.notEqual(masked.providers[0].apiKey, src.providers[0].apiKey);
+  assert.ok(masked.providers[0].apiKey.includes("••••"));
+  assert.notEqual(masked.mcpServers[0].headers[0].value, src.mcpServers[0].headers[0].value);
+  assert.notEqual(masked.workspaces[0].password, src.workspaces[0].password);
+  assert.ok(masked.workspaces[0].privateKey.includes("已脱敏"));
+  // 原对象保持完整未改动
+  assert.equal(src.providers[0].apiKey, "sk-1234567890abcdef");
+});
+
+test("buildEffectiveUserConfig 合并用户覆盖、分配远程目录、过滤启用技能并累加版本", () => {
+  const base = workspaceConfig();
+  base.version = 10;
+  base.skills = [
+    { name: "pdf", enabled: true, locked: true },
+    { name: "draft", enabled: false, locked: true },
+  ];
+  const skillIndex = {
+    pdf: { name: "pdf", sha256: "aaa111", size: 2048 },
+    draft: { name: "draft", sha256: "bbb222", size: 512 },
+  };
+  const user = {
+    name: "Alice",
+    version: 3,
+    codeExpiresAt: "2027-01-01T00:00:00.000Z",
+    overrides: {
+      mcpServers: { search: { headers: [{ name: "Authorization", value: "Bearer alice" }] } },
+    },
+  };
+  const effective = buildEffectiveUserConfig(base, "292673", user, skillIndex);
+  assert.equal(effective.version, 13);
+  assert.equal(effective.mcpServers[0].headers[0].value, "Bearer alice");
+  assert.equal(effective.workspaces[0].remoteDir, "/srv/rikkahub/292673");
+  assert.equal(effective.skills.length, 1);
+  assert.equal(effective.skills[0].name, "pdf");
+  assert.equal(effective.skills[0].sha256, "aaa111");
+  assert.equal(effective.codeExpiresAt, "2027-01-01T00:00:00.000Z");
 });
 
 // 放在最后：会把全局失败预算打满

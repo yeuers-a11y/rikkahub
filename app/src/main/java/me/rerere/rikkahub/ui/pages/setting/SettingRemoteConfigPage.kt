@@ -77,11 +77,17 @@ fun SettingRemoteConfigPage() {
             syncing = false
             val message = when (result) {
                 is RemoteSyncResult.Success -> {
+                    val skillPart = buildList {
+                        if (result.addedSkills > 0) add("新增 ${result.addedSkills} 个技能")
+                        if (result.updatedSkills > 0) add("更新 ${result.updatedSkills} 个技能")
+                        if (result.removedSkills > 0) add("移除 ${result.removedSkills} 个技能")
+                    }.joinToString("、")
                     "已应用配置 v${result.version}：" +
                         "新增 ${result.addedProviders} 个提供商、" +
                         "${result.addedAssistants} 个助手、" +
                         "${result.addedMcpServers} 个 MCP 服务、" +
-                        "${result.addedWorkspaces} 个工作区"
+                        "${result.addedWorkspaces} 个工作区" +
+                        if (skillPart.isNotEmpty()) "，$skillPart" else ""
                 }
 
                 is RemoteSyncResult.Failed -> "同步失败：${result.reason}"
@@ -251,6 +257,17 @@ fun SettingRemoteConfigPage() {
                                 Text(
                                     "这些条目每次同步都会被后台配置覆盖：" +
                                         settings.remoteConfigManagedKeys.joinToString("、")
+                                )
+                            },
+                        )
+                    }
+                    if (settings.remoteConfigManagedSkills.isNotEmpty()) {
+                        item(
+                            headlineContent = { Text("已下发的技能") },
+                            supportingContent = {
+                                Text(
+                                    "由后台统一下发并自动启用：" +
+                                        settings.remoteConfigManagedSkills.keys.sorted().joinToString("、")
                                 )
                             },
                         )

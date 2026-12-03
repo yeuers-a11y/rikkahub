@@ -11,6 +11,8 @@ data class McpCommonOptions(
     val name: String = "",
     val headers: List<Pair<String, String>> = emptyList(),
     val tools: List<McpTool> = emptyList(),
+    // 非 null 时作为后台下发的工具白名单：仅允许启用列表中的工具（含空集=全禁用）；null 表示不限制
+    val allowedTools: Set<String>? = null,
     val oauth: McpOAuthState? = null,
 )
 
@@ -46,7 +48,7 @@ data class McpOAuthState(
     private fun String?.masked(): String = when {
         this == null -> "null"
         isBlank() -> "***"
-        else -> "***(${length})"
+        else -> "***($length)"
     }
 }
 

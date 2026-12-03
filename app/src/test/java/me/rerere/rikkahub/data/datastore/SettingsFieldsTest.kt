@@ -190,6 +190,7 @@ private val SAMPLE = Settings(
     remoteConfigLastVersion = 3,
     remoteConfigLastSyncAt = 1700000000000L,
     remoteConfigManagedKeys = setOf("gateway"),
+    remoteConfigManagedSkills = mapOf("skill" to "1.0.0"),
     remoteConfigCodeExpiresAt = 1800000000000L,
 )
 
@@ -252,5 +253,6 @@ private val STORED_KEYS = setOf(
     "remote_config_last_version",
     "remote_config_last_sync_at",
     "remote_config_managed_keys",
+    "remote_config_managed_skills",
     "remote_config_code_expires_at",
 )

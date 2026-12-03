@@ -27,6 +27,8 @@ node tools/config-server/server.mjs
 | `HOST` | `0.0.0.0` | 监听地址，改成 `127.0.0.1` 就只有本机能访问 |
 | `CONFIG` | `.local/config/rikkahub.json` | 配置文件路径 |
 | `USERS` | `.local/config/users.json` | 用户配置路径 |
+| `SKILLS_DIR` | `.local/config/skills` | 服务端技能库目录（存放 `index.json`、解压文件与下发 `.zip` 包） |
+| `GITHUB_TOKEN` | 空 | 可选，用于导入 GitHub 私有仓库中的技能 |
 | `ADMIN_PASSWORD` | 自动生成 | 管理页密码，不设就生成一个随机串存到 `admin-password.txt` |
 | `ADMIN_PASSWORD_FILE` | `.local/config/admin-password.txt` | 密码文件路径 |
 | `TRUSTED_PROXIES` | 空 | 可信反向代理的地址，逗号分隔。只有请求来自这些地址时才采信 `X-Forwarded-For`；不设置就越过该请求头。旧的 `TRUST_PROXY=1` 仍兼容，等价于只信任本机回环 |
@@ -128,7 +130,17 @@ App 的「配置下发」页也会显示这个码还剩几天、什么时候到�
 泄漏之后正确的做法是在管理页删掉该用户并重新签发，等过期是没有用的。
 
 App 里的下发地址写死在 `REMOTE_CONFIG_ENDPOINT`，当前是 `https://setup.xins.live/rikkahub.json`，
-用内网穿透把本服务暴露到 `setup.xins.live` 上即可，穿透配置要带上 `/rikkahub.json` 这个路径。
+用内网穿透把本服务暴露到 `setup.xins.live` 上即可，穿透配置要同时放行 `/rikkahub.json` 和 `/skills/` 路径。
+
+## 技能（Skills）导入与下发
+
+管理页「技能」一栏维护服务端技能库：
+
+1. 输入 GitHub 仓库或子目录链接（如 `https://github.com/anthropics/skills` 或 `anthropics/skills`），也可以上传本地 `.zip` / `SKILL.md`
+2. 点击「识别技能」，服务端一次性拉取仓库归档包并扫描所有 `SKILL.md`（按客户端 `SkillValidator` 规则校验），展示可安装的技能列表
+3. 勾选需要的技能点「安装选中技能」入库
+4. 在技能库列表中打开目标技能的「下发给客户端」开关，点右上角「保存并下发」即可推送给所有客户端
+5. 下发的技能在客户端会自动安装并保持启用；取消勾选或删除技能后，客户端下次同步会自动删除并禁用该技能
 
 ## 用户隔离
 
@@ -172,8 +184,15 @@ App 里的下发地址写死在 `REMOTE_CONFIG_ENDPOINT`，当前是 `https://se
 | --- | --- | --- |
 | `GET` | `/` | 管理页 |
 | `GET` | `/rikkahub.json` | 下发用的配置，客户端拉这个 |
+| `GET` | `/skills/{name}.zip` | 客户端按需下载已勾选下发的技能包（需带 `?user=<识别码>`） |
 | `GET` | `/api/config` | 当前配置（管理页用） |
 | `PUT` | `/api/config` | 保存配置，服务端校验并把版本号加一 |
+| `GET` | `/api/skills` | 服务端技能库列表 |
+| `POST` | `/api/skills/inspect` | 识别 GitHub 链接或本地上传包中的技能 |
+| `POST` | `/api/skills/install` | 将识别结果中勾选的技能安装到技能库 |
+| `GET` | `/api/skills/{name}/preview` | 查看已安装技能的 `SKILL.md` 与文件列表 |
+| `POST` | `/api/skills/{name}/update` | 从原 GitHub 仓库重新拉取更新（若在下发中且内容有变会自动递增配置版本） |
+| `DELETE` | `/api/skills/{name}` | 删除技能（若在下发中会同步移出下发清单并递增版本） |
 | `GET` | `/api/users` | 用户列表和各自的覆盖配置 |
 | `PUT` | `/api/users` | 更新这次提交的那些用户（不整表替换），改了自己的密钥后版本号加一 |
 | `DELETE` | `/api/users/{code}` | 删掉这个用户，并把它的识别码作废 |

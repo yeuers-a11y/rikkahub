@@ -215,7 +215,13 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
         plain(REMOTE_CONFIG_LAST_VERSION, Settings::remoteConfigLastVersion) { copy(remoteConfigLastVersion = it) },
         plain(REMOTE_CONFIG_LAST_SYNC_AT, Settings::remoteConfigLastSyncAt) { copy(remoteConfigLastSyncAt = it) },
         json(REMOTE_CONFIG_MANAGED_KEYS, Settings::remoteConfigManagedKeys) { copy(remoteConfigManagedKeys = it) },
-        plain(REMOTE_CONFIG_CODE_EXPIRES_AT, Settings::remoteConfigCodeExpiresAt) { copy(remoteConfigCodeExpiresAt = it) },
+        json(REMOTE_CONFIG_MANAGED_SKILLS, Settings::remoteConfigManagedSkills) {
+            copy(remoteConfigManagedSkills = it)
+        },
+        plain(
+            REMOTE_CONFIG_CODE_EXPIRES_AT,
+            Settings::remoteConfigCodeExpiresAt
+        ) { copy(remoteConfigCodeExpiresAt = it) },
     )
 }
 

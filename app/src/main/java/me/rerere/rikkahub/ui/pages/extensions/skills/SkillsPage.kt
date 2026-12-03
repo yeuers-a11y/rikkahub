@@ -77,6 +77,7 @@ import me.rerere.rikkahub.ui.components.ui.ItemAction
 import me.rerere.rikkahub.ui.components.ui.ItemActionMenu
 import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.ui.context.LocalNavController
+import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
@@ -86,6 +87,7 @@ import org.koin.androidx.compose.koinViewModel
 @Composable
 fun SkillsPage() {
     val navController = LocalNavController.current
+    val settings = LocalSettings.current
     val vm = koinViewModel<SkillsVM>()
     val skills by vm.skills.collectAsStateWithLifecycle()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -207,6 +209,7 @@ fun SkillsPage() {
             items(filteredSkills, key = { it.skillDir.absolutePath }) { skill ->
                 SkillCard(
                     skill = skill,
+                    managedByRemote = !skill.builtin && skill.name in settings.remoteConfigManagedSkills,
                     onClick = { navController.navigate(Screen.SkillDetail(skill.name)) },
                     onDelete = { deleteTarget = skill },
                 )
@@ -372,9 +375,11 @@ private fun InvalidSkillDirsGroup(
 @Composable
 private fun SkillCard(
     skill: SkillMetadata,
+    managedByRemote: Boolean,
     onClick: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    val readOnly = skill.builtin || managedByRemote
     Surface(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth(),
@@ -384,7 +389,7 @@ private fun SkillCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = if (skill.builtin) 16.dp else 4.dp),
+                .padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = if (readOnly) 16.dp else 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             CardGroupIcon(HugeIcons.Puzzle)
@@ -407,6 +412,8 @@ private fun SkillCard(
                     )
                     if (skill.builtin) {
                         Tag { Text(stringResource(R.string.skills_page_builtin_tag)) }
+                    } else if (managedByRemote) {
+                        Tag { Text("后台管理") }
                     }
                 }
                 Text(
@@ -424,8 +431,8 @@ private fun SkillCard(
                     )
                 }
             }
-            // 内置技能只读，不提供删除
-            if (!skill.builtin) {
+            // 内置技能和后台下发的技能由上游管理，不提供本地删除
+            if (!readOnly) {
                 ItemActionMenu(
                     actions = listOf(
                         ItemAction(

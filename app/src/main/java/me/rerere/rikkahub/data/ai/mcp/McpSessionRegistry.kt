@@ -316,7 +316,11 @@ internal class McpSessionRegistry(
             old.copy(
                 mcpServers = old.mcpServers.map { storedConfig ->
                     if (storedConfig.id != connectionConfig.id) return@map storedConfig
-                    val tools = mergeTools(storedConfig.commonOptions.tools, serverTools)
+                    val tools = mergeTools(
+                        storedTools = storedConfig.commonOptions.tools,
+                        serverTools = serverTools,
+                        allowedTools = storedConfig.commonOptions.allowedTools,
+                    )
                     storedConfig.clone(commonOptions = storedConfig.commonOptions.copy(tools = tools))
                         .also { updatedConfig = it }
                 }
@@ -495,16 +499,27 @@ private fun McpServerConfig.resolvedHeaders(): List<Pair<String, String>> {
     }
 }
 
-private fun mergeTools(storedTools: List<McpTool>, serverTools: List<Tool>): List<McpTool> {
+internal fun mergeTools(
+    storedTools: List<McpTool>,
+    serverTools: List<Tool>,
+    allowedTools: Set<String>? = null,
+): List<McpTool> {
     val toolsByName = storedTools.associateBy { it.name }
     return serverTools.map { serverTool ->
-        toolsByName[serverTool.name]?.copy(
+        val existing = toolsByName[serverTool.name]
+        val enabled = if (allowedTools != null) {
+            serverTool.name in allowedTools
+        } else {
+            existing?.enable ?: true
+        }
+        existing?.copy(
+            enable = enabled,
             description = serverTool.description,
             inputSchema = serverTool.inputSchema.toSchema(),
         ) ?: McpTool(
             name = serverTool.name,
             description = serverTool.description,
-            enable = true,
+            enable = enabled,
             inputSchema = serverTool.inputSchema.toSchema(),
         )
     }

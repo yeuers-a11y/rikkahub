@@ -32,10 +32,28 @@ data class RemoteConfig(
     val mcpServers: List<RemoteMcpServer> = emptyList(),
     // 下发的远程工作区，客户端落地成本地 SSH 工作区
     val workspaces: List<RemoteWorkspace> = emptyList(),
+    // 下发的技能清单，客户端按 sha256 增量下载技能包并自动启用
+    val skills: List<RemoteSkill> = emptyList(),
     // 设置页「默认模型和提示词」里那几个槽位默认用哪个模型
     val defaults: RemoteDefaults = RemoteDefaults(),
     // 用户识别码的到期时间（ISO-8601）。老后台不返回这个字段，就是 null
     val codeExpiresAt: String? = null,
+)
+
+/**
+ * 下发的技能清单项。
+ *
+ * 技能文件包体积较大，不内联在 JSON 里：客户端对比本地记录的 [sha256]，
+ * 仅在本地缺失或摘要变化时通过 [downloadPath] 拉取 .zip 原子落盘，并在助手上保持启用。
+ */
+@Serializable
+data class RemoteSkill(
+    val name: String,
+    val locked: Boolean = true,
+    val enabled: Boolean = true,
+    val sha256: String = "",
+    val size: Long = 0,
+    val downloadPath: String = "",
 )
 
 /** 默认模型槽位，不填就保留用户原来的选择 */
@@ -177,6 +195,8 @@ data class RemoteWorkspace(
     val remoteRoot: String = "",
     /** 服务端算好的最终目录 */
     val remoteDir: String = "",
+    /** 可选：同机共享的只读技能目录（绝对路径），用于 SSH 工作区直接读取并执行技能脚本 */
+    val remoteSkillsDir: String = "",
 )
 
 @Serializable
@@ -188,6 +208,8 @@ data class RemoteMcpServer(
     val enabled: Boolean = true,
     val url: String = "",
     val headers: List<RemoteHeader> = emptyList(),
+    // 非 null 时作为工具白名单：仅启用列表中的工具；null 表示不限制（默认全部启用）
+    val enabledTools: List<String>? = null,
 )
 
 @Serializable

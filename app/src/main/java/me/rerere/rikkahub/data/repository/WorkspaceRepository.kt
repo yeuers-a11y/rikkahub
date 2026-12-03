@@ -43,6 +43,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.uuid.Uuid
 
 class WorkspaceRepository(
@@ -52,6 +53,17 @@ class WorkspaceRepository(
     private val settingsStore: SettingsStore,
     private val sshPool: SshConnectionPool,
 ) {
+    private data class UploadedFileCacheKey(
+        val workspaceId: String,
+        val sshConfig: String,
+        val localPath: String,
+        val size: Long,
+        val lastModified: Long,
+    )
+
+    // 同一轮多步工具调用或后续轮次重复触发输入转换时，已上传过的附件直接命中缓存，避免重复走 SFTP
+    private val sshUploadCache = ConcurrentHashMap<UploadedFileCacheKey, String>()
+
     fun listFlow(): Flow<List<WorkspaceEntity>> = dao.listFlow()
 
     suspend fun checkIntegrity() = withContext(Dispatchers.IO) {
@@ -299,6 +311,31 @@ class WorkspaceRepository(
         fileName: String,
         inputStream: InputStream,
     ): WorkspaceFileEntry = withBackend(id) { it.importFile(area, destinationPath, fileName, inputStream) }
+
+    /**
+     * 将聊天上传的文件同步到 SSH 工作区的 `uploads/` 目录，返回远程绝对路径。
+     * 非 SSH 工作区或工作区未就绪时返回 null。
+     */
+    suspend fun syncChatUploadToSsh(workspaceId: String, localFile: File): String? {
+        if (!localFile.isFile) return null
+        val workspace = dao.getById(workspaceId) ?: return null
+        if (!workspace.isSsh() || workspace.shellStatus != WorkspaceShellStatus.READY.name) return null
+        val sshConfig = workspace.sshConfig ?: return null
+        val key = UploadedFileCacheKey(
+            workspaceId = workspaceId,
+            sshConfig = sshConfig,
+            localPath = localFile.absolutePath,
+            size = localFile.length(),
+            lastModified = localFile.lastModified(),
+        )
+        sshUploadCache[key]?.let { return it }
+        val remotePath = runInterruptible(Dispatchers.IO) {
+            val backend = backendOf(workspace) as? SshWorkspaceBackend ?: return@runInterruptible null
+            backend.syncUploadedFile(localFile.name, localFile)
+        } ?: return null
+        sshUploadCache[key] = remotePath
+        return remotePath
+    }
 
     /** 宿主机上可直接访问的文件; 没有本地落点的工作区返回 null */
     suspend fun resolveFile(

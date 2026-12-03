@@ -59,6 +59,19 @@ class SkillManager(
 
     fun findSkill(name: String): SkillMetadata? = listSkills().firstOrNull { it.name == name }
 
+    /** 判断用户技能目录下是否存在名为 [name] 的有效本地技能（不含内置技能） */
+    fun hasLocalSkill(name: String): Boolean {
+        val dir = resolveSkillDir(name) ?: return false
+        return dir.isDirectory && parseSkillDir(dir, builtin = false).isSuccess
+    }
+
+    /** 仅删除用户技能目录下名为 [name] 的目录（不碰内置技能，也不修改 settings） */
+    fun deleteLocalSkillDir(name: String): Boolean {
+        val dir = resolveSkillDir(name) ?: return false
+        if (!dir.exists()) return false
+        return dir.deleteRecursively()
+    }
+
     private fun listBuiltinSkills(): List<SkillMetadata> {
         ensureBuiltinSkillsExtracted()
         return listSkillsIn(getBuiltinSkillsDir(), builtin = true)

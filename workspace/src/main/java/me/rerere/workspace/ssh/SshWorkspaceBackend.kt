@@ -93,6 +93,33 @@ class SshWorkspaceBackend(
         }
     }
 
+    /**
+     * 将聊天上传的本地文件幂等同步到远程工作区的 `uploads/` 子目录，并返回远程绝对路径。
+     * 若远程已存在同名且字节数一致的文件则跳过传输；写入后尽量放开只读权限（0755/0644），
+     * 便于同机部署的 MCP 服务（如 PaddleOCR）按绝对路径直接读取。
+     */
+    fun syncUploadedFile(fileName: String, localFile: File): String {
+        val safeName = fileName.replace('\\', '/').substringAfterLast('/').trim()
+        require(safeName.isNotEmpty() && safeName != "." && safeName != "..") {
+            "Invalid upload file name: $fileName"
+        }
+        val uploadsDir = resolve(WorkspaceStorageArea.FILES, "uploads")
+        val target = resolve(WorkspaceStorageArea.FILES, "uploads/$safeName")
+        val expectedSize = localFile.length()
+        return withSftp(WorkspaceStorageArea.FILES, retry = true) { sftp ->
+            sftp.mkdirs(uploadsDir)
+            runCatching { sftp.chmod(0x1ED, uploadsDir.sftpQuote()) } // 0755
+            val existing = sftp.statOrNull(target)
+            if (existing == null || !existing.isReg || existing.size != expectedSize) {
+                localFile.inputStream().use { input ->
+                    sftp.put(input, target.sftpQuote(), ChannelSftp.OVERWRITE)
+                }
+            }
+            runCatching { sftp.chmod(0x1A4, target.sftpQuote()) } // 0644
+            target
+        }
+    }
+
     override fun fileSize(area: WorkspaceStorageArea, path: String): Long {
         val file = resolve(area, path)
         return withSftp(area, retry = true) { it.requireFile(file, path).size }

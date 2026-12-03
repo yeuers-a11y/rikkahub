@@ -108,8 +108,9 @@ class McpManager(
         return settings.mcpServers
             .filter { it.commonOptions.enable && it.id in assistant.mcpServers }
             .flatMap { server ->
+                val allowed = server.commonOptions.allowedTools
                 server.commonOptions.tools
-                    .filter { tool -> tool.enable }
+                    .filter { tool -> tool.enable && (allowed == null || tool.name in allowed) }
                     .map { tool -> Triple(server.id, server.commonOptions.name, tool) }
             }
     }
