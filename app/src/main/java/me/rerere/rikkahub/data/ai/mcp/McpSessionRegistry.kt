@@ -33,7 +33,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import java.io.IOException
@@ -515,15 +519,65 @@ internal fun mergeTools(
         } else {
             existing?.enable ?: true
         }
+        val annotations = extractMcpToolAnnotations(serverTool)
         existing?.copy(
             enable = enabled,
             description = serverTool.description,
             inputSchema = serverTool.inputSchema.toSchema(),
+            annotations = annotations,
         ) ?: McpTool(
             name = serverTool.name,
             description = serverTool.description,
             enable = enabled,
             inputSchema = serverTool.inputSchema.toSchema(),
+            annotations = annotations,
         )
     }
+}
+
+internal fun extractMcpToolAnnotations(serverTool: Tool): McpToolAnnotations? {
+    val ann = serverTool.annotations
+    val meta = serverTool.meta
+    val title = ann?.title?.trim()?.takeIf { it.isNotEmpty() }
+        ?: serverTool.title?.trim()?.takeIf { it.isNotEmpty() }
+    val metaMutating = (meta?.get("mutating") as? JsonPrimitive)?.booleanOrNull
+    val readOnlyHint = ann?.readOnlyHint ?: metaMutating?.let { !it }
+    val destructiveHint = ann?.destructiveHint
+    val idempotentHint = ann?.idempotentHint
+    val openWorldHint = ann?.openWorldHint
+    val retrievalSummary = (
+        (meta?.get("retrieval_summary") as? JsonPrimitive)?.contentOrNull
+            ?: (meta?.get("retrievalSummary") as? JsonPrimitive)?.contentOrNull
+            ?: (meta?.get("summary") as? JsonPrimitive)?.contentOrNull
+        )?.trim()?.takeIf { it.isNotEmpty() }
+    val tags = extractMetaStringList(meta, "tags")
+    val dependencies = extractMetaStringList(meta, "dependencies")
+
+    if (
+        title == null &&
+        readOnlyHint == null &&
+        destructiveHint == null &&
+        idempotentHint == null &&
+        openWorldHint == null &&
+        retrievalSummary == null &&
+        tags.isEmpty() &&
+        dependencies.isEmpty()
+    ) {
+        return null
+    }
+    return McpToolAnnotations(
+        title = title,
+        readOnlyHint = readOnlyHint,
+        destructiveHint = destructiveHint,
+        idempotentHint = idempotentHint,
+        openWorldHint = openWorldHint,
+        retrievalSummary = retrievalSummary,
+        tags = tags,
+        dependencies = dependencies,
+    )
+}
+
+private fun extractMetaStringList(meta: JsonObject?, key: String): List<String> {
+    val array = meta?.get(key) as? JsonArray ?: return emptyList()
+    return array.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }.distinct()
 }

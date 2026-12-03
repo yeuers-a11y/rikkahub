@@ -9,6 +9,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.mcp.McpTool
+import me.rerere.rikkahub.data.ai.mcp.McpToolLocalMetadata
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.ToolHarnessConfig
@@ -108,6 +109,9 @@ class ChatToolFactory(
             mcpTools = uniqueMcpTools,
             harness = settings.toolHarnessConfig,
             callMcpTool = { serverId, toolName, args -> mcpManager.callTool(serverId, toolName, args) },
+            onUpdateToolMetadata = { serverId, toolName, metadata ->
+                mcpManager.updateToolMetadata(serverId, toolName, metadata)
+            },
             codeModeBuilder = if (readyWorkspace != null && workspaceTools.isNotEmpty()) {
                 { callableTools ->
                     val approvalOverrides = readyWorkspace.entity.toolApprovalOverrides()
@@ -225,6 +229,7 @@ internal fun assembleChatTools(
         args: kotlinx.serialization.json.JsonObject
     ) -> List<UIMessagePart>,
     codeModeBuilder: ((callableTools: Map<String, Tool>) -> Tool)?,
+    onUpdateToolMetadata: (suspend (serverId: Uuid, toolName: String, metadata: McpToolLocalMetadata?) -> Unit)? = null,
 ): List<Tool> {
     val shouldDeferMcp = shouldUseOnDemandMcp(
         enabled = harness.onDemandTools,
@@ -243,8 +248,11 @@ internal fun assembleChatTools(
                 execute = { callMcpTool(serverId, tool.name, it.jsonObject) },
             ),
             server = serverName,
+            serverId = serverId,
             shortName = tool.name,
             deferred = shouldDeferMcp,
+            annotations = tool.annotations,
+            initialMetadata = tool.localMetadata,
         )
     }
 
@@ -252,7 +260,7 @@ internal fun assembleChatTools(
         addAll(baseTools)
 
         if (shouldDeferMcp) {
-            // 延迟加载模式：MCP 工具不直接进入顶层 tools 数组，改由固定元工具 search_tools / call_tool 代理以保持 Prompt Cache
+            // 延迟加载模式：MCP 工具不直接进入顶层 tools 数组，改由固定元工具 search_tools / call_tool / annotate_tool 代理以保持 Prompt Cache
             val catalog = mcpCatalogEntries + baseTools
                 .filter(::isCallableInCodeMode)
                 .map { tool ->
@@ -263,7 +271,13 @@ internal fun assembleChatTools(
                         deferred = false,
                     )
                 }
-            addAll(createOnDemandTools(catalog = catalog, codeModeEnabled = shouldEnableCodeMode))
+            addAll(
+                createOnDemandTools(
+                    catalog = catalog,
+                    codeModeEnabled = shouldEnableCodeMode,
+                    onUpdateToolMetadata = onUpdateToolMetadata,
+                )
+            )
         } else {
             addAll(mcpCatalogEntries.map { it.tool })
         }

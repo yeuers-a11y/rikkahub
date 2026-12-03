@@ -377,6 +377,13 @@ internal object CodeModeBridge {
             return rpcError(reqId, msg)
         }
 
+        val missingRequired = findMissingRequiredParameters(tool.parameters(), args)
+        if (missingRequired.isNotEmpty()) {
+            val msg = formatParameterExampleHint(tool, missingRequired)
+            traces += CodeModeToolTrace(name = tool.name, durationMs = 0L, ok = false, error = msg)
+            return rpcError(reqId, msg)
+        }
+
         val mark = TimeSource.Monotonic.markNow()
         return try {
             val parts = tool.execute(args)
@@ -390,11 +397,11 @@ internal object CodeModeBridge {
             val truncatedText = if (rawText.length > MAX_SINGLE_TOOL_TEXT_CHARS) {
                 rawText.take(MAX_SINGLE_TOOL_TEXT_CHARS) + "\n[Truncated at $MAX_SINGLE_TOOL_TEXT_CHARS chars]"
             } else {
-                rawText
+                appendParameterHintIfApplicable(tool, rawText)
             }
             // 若工具返回的是合法的 JSON 对象/数组，直接以结构化 JSON 传给脚本便于过滤与遍历
             val parsedJson = if (rawText.length <= MAX_SINGLE_TOOL_TEXT_CHARS) {
-                tryParseStructuredJson(rawText)
+                tryParseStructuredJson(rawText)?.let { enrichArtifactJson(it, codeModeEnabled = true) }
             } else {
                 null
             }
@@ -415,12 +422,13 @@ internal object CodeModeBridge {
         } catch (e: CancellationException) {
             if (!currentCoroutineContext().isActive) throw e
             val elapsedMs = mark.elapsedNow().inWholeMilliseconds
-            val msg = e.message ?: "Tool execution cancelled or timed out"
+            val msg = appendParameterHintIfApplicable(tool, e.message ?: "Tool execution cancelled or timed out")
             traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = msg)
             rpcError(reqId, msg)
         } catch (e: Throwable) {
             val elapsedMs = mark.elapsedNow().inWholeMilliseconds
-            val msg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            val msg = appendParameterHintIfApplicable(tool, rawMsg)
             traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = msg)
             rpcError(reqId, msg)
         }
@@ -482,7 +490,7 @@ internal object CodeModeBridge {
     private fun String.shellSingleQuote(): String = "'" + replace("'", "'\\''") + "'"
 
     private const val PYTHON_BOOTSTRAP = """
-import ast, concurrent.futures, json, math, os, sys, threading, traceback
+import ast, concurrent.futures, datetime, gzip, json, math, os, sys, threading, traceback, urllib.parse, urllib.request, zlib
 
 PREFIX = "$RPC_FRAME_PREFIX"
 _rpc_out = os.fdopen(3, "w", encoding="utf-8", buffering=1)
@@ -615,6 +623,82 @@ class _ToolsProxy:
             return call_tool(tool_name, payload)
         return _invoke
 
+def _parse_iso_expiry(raw):
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if text.endswith("Z") or text.endswith("z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(text)
+    except Exception:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    return dt
+
+def load_artifact(source, headers=None, timeout=30, as_text=False):
+    artifact = None
+    url = None
+    fmt = None
+    expires_at = None
+    if isinstance(source, str):
+        url = source.strip()
+    elif isinstance(source, dict):
+        if isinstance(source.get("artifact"), dict):
+            artifact = source["artifact"]
+        else:
+            artifact = source
+        url = str(artifact.get("url") or "").strip()
+        fmt = artifact.get("format")
+        expires_at = artifact.get("expires_at") or artifact.get("expiresAt")
+    else:
+        raise TypeError("load_artifact expects a URL string, an artifact dict, or a tool response dict containing 'artifact'")
+
+    if not url:
+        raise ValueError("load_artifact: artifact url is missing")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"load_artifact: unsupported URL scheme '{parsed.scheme}'")
+
+    expiry_dt = _parse_iso_expiry(expires_at)
+    if expiry_dt is not None:
+        now = datetime.datetime.now(datetime.timezone.utc)
+        if now >= expiry_dt.astimezone(datetime.timezone.utc):
+            local_str = expiry_dt.astimezone().strftime("%Y-%m-%d %H:%M")
+            raise ToolError(f"Artifact expired at {local_str} ({expires_at}); re-run the source tool to obtain a fresh link.")
+
+    req_headers = {"Accept-Encoding": "gzip, deflate", "User-Agent": "RikkaHub-CodeMode/1.0"}
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            req_headers[str(k)] = str(v)
+
+    req = urllib.request.Request(url, headers=req_headers, method="GET")
+    with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+        raw_bytes = resp.read()
+        encoding = (resp.headers.get("Content-Encoding") or "").lower()
+        content_type = (resp.headers.get("Content-Type") or "").lower()
+    if "gzip" in encoding:
+        raw_bytes = gzip.decompress(raw_bytes)
+    elif "deflate" in encoding:
+        try:
+            raw_bytes = zlib.decompress(raw_bytes)
+        except zlib.error:
+            raw_bytes = zlib.decompress(raw_bytes, -zlib.MAX_WBITS)
+
+    text = raw_bytes.decode("utf-8", errors="replace")
+    if as_text:
+        return text
+    fmt_lower = str(fmt or "").lower()
+    looks_json = fmt_lower == "json" or "json" in content_type or (text.lstrip().startswith(("{", "[")))
+    if looks_json:
+        try:
+            return json.loads(text)
+        except Exception:
+            if fmt_lower == "json":
+                raise
+    return text
+
 def _serialize_result(value):
     if value is None:
         return None
@@ -652,6 +736,8 @@ env = {
     "call_tool": call_tool,
     "callTool": call_tool,
     "call_tools_parallel": call_tools_parallel,
+    "load_artifact": load_artifact,
+    "loadArtifact": load_artifact,
     "mcp": _McpRootProxy(),
     "tools": _ToolsProxy(),
     "ToolError": ToolError,
@@ -685,7 +771,10 @@ except BaseException:
 
     private const val NODE_BOOTSTRAP = """
 const fs = require("fs");
+const http = require("http");
+const https = require("https");
 const readline = require("readline");
+const zlib = require("zlib");
 
 const PREFIX = "$RPC_FRAME_PREFIX";
 const outPath = process.env.RIKKAHUB_CODE_OUT || "";
@@ -780,6 +869,118 @@ const tools = new Proxy({}, {
   },
 });
 
+function formatLocalExpiry(date) {
+  const pad = (n) => String(n).padStart(2, "0");
+  return (
+    date.getFullYear() + "-" + pad(date.getMonth() + 1) + "-" + pad(date.getDate()) +
+    " " + pad(date.getHours()) + ":" + pad(date.getMinutes())
+  );
+}
+
+function fetchHttpBuffer(rawUrl, headers, timeoutMs, redirectsLeft) {
+  return new Promise((resolve, reject) => {
+    let parsed;
+    try {
+      parsed = new URL(rawUrl);
+    } catch (_) {
+      reject(new Error("loadArtifact: invalid URL '" + rawUrl + "'"));
+      return;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      reject(new Error("loadArtifact: unsupported URL scheme '" + parsed.protocol + "'"));
+      return;
+    }
+    const transport = parsed.protocol === "https:" ? https : http;
+    const req = transport.request(
+      parsed,
+      {
+        method: "GET",
+        headers: Object.assign(
+          { "Accept-Encoding": "gzip, deflate", "User-Agent": "RikkaHub-CodeMode/1.0" },
+          headers || {}
+        ),
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const status = res.statusCode || 0;
+        if (status >= 300 && status < 400 && res.headers.location && redirectsLeft > 0) {
+          res.resume();
+          const nextUrl = new URL(res.headers.location, parsed).toString();
+          fetchHttpBuffer(nextUrl, headers, timeoutMs, redirectsLeft - 1).then(resolve, reject);
+          return;
+        }
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const buf = Buffer.concat(chunks);
+          if (status < 200 || status >= 300) {
+            reject(new ToolError("loadArtifact HTTP " + status + ": " + buf.toString("utf8", 0, 500)));
+            return;
+          }
+          resolve({
+            buffer: buf,
+            contentType: String(res.headers["content-type"] || "").toLowerCase(),
+            contentEncoding: String(res.headers["content-encoding"] || "").toLowerCase(),
+          });
+        });
+        res.on("error", reject);
+      }
+    );
+    req.on("timeout", () => req.destroy(new Error("loadArtifact timed out after " + timeoutMs + "ms")));
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+async function loadArtifact(source, options = {}) {
+  let url = "";
+  let fmt = "";
+  let expiresAt = null;
+  if (typeof source === "string") {
+    url = source.trim();
+  } else if (source && typeof source === "object") {
+    const artifact = source.artifact && typeof source.artifact === "object" ? source.artifact : source;
+    url = String(artifact.url || "").trim();
+    fmt = String(artifact.format || "").toLowerCase();
+    expiresAt = artifact.expires_at || artifact.expiresAt || null;
+  } else {
+    throw new TypeError("loadArtifact expects a URL string, an artifact object, or a tool response containing 'artifact'");
+  }
+  if (!url) throw new Error("loadArtifact: artifact url is missing");
+  if (typeof expiresAt === "string" && expiresAt.trim()) {
+    const exp = new Date(expiresAt);
+    if (!Number.isNaN(exp.getTime()) && Date.now() >= exp.getTime()) {
+      throw new ToolError(
+        "Artifact expired at " + formatLocalExpiry(exp) + " (" + expiresAt + "); re-run the source tool to obtain a fresh link."
+      );
+    }
+  }
+  const timeoutMs = Number((options && (options.timeoutMs || options.timeout * 1000)) || 30000);
+  const res = await fetchHttpBuffer(url, options && options.headers, timeoutMs, 5);
+  let buf = res.buffer;
+  if (res.contentEncoding.includes("gzip")) {
+    buf = zlib.gunzipSync(buf);
+  } else if (res.contentEncoding.includes("deflate")) {
+    try {
+      buf = zlib.inflateSync(buf);
+    } catch (_) {
+      buf = zlib.inflateRawSync(buf);
+    }
+  }
+  const text = buf.toString("utf8");
+  if (options && (options.asText || options.as_text)) return text;
+  const trimmed = text.trimStart();
+  const looksJson = fmt === "json" || res.contentType.includes("json") || trimmed.startsWith("{") || trimmed.startsWith("[");
+  if (looksJson) {
+    try {
+      return JSON.parse(text);
+    } catch (e) {
+      if (fmt === "json") throw e;
+    }
+  }
+  return text;
+}
+
 rl.on("close", () => {
   for (const [, p] of pending) {
     p.reject(new ToolError("Host RPC channel closed"));
@@ -805,8 +1006,8 @@ rl.on("line", async (line) => {
     initialized = true;
     const maxStdout = Number(msg.maxStdoutChars || 65536);
     try {
-      const fn = new AsyncFunction("callTool", "call_tool", "mcp", "tools", "ToolError", msg.code || "");
-      const ret = await fn(callTool, callTool, mcp, tools, ToolError);
+      const fn = new AsyncFunction("callTool", "call_tool", "loadArtifact", "load_artifact", "mcp", "tools", "ToolError", msg.code || "");
+      const ret = await fn(callTool, callTool, loadArtifact, loadArtifact, mcp, tools, ToolError);
       await new Promise((r) => process.stdout.write("", r));
       finished = true;
       sendFrame({

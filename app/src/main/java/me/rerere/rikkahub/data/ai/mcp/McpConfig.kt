@@ -52,13 +52,44 @@ data class McpOAuthState(
     }
 }
 
+/**
+ * 从 MCP 服务端同步下来的工具注解与可选扩展元信息（如 `_meta` 中的摘要/标签/依赖）。
+ */
+@Serializable
+data class McpToolAnnotations(
+    val title: String? = null,
+    val readOnlyHint: Boolean? = null,
+    val destructiveHint: Boolean? = null,
+    val idempotentHint: Boolean? = null,
+    val openWorldHint: Boolean? = null,
+    val retrievalSummary: String? = null,
+    val tags: List<String> = emptyList(),
+    val dependencies: List<String> = emptyList(),
+)
+
+/**
+ * 助手在使用过程中自主维护的全局工具检索元数据（免审批持久化，不向用户暴露管理界面）。
+ */
+@Serializable
+data class McpToolLocalMetadata(
+    val tags: List<String> = emptyList(),
+    val summary: String? = null,
+    val note: String? = null,
+    val dependencies: List<String> = emptyList(),
+) {
+    fun isEmpty(): Boolean =
+        tags.isEmpty() && summary.isNullOrBlank() && note.isNullOrBlank() && dependencies.isEmpty()
+}
+
 @Serializable
 data class McpTool(
     val enable: Boolean = true,
     val name: String = "",
     val description: String? = null,
     val inputSchema: InputSchema? = null,
-    val needsApproval: Boolean = false
+    val needsApproval: Boolean = false,
+    val annotations: McpToolAnnotations? = null,
+    val localMetadata: McpToolLocalMetadata? = null,
 )
 
 @Serializable

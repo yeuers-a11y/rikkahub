@@ -141,6 +141,29 @@ class McpManager(
 
     suspend fun syncAll() = sessionRegistry.syncAll()
 
+    /**
+     * 更新单个 MCP 工具的全局本地检索元数据（标签别名、短摘要、使用笔记与依赖链）。
+     * 该改动仅更新 `tools` 列表中的 `localMetadata`，不会改变连接参数，也不会触发 MCP 重连。
+     */
+    suspend fun updateToolMetadata(
+        serverId: Uuid,
+        toolName: String,
+        metadata: McpToolLocalMetadata?,
+    ) {
+        val normalized = metadata?.takeUnless { it.isEmpty() }
+        settingsStore.update { old ->
+            old.copy(
+                mcpServers = old.mcpServers.map { server ->
+                    if (server.id != serverId) return@map server
+                    val updatedTools = server.commonOptions.tools.map { tool ->
+                        if (tool.name == toolName) tool.copy(localMetadata = normalized) else tool
+                    }
+                    server.clone(commonOptions = server.commonOptions.copy(tools = updatedTools))
+                }
+            )
+        }
+    }
+
     fun startAuthorization(config: McpServerConfig, context: Context) {
         oauthCoordinator.startAuthorization(config, context)
     }

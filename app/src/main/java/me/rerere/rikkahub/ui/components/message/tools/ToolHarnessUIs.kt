@@ -42,8 +42,10 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ComputerTerminal01
+import me.rerere.hugeicons.stroke.QuillWrite01
 import me.rerere.hugeicons.stroke.Search01
 import me.rerere.hugeicons.stroke.Tools
+import me.rerere.rikkahub.data.ai.tools.ANNOTATE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.CALL_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.CODE_EXECUTE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.SEARCH_TOOLS_NAME
@@ -136,6 +138,7 @@ object SearchToolsUI : ToolUIRenderer {
         }
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     override fun Preview(context: ToolUIContext, onDismissRequest: () -> Unit) {
         val tools = remember(context.content) { matchedTools(context.content) }
@@ -143,7 +146,19 @@ object SearchToolsUI : ToolUIRenderer {
             DefaultToolPreview(context = context)
             return
         }
-        val totalDeferred = context.content?.jsonObjectOrNull?.get("totalDeferred")?.jsonPrimitiveOrNull?.intOrNull
+        val contentObj = context.content?.jsonObjectOrNull
+        val totalDeferred = contentObj?.get("totalDeferred")?.jsonPrimitiveOrNull?.intOrNull
+        val matchedTotal = contentObj?.get("matchedTotal")?.jsonPrimitiveOrNull?.intOrNull
+        val headerText = buildString {
+            if (matchedTotal != null && matchedTotal > tools.size) {
+                append("显示 ${tools.size} / 匹配 $matchedTotal 个工具")
+            } else {
+                append("命中 ${tools.size} 个工具")
+            }
+            if (totalDeferred != null) {
+                append("（共 $totalDeferred 个延迟工具）")
+            }
+        }
         Column(
             modifier = Modifier
                 .fillMaxHeight(0.8f)
@@ -152,17 +167,24 @@ object SearchToolsUI : ToolUIRenderer {
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text(
-                text = if (totalDeferred != null) {
-                    "命中 ${tools.size} 个工具（共 $totalDeferred 个延迟工具）"
-                } else {
-                    "命中 ${tools.size} 个工具"
-                },
+                text = headerText,
                 style = MaterialTheme.typography.titleMedium,
             )
             tools.forEach { item ->
                 val name = item["name"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
-                val description = item["description"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
+                val description = item["description"]?.jsonPrimitiveOrNull?.contentOrNull
+                    ?.takeIf { it.isNotBlank() }
+                    ?: item["summary"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
                 val requiresApproval = item["requiresApproval"]?.jsonPrimitiveOrNull?.booleanOrNull == true
+                val mutating = item["mutating"]?.jsonPrimitiveOrNull?.booleanOrNull == true
+                val readOnly = item["readOnly"]?.jsonPrimitiveOrNull?.booleanOrNull == true
+                val tags = (item["tags"] as? JsonArray)
+                    ?.mapNotNull { it.jsonPrimitiveOrNull?.contentOrNull }
+                    .orEmpty()
+                val dependencies = (item["dependencies"] as? JsonArray)
+                    ?.mapNotNull { it.jsonPrimitiveOrNull?.contentOrNull }
+                    .orEmpty()
+                val note = item["note"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
                 val parameters = item["parameters"]
                 Surface(
                     shape = MaterialTheme.shapes.medium,
@@ -175,7 +197,7 @@ object SearchToolsUI : ToolUIRenderer {
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
@@ -183,6 +205,11 @@ object SearchToolsUI : ToolUIRenderer {
                                 style = MaterialTheme.typography.titleSmall,
                                 modifier = Modifier.weight(1f),
                             )
+                            if (mutating) {
+                                ToolTagChip(text = "写操作")
+                            } else if (readOnly) {
+                                ToolTagChip(text = "只读")
+                            }
                             if (requiresApproval) {
                                 ToolTagChip(text = "需审批")
                             }
@@ -194,6 +221,30 @@ object SearchToolsUI : ToolUIRenderer {
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
+                        if (tags.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                tags.forEach { tag ->
+                                    ToolTagChip(text = "#$tag")
+                                }
+                            }
+                        }
+                        if (dependencies.isNotEmpty()) {
+                            Text(
+                                text = "前置依赖: ${dependencies.joinToString(" → ")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (note.isNotBlank()) {
+                            Text(
+                                text = note,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         if (parameters != null) {
                             HighlightCodeBlock(
                                 code = JsonInstantPretty.encodeToString(parameters),
@@ -202,6 +253,134 @@ object SearchToolsUI : ToolUIRenderer {
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 助手自主维护工具检索元数据（annotate_tool）渲染器
+ */
+object AnnotateToolUI : ToolUIRenderer {
+    override val toolName: String = ANNOTATE_TOOL_NAME
+
+    override fun icon(context: ToolUIContext): ImageVector = HugeIcons.QuillWrite01
+
+    @Composable
+    override fun title(context: ToolUIContext): String {
+        val target = context.content?.jsonObjectOrNull?.get("tool")?.jsonPrimitiveOrNull?.contentOrNull
+            ?: context.arguments.getStringContent("name")
+        return if (!target.isNullOrBlank()) {
+            "记录工具索引: ${formatDisplayToolName(target.trim())}"
+        } else {
+            "记录工具索引"
+        }
+    }
+
+    private fun extractTags(context: ToolUIContext): List<String> {
+        val metaTags = (context.content?.jsonObjectOrNull?.get("metadata")?.jsonObjectOrNull?.get("tags") as? JsonArray)
+            ?.mapNotNull { it.jsonPrimitiveOrNull?.contentOrNull }
+        if (!metaTags.isNullOrEmpty()) return metaTags
+        val argObj = context.arguments.jsonObjectOrNull ?: return emptyList()
+        return ((argObj["add_tags"] as? JsonArray) ?: (argObj["tags"] as? JsonArray))
+            ?.mapNotNull { it.jsonPrimitiveOrNull?.contentOrNull }
+            .orEmpty()
+    }
+
+    override fun hasSummary(context: ToolUIContext): Boolean {
+        if (extractTags(context).isNotEmpty()) return true
+        val meta = context.content?.jsonObjectOrNull?.get("metadata")?.jsonObjectOrNull
+        val summary = meta?.get("summary")?.jsonPrimitiveOrNull?.contentOrNull
+            ?: context.arguments.getStringContent("summary")
+        return !summary.isNullOrBlank()
+    }
+
+    @OptIn(ExperimentalLayoutApi::class)
+    @Composable
+    override fun Summary(context: ToolUIContext) {
+        val tags = remember(context.content, context.arguments) { extractTags(context) }
+        val summary = remember(context.content, context.arguments) {
+            context.content?.jsonObjectOrNull?.get("metadata")?.jsonObjectOrNull
+                ?.get("summary")?.jsonPrimitiveOrNull?.contentOrNull
+                ?: context.arguments.getStringContent("summary").orEmpty()
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (summary.isNotBlank()) {
+                Text(
+                    text = summary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (tags.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    tags.take(6).forEach { tag ->
+                        ToolTagChip(text = "#$tag")
+                    }
+                    if (tags.size > 6) {
+                        ToolTagChip(text = "+${tags.size - 6}")
+                    }
+                }
+            }
+        }
+    }
+
+    @OptIn(ExperimentalLayoutApi::class)
+    @Composable
+    override fun Preview(context: ToolUIContext, onDismissRequest: () -> Unit) {
+        val contentObj = context.content?.jsonObjectOrNull
+        val meta = contentObj?.get("metadata")?.jsonObjectOrNull
+        if (meta == null) {
+            DefaultToolPreview(context = context)
+            return
+        }
+        val toolName = contentObj["tool"]?.jsonPrimitiveOrNull?.contentOrNull
+            ?: context.arguments.getStringContent("name").orEmpty()
+        val tags = (meta["tags"] as? JsonArray)?.mapNotNull { it.jsonPrimitiveOrNull?.contentOrNull }.orEmpty()
+        val summary = meta["summary"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
+        val note = meta["note"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
+        val deps = (meta["dependencies"] as? JsonArray)?.mapNotNull { it.jsonPrimitiveOrNull?.contentOrNull }.orEmpty()
+
+        Column(
+            modifier = Modifier
+                .fillMaxHeight(0.8f)
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = formatDisplayToolName(toolName.ifBlank { ANNOTATE_TOOL_NAME }),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            if (summary.isNotBlank()) {
+                FormItem(label = { Text("短摘要") }) {
+                    Text(text = summary, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            if (tags.isNotEmpty()) {
+                FormItem(label = { Text("检索别名") }) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        tags.forEach { ToolTagChip(text = "#$it") }
+                    }
+                }
+            }
+            if (deps.isNotEmpty()) {
+                FormItem(label = { Text("前置依赖") }) {
+                    Text(text = deps.joinToString(" → "), style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            if (note.isNotBlank()) {
+                FormItem(label = { Text("使用备注") }) {
+                    Text(text = note, style = MaterialTheme.typography.bodyMedium)
                 }
             }
         }

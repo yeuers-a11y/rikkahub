@@ -1,15 +1,19 @@
 package me.rerere.rikkahub.data.ai.tools
 
+import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.workspace.HostShellRunner
@@ -21,9 +25,12 @@ import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.GZIPOutputStream
 import kotlin.time.TimeSource
 
 class CodeModeBridgeTest {
@@ -313,4 +320,116 @@ class CodeModeBridgeTest {
         assertEquals(20, execResult.result.jsonObject["sum"]!!.jsonPrimitive.int)
         assertEquals(2, execResult.toolCalls.size)
     }
+
+    @Test
+    fun `python and javascript code mode provide load_artifact helper with gzip, expiry check, and param hints`() =
+        runBlocking {
+            assumeTrue("python3 not installed", hasCommand("python3"))
+            assumeTrue("node not installed", hasCommand("node"))
+
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            val jsonBody = """{"items":[{"no":"记0001","amount":120},{"no":"记0002","amount":380}],"total":2}"""
+            server.createContext("/artifact.json") { exchange ->
+                val gzipped = ByteArrayOutputStream().use { baos ->
+                    GZIPOutputStream(baos).use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
+                    baos.toByteArray()
+                }
+                exchange.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
+                exchange.responseHeaders.add("Content-Encoding", "gzip")
+                exchange.sendResponseHeaders(200, gzipped.size.toLong())
+                exchange.responseBody.use { it.write(gzipped) }
+            }
+            server.start()
+            val artifactUrl = "http://127.0.0.1:${server.address.port}/artifact.json"
+
+            try {
+                val allowedTools = mapOf(
+                    "mcp__Finance__search_vouchers" to Tool(
+                        name = "mcp__Finance__search_vouchers",
+                        description = "Search vouchers",
+                        parameters = {
+                            InputSchema.Obj(
+                                properties = buildJsonObject {
+                                    put("book_id", buildJsonObject { put("type", "string") })
+                                },
+                                required = listOf("book_id"),
+                            )
+                        },
+                        execute = {
+                            listOf(
+                                UIMessagePart.Text(
+                                    """{"items":[],"total":2,"artifact":{"url":"$artifactUrl","format":"json","expires_at":"2099-12-03T06:20:36Z"}}"""
+                                )
+                            )
+                        },
+                    ),
+                )
+
+                val pyResult = CodeModeBridge.execute(
+                    code = """
+                        res = mcp.Finance.search_vouchers(book_id="b1")
+                        full = load_artifact(res)
+                        expired_msg = ""
+                        try:
+                            load_artifact({"url": "$artifactUrl", "expires_at": "2020-01-01T00:00:00Z"})
+                        except ToolError as e:
+                            expired_msg = str(e)
+                        missing_param_msg = ""
+                        try:
+                            mcp.Finance.search_vouchers()
+                        except ToolError as e:
+                            missing_param_msg = str(e)
+                        {
+                            "firstNo": full["items"][0]["no"],
+                            "sum": sum(i["amount"] for i in full["items"]),
+                            "hasReadableExpiry": "expires_at_readable" in res["artifact"],
+                            "expiredBlocked": "expired" in expired_msg.lower(),
+                            "paramHintPresent": "Minimal example arguments" in missing_param_msg,
+                        }
+                    """.trimIndent(),
+                    language = CodeModeLanguage.PYTHON,
+                    cwd = "",
+                    timeoutMillis = 15_000L,
+                    allowedTools = allowedTools,
+                    startProcess = ::startHostProcess,
+                )
+                assertTrue("Python failed: ${pyResult.error}", pyResult.ok)
+                val pyObj = pyResult.result.jsonObject
+                assertEquals("记0001", pyObj["firstNo"]!!.jsonPrimitive.content)
+                assertEquals(500, pyObj["sum"]!!.jsonPrimitive.int)
+                assertEquals("true", pyObj["hasReadableExpiry"]!!.jsonPrimitive.content)
+                assertEquals("true", pyObj["expiredBlocked"]!!.jsonPrimitive.content)
+                assertEquals("true", pyObj["paramHintPresent"]!!.jsonPrimitive.content)
+
+                val jsResult = CodeModeBridge.execute(
+                    code = """
+                        const res = await mcp.Finance.search_vouchers({ book_id: "b1" });
+                        const full = await loadArtifact(res);
+                        let expiredBlocked = false;
+                        try {
+                          await load_artifact({ url: "$artifactUrl", expires_at: "2020-01-01T00:00:00Z" });
+                        } catch (e) {
+                          expiredBlocked = String(e).toLowerCase().includes("expired");
+                        }
+                        return {
+                          count: full.items.length,
+                          secondNo: full.items[1].no,
+                          expiredBlocked,
+                        };
+                    """.trimIndent(),
+                    language = CodeModeLanguage.JAVASCRIPT,
+                    cwd = "",
+                    timeoutMillis = 15_000L,
+                    allowedTools = allowedTools,
+                    startProcess = ::startHostProcess,
+                )
+                assertTrue("JS failed: ${jsResult.error}", jsResult.ok)
+                val jsObj = jsResult.result.jsonObject
+                assertEquals(2, jsObj["count"]!!.jsonPrimitive.int)
+                assertEquals("记0002", jsObj["secondNo"]!!.jsonPrimitive.content)
+                assertEquals("true", jsObj["expiredBlocked"]!!.jsonPrimitive.content)
+            } finally {
+                server.stop(0)
+            }
+        }
 }

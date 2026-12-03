@@ -35,6 +35,7 @@ internal val CODE_MODE_EXCLUDED_TOOLS: Set<String> = setOf(
     WORKSPACE_SEND_FILE_TOOL_NAME,
     SEARCH_TOOLS_NAME,
     CALL_TOOL_NAME,
+    ANNOTATE_TOOL_NAME,
     CODE_EXECUTE_TOOL_NAME,
 )
 
@@ -157,10 +158,13 @@ private fun buildCodeModeSystemPrompt(
     )
     appendLine("Pre-injected SDK inside the script:")
     appendLine(
-        "- Python: `call_tool(name, args_dict)`, `call_tools_parallel([(name, args_dict), ...])`, `mcp.<server>.<tool>(**kwargs)`, `tools.<tool_name>(**kwargs)`. Print concise output or end with a final expression."
+        "- Python: `call_tool(name, args_dict)`, `call_tools_parallel([(name, args_dict), ...])`, `mcp.<server>.<tool>(**kwargs)`, `tools.<tool_name>(**kwargs)`, `load_artifact(url_or_response, headers=None, timeout=30, as_text=False)`. Print concise output or end with a final expression."
     )
     appendLine(
-        "- JavaScript (Node.js): `await callTool(name, argsObj)`, `await Promise.all([...])`, `await mcp.<server>.<tool>(argsObj)`, `await tools.<toolName>(argsObj)`. Use `return` for the final value."
+        "- JavaScript (Node.js): `await callTool(name, argsObj)`, `await Promise.all([...])`, `await mcp.<server>.<tool>(argsObj)`, `await tools.<toolName>(argsObj)`, `await loadArtifact(urlOrResponse, { headers, timeoutMs, asText })` (alias `load_artifact`). Use `return` for the final value."
+    )
+    appendLine(
+        "- Truncated tool responses with `artifact.url`: pass the response dict/object (or `artifact` / `artifact.url`) directly to `load_artifact(...)` to validate expiry, HTTP GET the full payload, and auto-parse JSON for local filtering/aggregation."
     )
     appendLine(
         "- JSON tool responses are automatically parsed into native dicts/lists (Python) or objects/arrays (JS); tool errors raise `ToolError`."

@@ -113,6 +113,7 @@ object ToolUIRegistry {
         PhoneUseToolUI,
         SearchToolsUI,
         CallToolUI,
+        AnnotateToolUI,
         CodeExecuteToolUI,
     ).plus(MemoryFileToolUI.all).associateBy { it.toolName }
 

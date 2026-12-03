@@ -1,8 +1,15 @@
 package me.rerere.rikkahub.data.ai.mcp
 
+import io.modelcontextprotocol.kotlin.sdk.types.ToolAnnotations
+import io.modelcontextprotocol.kotlin.sdk.types.ToolSchema
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Test
+import io.modelcontextprotocol.kotlin.sdk.types.Tool as SdkTool
 
 class McpConnectionKeyTest {
     private val base = McpServerConfig.StreamableHTTPServer(
@@ -56,5 +63,49 @@ class McpConnectionKeyTest {
             commonOptions = manualAuth.commonOptions.copy(oauth = null)
         )
         assertEquals(manualAuthWithoutOAuth.connectionKey(), manualAuth.connectionKey())
+    }
+
+    @Test
+    fun `mergeTools preserves localMetadata while syncing server annotations and meta`() {
+        val localMeta = McpToolLocalMetadata(
+            tags = listOf("扫描件", "发票"),
+            summary = "识别扫描件和表格",
+            note = "优先传高清 PDF",
+            dependencies = listOf("upload_file"),
+        )
+        val stored = listOf(
+            McpTool(
+                name = "paddleocr_vl",
+                enable = true,
+                needsApproval = false,
+                localMetadata = localMeta,
+            )
+        )
+        val serverTool = SdkTool(
+            name = "paddleocr_vl",
+            description = "OCR model for image and table parsing",
+            inputSchema = ToolSchema(),
+            annotations = ToolAnnotations(
+                title = "PaddleOCR VL",
+                readOnlyHint = true,
+                destructiveHint = false,
+            ),
+            meta = buildJsonObject {
+                put("retrieval_summary", "解析图片与表格")
+                put("tags", buildJsonArray { add(JsonPrimitive("ocr")) })
+                put("dependencies", buildJsonArray { add(JsonPrimitive("prepare_image")) })
+            },
+        )
+
+        val merged = mergeTools(storedTools = stored, serverTools = listOf(serverTool))
+        assertEquals(1, merged.size)
+        val tool = merged.single()
+        assertEquals(localMeta, tool.localMetadata)
+        assertEquals(true, tool.annotations?.readOnlyHint)
+        assertEquals(false, tool.annotations?.destructiveHint)
+        assertEquals("PaddleOCR VL", tool.annotations?.title)
+        assertEquals("解析图片与表格", tool.annotations?.retrievalSummary)
+        assertEquals(listOf("ocr"), tool.annotations?.tags)
+        assertEquals(listOf("prepare_image"), tool.annotations?.dependencies)
     }
 }
