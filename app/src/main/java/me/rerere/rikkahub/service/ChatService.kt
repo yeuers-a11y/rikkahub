@@ -11,6 +11,7 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.completeWith
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.SerializationException
 import me.rerere.ai.agent.AgentEvent
 import me.rerere.ai.agent.AgentFinishReason
 import me.rerere.ai.agent.RetryAttempt
@@ -39,6 +41,7 @@ import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyInputMessage
+import me.rerere.ai.util.HttpException
 import me.rerere.common.android.Logging
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
@@ -60,6 +63,7 @@ import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.appendAssistantErrorFeedback
 import me.rerere.rikkahub.data.model.bindConfig
 import me.rerere.rikkahub.data.model.cancelInterruptedTools
 import me.rerere.rikkahub.data.model.deleteMessage
@@ -156,6 +160,9 @@ class ChatService(
     /** 一轮生成的结果 */
     private sealed interface TurnResult {
         data class Finished(val reason: AgentFinishReason) : TurnResult
+
+        /** 重试后仍失败，已由助手消息直接向用户反馈错误详情 */
+        data object ErrorReported : TurnResult
 
         /** 没能完成：错误已经报告给用户，消息队列也已暂停 */
         data object Failed : TurnResult
@@ -720,7 +727,7 @@ class ChatService(
      * 默认接着当前分支的末尾回复；[regenerateNodeId] 不为空时只发送这个节点之前的消息，回复作为它的新分支。
      * 发送的最后一条是助手消息时从它继续（比如审批之后），回复写回那条消息。
      * 开了自动压缩时，工具执行完发现上下文占用达到阈值就在这里压缩，之后的步骤写进检查点后面新的一条回复。
-     * 失败时报告错误、暂停消息队列并返回 [TurnResult.Failed]；取消时直接抛出。
+     * 重试后仍失败时由助手消息直接向用户反馈错误详情并返回 [TurnResult.ErrorReported]；取消时直接抛出。
      */
     private suspend fun runTurn(session: ConversationSession, regenerateNodeId: Uuid? = null): TurnResult {
         val conversationId = session.id
@@ -728,6 +735,10 @@ class ChatService(
         session.replyMessageId.value = null
         // 生成开始前失败时通知只用来取消 Live Update，用不到发送者名称
         var senderName = ""
+        var currentReplyNodeId: Uuid? = regenerateNodeId
+        var currentModelId: Uuid? = null
+        var stepRetries = 0
+        var loopEntered = false
         try {
             val settings = settingsStore.awaitLoaded()
             // 清掉上一轮的建议；没法继续执行的工具调用发给模型会被拒绝，先去掉。
@@ -741,6 +752,7 @@ class ChatService(
             }
 
             var target = replyTargetOf(conversation, regenerateNodeId)
+            currentReplyNodeId = target.nodeId
             // 接着上一条助手消息写时就是它，否则等第一次输出。要在 createContext 之前换掉，
             // 它会挂起也可能失败，期间或失败后不能还指着上一轮的回复
             session.replyMessageId.value = target.continuedMessageId
@@ -748,6 +760,7 @@ class ChatService(
             val canCompress = regenerateNodeId == null || conversation.messageNodes.lastOrNull()?.id == regenerateNodeId
 
             val turn = requestFactory.createContext(settings, conversation)
+            currentModelId = turn.model.id
             senderName = if (turn.assistant.useAssistantAvatar) {
                 turn.assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
             } else {
@@ -760,83 +773,86 @@ class ChatService(
             var afterCompression = false
             var compressionUseless = false
             var lastCheckpoint = TimeSource.Monotonic.markNow()
-            try {
-                while (true) {
-                    val replyNodeId = target.nodeId
-                    val freshReply = afterCompression
-                    val (request, hooks) = requestFactory.createAgent(
-                        turn = turn,
-                        messages = target.history,
-                        processingStatus = session.processingStatus,
-                        takePendingParts = session.inbox::takeNotices,
-                        pauseAfterTools = pause@{ message ->
-                            if (!canCompress || compressionUseless) return@pause false
-                            // 同一条回复只试一次，压缩失败后接着它写时不再重试
-                            if (message.id == session.autoCompressedReplyId) return@pause false
-                            if (!reachesAutoCompressThreshold(turn.model, message.contextTokens())) return@pause false
-                            if (freshReply && (message.stepCount ?: 0) <= 1) {
-                                compressionUseless = true
-                                return@pause false
-                            }
-                            true
-                        },
-                    )
-                    finishReason = null
-                    runAgent(request, hooks).flowOn(Dispatchers.IO).collect { event ->
-                        when (event) {
-                            is AgentEvent.MessageUpdated -> {
-                                // 生成过程中只有网络重试的提示会留着，收到新内容说明重试已经成功
-                                session.processingStatus.value = null
-                                session.update { it.upsertMessage(replyNodeId, event.message) }
-                                session.replyMessageId.value = event.message.id
-                                // 通知等边缘副作用由 ChatNotificationManager 消费；
-                                // tryEmit 不挂起，事件丢失只影响单次通知更新，不能反压生成链
-                                appEventBus.tryEmit(
-                                    AppEvent.ChatGenerationUpdate(conversationId, event.message, senderName)
-                                )
+            loopEntered = true
+            while (true) {
+                val replyNodeId = target.nodeId
+                currentReplyNodeId = replyNodeId
+                val freshReply = afterCompression
+                val (request, hooks) = requestFactory.createAgent(
+                    turn = turn,
+                    messages = target.history,
+                    processingStatus = session.processingStatus,
+                    takePendingParts = session.inbox::takeNotices,
+                    pauseAfterTools = pause@{ message ->
+                        if (!canCompress || compressionUseless) return@pause false
+                        // 同一条回复只试一次，压缩失败后接着它写时不再重试
+                        if (message.id == session.autoCompressedReplyId) return@pause false
+                        if (!reachesAutoCompressThreshold(turn.model, message.contextTokens())) return@pause false
+                        if (freshReply && (message.stepCount ?: 0) <= 1) {
+                            compressionUseless = true
+                            return@pause false
+                        }
+                        true
+                    },
+                )
+                finishReason = null
+                runAgent(request, hooks).flowOn(Dispatchers.IO).collect { event ->
+                    when (event) {
+                        is AgentEvent.MessageUpdated -> {
+                            // 生成过程中只有网络重试的提示会留着，收到新内容说明重试已经成功
+                            session.processingStatus.value = null
+                            session.update { it.upsertMessage(replyNodeId, event.message) }
+                            session.replyMessageId.value = event.message.id
+                            // 通知等边缘副作用由 ChatNotificationManager 消费；
+                            // tryEmit 不挂起，事件丢失只影响单次通知更新，不能反压生成链
+                            appEventBus.tryEmit(
+                                AppEvent.ChatGenerationUpdate(conversationId, event.message, senderName)
+                            )
+                            if (event.message.endsWithExecutedTool()) {
+                                stepRetries = 0
                                 // 平时等这一轮结束才落库，中途进程崩溃或被杀时整轮的操作都没了 (#2377)。
                                 // 工具执行完是完整的一步，只在这里存，不会把生成到一半的内容写进库
-                                if (event.message.endsWithExecutedTool() &&
-                                    lastCheckpoint.elapsedNow() >= TurnCheckpointInterval
-                                ) {
+                                if (lastCheckpoint.elapsedNow() >= TurnCheckpointInterval) {
                                     lastCheckpoint = TimeSource.Monotonic.markNow()
                                     saveTurnCheckpoint(session)
                                 }
                             }
+                        }
 
-                            is AgentEvent.Retrying -> {
-                                logRetry(event.attempt)
-                                session.processingStatus.value = retryStatus(event.attempt)
-                            }
+                        is AgentEvent.Retrying -> {
+                            stepRetries = event.attempt.retry
+                            logRetry(event.attempt)
+                            session.processingStatus.value = retryStatus(event.attempt)
+                        }
 
-                            is AgentEvent.Finished -> {
-                                Log.i(TAG, "runTurn: finished (${event.reason})")
-                                finishReason = event.reason
-                            }
+                        is AgentEvent.Finished -> {
+                            stepRetries = 0
+                            Log.i(TAG, "runTurn: finished (${event.reason})")
+                            finishReason = event.reason
                         }
                     }
-                    if (finishReason != AgentFinishReason.Paused) break
+                }
+                if (finishReason != AgentFinishReason.Paused) break
 
-                    afterCompression = compressMidTurn(session)
-                    // 压缩成功：检查点在末尾，新开一条回复；失败：接着刚才那条回复写
-                    target = replyTargetOf(session.state.value, regenerateNodeId = null)
-                    session.replyMessageId.value = target.continuedMessageId
-                }
-            } finally {
-                withContext(NonCancellable) {
-                    session.processingStatus.value = null
-                    // 可能被取消了，或者意外结束，兜底保存
-                    val finished = session.finishGeneration()
-                    // 生成结束：取消 Live Update 通知，后台时发送完成通知
-                    appEventBus.emit(
-                        AppEvent.ChatGenerationEnded(
-                            conversationId = conversationId,
-                            senderName = senderName,
-                            contentPreview = finished.currentMessages.lastOrNull()
-                                ?.toText()?.take(50)?.trim() ?: "",
-                        )
+                afterCompression = compressMidTurn(session)
+                // 压缩成功：检查点在末尾，新开一条回复；失败：接着刚才那条回复写
+                target = replyTargetOf(session.state.value, regenerateNodeId = null)
+                currentReplyNodeId = target.nodeId
+                session.replyMessageId.value = target.continuedMessageId
+            }
+
+            withContext(NonCancellable) {
+                session.processingStatus.value = null
+                val finished = session.finishGeneration()
+                // 生成结束：取消 Live Update 通知，后台时发送完成通知
+                appEventBus.emit(
+                    AppEvent.ChatGenerationEnded(
+                        conversationId = conversationId,
+                        senderName = senderName,
+                        contentPreview = finished.currentMessages.lastOrNull()
+                            ?.toText()?.take(50)?.trim() ?: "",
                     )
-                }
+                )
             }
 
             val reason = checkNotNull(finishReason)
@@ -848,45 +864,141 @@ class ChatService(
             }
             return TurnResult.Finished(reason)
         } catch (e: CancellationException) {
-            appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
+            withContext(NonCancellable) {
+                session.processingStatus.value = null
+                if (loopEntered) session.finishGeneration()
+                appEventBus.emit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
+            }
             throw e
         } catch (e: InvalidMcpServerNamesException) {
-            session.inbox.pause()
-            addError(
-                error = IllegalStateException(
-                    context.getString(R.string.error_mcp_invalid_server_name, e.names.joinToString(", "))
-                ),
-                conversationId = conversationId,
+            val detailError = IllegalStateException(
+                context.getString(R.string.error_mcp_invalid_server_name, e.names.joinToString(", "))
             )
-            return TurnResult.Failed
+            deliverAssistantErrorFeedback(
+                session = session,
+                replyNodeId = currentReplyNodeId,
+                modelId = currentModelId,
+                senderName = senderName,
+                error = detailError,
+                retryCount = 0,
+            )
+            return TurnResult.ErrorReported
         } catch (e: Exception) {
-            // 兜底取消 Live Update 通知（生成开始前失败时上面的 finally 不会执行）
-            appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
-            session.inbox.pause()
             e.printStackTrace()
-            addError(e, conversationId, title = context.getString(R.string.error_title_generation))
             Logging.log(TAG, "runTurn: $e")
             Logging.log(TAG, e.stackTraceToString())
-            return TurnResult.Failed
+            deliverAssistantErrorFeedback(
+                session = session,
+                replyNodeId = currentReplyNodeId,
+                modelId = currentModelId,
+                senderName = senderName,
+                error = e,
+                retryCount = stepRetries,
+            )
+            return TurnResult.ErrorReported
         } catch (e: OutOfMemoryError) {
             // 组装请求体时一次性分配上百 MB（多张大图的 base64）会 OOM。它不是 Exception，
             // 不接住就只会落到 AppScope 打日志，界面看不到任何错误 (#2365)。
             // 抛出后那块大分配已随栈展开释放，可以继续运行
-            appEventBus.tryEmit(AppEvent.ChatGenerationEnded(conversationId, senderName, null))
-            session.inbox.pause()
             Log.e(TAG, "runTurn: out of memory", e)
             Logging.log(TAG, "runTurn: $e")
-            addError(
-                IllegalStateException(
+            deliverAssistantErrorFeedback(
+                session = session,
+                replyNodeId = currentReplyNodeId,
+                modelId = currentModelId,
+                senderName = senderName,
+                error = IllegalStateException(
                     "Out of memory while building the request. The conversation likely contains too many " +
                         "or too large images; remove some of them or start a new conversation.",
                     e
                 ),
-                conversationId,
-                title = context.getString(R.string.error_title_generation)
+                retryCount = stepRetries,
             )
-            return TurnResult.Failed
+            return TurnResult.ErrorReported
         }
+    }
+
+    /**
+     * 当生成在自动重试后仍然失败时，由助手直接输出错误反馈消息，而不是中断并弹出"消息生成失败"提示。
+     */
+    private suspend fun deliverAssistantErrorFeedback(
+        session: ConversationSession,
+        replyNodeId: Uuid?,
+        modelId: Uuid?,
+        senderName: String,
+        error: Throwable,
+        retryCount: Int,
+    ) {
+        withContext(NonCancellable) {
+            session.processingStatus.value = null
+            if (session.inbox.state.value.messages.isNotEmpty()) {
+                session.inbox.pause()
+            }
+            val detail = formatErrorDetail(error)
+            val feedbackText = if (retryCount > 0) {
+                context.getString(R.string.chat_generation_feedback_retried, retryCount, detail)
+            } else {
+                context.getString(R.string.chat_generation_feedback_failed, detail)
+            }
+            if (!session.isInitialized) {
+                appEventBus.emit(AppEvent.ChatGenerationEnded(session.id, senderName, null))
+                return@withContext
+            }
+            val targetNodeId = replyNodeId ?: Uuid.random()
+            val targetMessageId = session.replyMessageId.value
+            var feedbackMessage: UIMessage? = null
+            session.update { latest ->
+                val (updated, message) = latest.appendAssistantErrorFeedback(
+                    replyNodeId = targetNodeId,
+                    targetMessageId = targetMessageId,
+                    modelId = modelId,
+                    errorFeedback = feedbackText,
+                    toolFailureReason = detail,
+                )
+                feedbackMessage = message
+                updated
+            }
+            feedbackMessage?.let { session.replyMessageId.value = it.id }
+            val finished = session.finishGeneration()
+            appEventBus.emit(
+                AppEvent.ChatGenerationEnded(
+                    conversationId = session.id,
+                    senderName = senderName,
+                    contentPreview = finished.currentMessages.lastOrNull()
+                        ?.toText()?.take(50)?.trim() ?: "",
+                )
+            )
+        }
+    }
+
+    private fun formatErrorDetail(error: Throwable): String = when (error) {
+        is HttpException -> {
+            val message = error.message?.trim().orEmpty()
+            val code = error.statusCode
+            when {
+                code != null && message.isNotEmpty() && !message.startsWith("HTTP $code") -> "HTTP $code: $message"
+                message.isNotEmpty() -> message
+                code != null -> "HTTP $code"
+                else -> context.getString(R.string.chat_generation_error_service)
+            }
+        }
+
+        is UnknownHostException -> {
+            val reason = context.getString(R.string.chat_generation_network_unknown_host)
+            error.message?.takeIf { it.isNotBlank() }?.let { "$reason ($it)" } ?: reason
+        }
+
+        is SocketTimeoutException, is TimeoutCancellationException -> {
+            val reason = context.getString(R.string.chat_generation_network_timeout)
+            error.message?.takeIf { it.isNotBlank() }?.let { "$reason ($it)" } ?: reason
+        }
+
+        is ConnectException, is NoRouteToHostException -> {
+            val reason = context.getString(R.string.chat_generation_network_unreachable)
+            error.message?.takeIf { it.isNotBlank() }?.let { "$reason ($it)" } ?: reason
+        }
+
+        else -> error.message?.trim()?.takeIf { it.isNotEmpty() } ?: error.javaClass.simpleName
     }
 
     // 中途落库只是多一层保险，失败了不影响这一轮继续，结束时还会再存一次
@@ -917,21 +1029,30 @@ class ChatService(
     private fun logRetry(attempt: RetryAttempt) {
         Log.w(
             TAG,
-            "Provider connection failed, retrying in ${attempt.delay} (${attempt.retry}/${attempt.maxRetries})",
+            "Provider request failed, retrying in ${attempt.delay} (${attempt.retry}/${attempt.maxRetries})",
             attempt.cause,
         )
     }
 
     private fun retryStatus(attempt: RetryAttempt): String {
-        val reason = when (attempt.cause) {
-            is UnknownHostException -> R.string.chat_generation_network_unknown_host
-            is SocketTimeoutException -> R.string.chat_generation_network_timeout
-            is ConnectException, is NoRouteToHostException -> R.string.chat_generation_network_unreachable
-            else -> R.string.chat_generation_network_disconnected
+        val reason = when (val cause = attempt.cause) {
+            is UnknownHostException -> context.getString(R.string.chat_generation_network_unknown_host)
+            is SocketTimeoutException, is TimeoutCancellationException ->
+                context.getString(R.string.chat_generation_network_timeout)
+            is ConnectException, is NoRouteToHostException ->
+                context.getString(R.string.chat_generation_network_unreachable)
+            is SerializationException -> context.getString(R.string.chat_generation_error_stream_parse)
+            is HttpException -> when (val code = cause.statusCode) {
+                429 -> context.getString(R.string.chat_generation_error_rate_limited)
+                in 500..599 -> context.getString(R.string.chat_generation_error_server, code)
+                408 -> context.getString(R.string.chat_generation_network_timeout)
+                else -> context.getString(R.string.chat_generation_error_service)
+            }
+            else -> context.getString(R.string.chat_generation_network_disconnected)
         }
         return context.getString(
             R.string.chat_generation_network_retrying,
-            context.getString(reason),
+            reason,
             attempt.retry,
             attempt.maxRetries,
         )

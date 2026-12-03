@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -35,6 +36,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
@@ -155,7 +157,8 @@ internal class McpSessionRegistry(
                 options = RequestOptions(timeout = 120.seconds),
             )
         } catch (e: CancellationException) {
-            throw e
+            if (!currentCoroutineContext().isActive) throw e
+            throw IOException("MCP tool '$toolName' timed out or was cancelled: ${e.message ?: "timeout"}", e)
         } catch (e: Exception) {
             if (oauthCoordinator.needsAuthorization(config, e)) {
                 statusStore.update(config.id, McpStatus.NeedsAuthorization)

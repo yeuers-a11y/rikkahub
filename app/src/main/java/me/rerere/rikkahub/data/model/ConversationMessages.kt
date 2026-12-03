@@ -1,9 +1,15 @@
 package me.rerere.rikkahub.data.model
 
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.finishPendingTools
+import me.rerere.ai.ui.finishReasoning
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
@@ -107,5 +113,66 @@ private fun cancelToolByUser(tool: UIMessagePart.Tool): UIMessagePart.Tool = too
         )
     ),
     // 执行到一半被停止的工具，耗时算到取消为止
+    finishedAt = tool.finishedAt ?: tool.startedAt?.let { Clock.System.now() },
+)
+
+/**
+ * 回复在重试后仍失败时，不直接中断并弹窗报错，而是由助手消息向用户反馈错误详情：
+ * - 若本轮已经生成了部分内容或工具调用，保留已完成部分、把未执行完的工具标记为 failed（而不是误标为用户取消），
+ *   并在末尾追加错误反馈文本；
+ * - 若本轮尚未产出助手消息，在 [replyNodeId] 下新建一条助手错误反馈消息（重新生成时作为该节点的新分支）。
+ */
+internal fun Conversation.appendAssistantErrorFeedback(
+    replyNodeId: Uuid,
+    targetMessageId: Uuid?,
+    modelId: Uuid?,
+    errorFeedback: String,
+    toolFailureReason: String,
+): Pair<Conversation, UIMessage> {
+    val existing = targetMessageId?.let { id ->
+        messageNodes.firstOrNull { it.id == replyNodeId }
+            ?.messages
+            ?.firstOrNull { it.id == id && it.role == MessageRole.ASSISTANT }
+    }
+    val finishedAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
+    val updatedMessage = if (existing != null) {
+        val cleaned = existing
+            .finishPendingTools { failToolByError(it, toolFailureReason) }
+            .finishReasoning()
+        val updatedParts = cleaned.parts.appendFeedbackText(errorFeedback)
+        cleaned.copy(
+            parts = updatedParts,
+            modelId = cleaned.modelId ?: modelId,
+            finishedAt = finishedAt,
+        )
+    } else {
+        UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Text(errorFeedback)),
+            modelId = modelId,
+            finishedAt = finishedAt,
+        )
+    }
+    return upsertMessage(replyNodeId, updatedMessage) to updatedMessage
+}
+
+private fun List<UIMessagePart>.appendFeedbackText(feedback: String): List<UIMessagePart> {
+    val last = lastOrNull()
+    return if (last is UIMessagePart.Text && last.text.isNotBlank()) {
+        dropLast(1) + last.copy(text = "${last.text.trimEnd()}\n\n$feedback")
+    } else {
+        this + UIMessagePart.Text(feedback)
+    }
+}
+
+private fun failToolByError(tool: UIMessagePart.Tool, reason: String): UIMessagePart.Tool = tool.copy(
+    output = listOf(
+        UIMessagePart.Text(
+            buildJsonObject {
+                put("status", "failed")
+                put("error", "Tool execution did not complete because generation failed: $reason")
+            }.toString()
+        )
+    ),
     finishedAt = tool.finishedAt ?: tool.startedAt?.let { Clock.System.now() },
 )

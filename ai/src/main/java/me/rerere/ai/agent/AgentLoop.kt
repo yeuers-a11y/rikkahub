@@ -1,7 +1,9 @@
 package me.rerere.ai.agent
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.isActive
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.buildJsonObject
@@ -135,7 +137,8 @@ internal class AgentLoop(
                         attempt = handler.handle(listOf(attempt), chunk).single()
                         preview(attempt.withStepStats(base, mark.elapsedNow()), newPartsFrom = base.parts.size)
                     } catch (e: CancellationException) {
-                        throw e
+                        if (!currentCoroutineContext().isActive) throw e
+                        throw StreamChunkHandlingException(e)
                     } catch (e: Throwable) {
                         // 合并失败或下游处理失败都不是网络故障，不能重放模型请求
                         throw StreamChunkHandlingException(e)
@@ -214,8 +217,9 @@ internal class AgentLoop(
             .getOrElse { error("Invalid tool arguments JSON for ${tool.toolName}: ${it.message}") }
         definition.execute(args).ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
     } catch (e: CancellationException) {
-        // 取消必须向上传播，否则停止生成会被误报为工具执行错误
-        throw e
+        // 只有协程本身被取消（如用户主动停止生成）才向上传播；工具内部超时/取消转成工具错误交给助手反馈
+        if (!currentCoroutineContext().isActive) throw e
+        errorOutput("[${e.javaClass.name}] ${e.message ?: "Tool execution timed out or was cancelled"}")
     } catch (e: Throwable) {
         errorOutput("[${e.javaClass.name}] ${e.message}\n${e.stackTraceToString()}")
     }

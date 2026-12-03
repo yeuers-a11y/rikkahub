@@ -349,4 +349,4 @@ internal fun backgroundTextGenerationParams(
 )
 
 internal fun Settings.retryPolicy() =
-    if (networkSetting.enableAutoRetry) RetryPolicy.NETWORK else RetryPolicy.NONE
+    if (networkSetting.enableAutoRetry) RetryPolicy.CHAT else RetryPolicy.NONE

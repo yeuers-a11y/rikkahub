@@ -608,6 +608,36 @@ class AgentLoopTest {
         assertEquals(0, noticeHooks.calls)
         assertTrue(message.parts.none { it is UIMessagePart.Notice })
     }
+
+    @Test
+    fun `internal timeout cancellation inside a tool is returned as tool error instead of cancelling loop`() = runTest {
+        provider.stream {
+            toolCall("call-1", "workspace_send_file", """{"path":"/workspace/a.pdf"}""")
+            finish()
+        }
+        provider.stream {
+            text("发送文件超时，请稍后再试。")
+            finish()
+        }
+        val slowTool = Tool(
+            name = "workspace_send_file",
+            description = "send file",
+            execute = {
+                kotlinx.coroutines.withTimeout(10) {
+                    kotlinx.coroutines.delay(100)
+                }
+                emptyList()
+            },
+        )
+
+        val finished = runToEnd(request(tools = listOf(slowTool))).finished()
+
+        assertEquals(AgentFinishReason.Completed, finished.reason)
+        val tool = finished.message.tool("call-1")
+        assertTrue(tool.isExecuted)
+        assertTrue((tool.output.single() as UIMessagePart.Text).text.contains("TimeoutCancellationException"))
+        assertEquals(listOf("发送文件超时，请稍后再试。"), finished.message.texts())
+    }
 }
 
 /** 按调用顺序依次返回预设的响应，并记录每次请求 */

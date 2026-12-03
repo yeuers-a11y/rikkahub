@@ -1251,6 +1251,12 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="chat_generation_network_timeout">连接超时</string>
   <string name="chat_generation_network_unreachable">无法连接到服务器</string>
   <string name="chat_generation_network_disconnected">网络连接已断开</string>
+  <string name="chat_generation_error_rate_limited">请求频率受限</string>
+  <string name="chat_generation_error_server">服务暂时异常（HTTP %1$d）</string>
+  <string name="chat_generation_error_service">服务暂时不可用</string>
+  <string name="chat_generation_error_stream_parse">响应流解析中断</string>
+  <string name="chat_generation_feedback_retried">抱歉，本次回复过程中出现异常，已自动重试 %1$d 次但仍未能完成。\n\n**错误详情**：%2$s\n\n你可以稍后重试，或重新生成本条回复。</string>
+  <string name="chat_generation_feedback_failed">抱歉，本次回复未能完成。\n\n**错误详情**：%1$s\n\n请检查相关配置，或稍后重试。</string>
   <string name="search_page_scope_current_assistant">当前助手</string>
   <string name="search_page_scope_all_assistants">所有助手</string>
   <string name="chat_page_voice_title">语音模式</string>

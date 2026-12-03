@@ -6,6 +6,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import me.rerere.ai.agent.RetryPolicy
+import me.rerere.ai.agent.withRetry
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.datastore.Settings
@@ -58,11 +60,13 @@ fun createSearchTools(settings: Settings): Set<Tool> {
                     service.parameters(options)
                 },
                 execute = {
-                    val result = service.search(
-                        params = it.jsonObject,
-                        commonOptions = settings.searchCommonOptions,
-                        serviceOptions = options,
-                    ).getOrThrow().copy(retrievedAt = Clock.System.now().toString())
+                    val result = withRetry(RetryPolicy.TOOL) {
+                        service.search(
+                            params = it.jsonObject,
+                            commonOptions = settings.searchCommonOptions,
+                            serviceOptions = options,
+                        ).getOrThrow()
+                    }.copy(retrievedAt = Clock.System.now().toString())
                     val results =
                         JsonInstantPretty.encodeToJsonElement(result).jsonObject.let { json ->
                             val map = json.toMutableMap()
@@ -93,11 +97,13 @@ fun createSearchTools(settings: Settings): Set<Tool> {
                     service.scrapingParameters(options)
                 },
                 execute = {
-                    val result = service.scrape(
-                        params = it.jsonObject,
-                        commonOptions = settings.searchCommonOptions,
-                        serviceOptions = options,
-                    ).getOrThrow().copy(retrievedAt = Clock.System.now().toString())
+                    val result = withRetry(RetryPolicy.TOOL) {
+                        service.scrape(
+                            params = it.jsonObject,
+                            commonOptions = settings.searchCommonOptions,
+                            serviceOptions = options,
+                        ).getOrThrow()
+                    }.copy(retrievedAt = Clock.System.now().toString())
                     val payload = JsonInstantPretty.encodeToJsonElement(result).jsonObject
                     listOf(UIMessagePart.Text(payload.toString()))
                 }

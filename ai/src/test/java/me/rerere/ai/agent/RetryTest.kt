@@ -3,12 +3,17 @@ package me.rerere.ai.agent
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.SerializationException
+import me.rerere.ai.util.HttpException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.FileNotFoundException
 import java.io.IOException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
@@ -78,5 +83,77 @@ class RetryTest {
 
         assertTrue(job.isCancelled)
         assertEquals(1, calls)
+    }
+
+    @Test
+    fun `chat policy retries transient http errors up to two times`() = runTest {
+        var calls = 0
+        val attempts = mutableListOf<RetryAttempt>()
+
+        val error = runCatching {
+            withRetry(RetryPolicy.CHAT, onRetry = { attempts += it }) {
+                calls++
+                throw HttpException("rate limit", statusCode = 429)
+            }
+        }.exceptionOrNull()
+
+        assertTrue(error is HttpException)
+        assertEquals(3, calls)
+        assertEquals(listOf(1, 2), attempts.map { it.retry })
+        assertEquals(listOf(2, 2), attempts.map { it.maxRetries })
+    }
+
+    @Test
+    fun `chat policy does not retry client errors like 401 or 400`() = runTest {
+        var calls = 0
+
+        val error = runCatching {
+            withRetry(RetryPolicy.CHAT) {
+                calls++
+                throw HttpException("invalid api key", statusCode = 401)
+            }
+        }.exceptionOrNull()
+
+        assertTrue(error is HttpException)
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun `chat policy retries internal timeout and serialization errors`() = runTest {
+        var calls = 0
+
+        val result = withRetry(RetryPolicy.CHAT) {
+            calls++
+            when (calls) {
+                1 -> withTimeout(10) { delay(100) }
+                2 -> throw SerializationException("truncated chunk")
+                else -> "recovered"
+            }
+        }
+
+        assertEquals("recovered", result)
+        assertEquals(3, calls)
+    }
+
+    @Test
+    fun `tool policy retries io errors up to two times but not file not found`() = runTest {
+        var ioCalls = 0
+        val recovered = withRetry(RetryPolicy.TOOL) {
+            ioCalls++
+            if (ioCalls < 3) throw IOException("sftp broken pipe")
+            "sent"
+        }
+        assertEquals("sent", recovered)
+        assertEquals(3, ioCalls)
+
+        var missingCalls = 0
+        val missingError = runCatching {
+            withRetry(RetryPolicy.TOOL) {
+                missingCalls++
+                throw FileNotFoundException("/workspace/missing.pdf")
+            }
+        }.exceptionOrNull()
+        assertTrue(missingError is FileNotFoundException)
+        assertEquals(1, missingCalls)
     }
 }

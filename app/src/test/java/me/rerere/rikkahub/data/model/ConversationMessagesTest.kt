@@ -126,10 +126,89 @@ class ConversationMessagesTest {
 
     @Test
     fun `nothing to cancel returns null`() {
-        val conversation = conversationOf(UIMessage.user("hi").toMessageNode(), UIMessage.assistant("done").toMessageNode())
+        val conversation =
+            conversationOf(UIMessage.user("hi").toMessageNode(), UIMessage.assistant("done").toMessageNode())
 
         assertNull(conversation.cancelInterruptedTools())
         assertNull(Conversation.ofId(Uuid.random()).cancelInterruptedTools())
+    }
+
+    @Test
+    fun `appendAssistantErrorFeedback creates assistant reply when no partial message exists`() {
+        val conversation = conversationOf(UIMessage.user("发文件给我").toMessageNode())
+        val replyNodeId = Uuid.random()
+        val modelId = Uuid.random()
+
+        val (updated, feedbackMessage) = conversation.appendAssistantErrorFeedback(
+            replyNodeId = replyNodeId,
+            targetMessageId = null,
+            modelId = modelId,
+            errorFeedback = "抱歉，已自动重试 2 次仍未成功。",
+            toolFailureReason = "HTTP 502",
+        )
+
+        assertEquals(2, updated.messageNodes.size)
+        assertEquals(replyNodeId, updated.messageNodes.last().id)
+        assertEquals(MessageRole.ASSISTANT, feedbackMessage.role)
+        assertEquals(modelId, feedbackMessage.modelId)
+        assertEquals("抱歉，已自动重试 2 次仍未成功。", feedbackMessage.toText())
+    }
+
+    @Test
+    fun `appendAssistantErrorFeedback marks pending tools as failed instead of cancelled by user`() {
+        val partialReply = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                UIMessagePart.Text("正在为你发送文件"),
+                UIMessagePart.Tool(
+                    toolCallId = "call-1",
+                    toolName = "workspace_send_file",
+                    input = """{"path":"/workspace/report.pdf"}""",
+                ),
+            ),
+        )
+        val replyNode = partialReply.toMessageNode()
+        val conversation = conversationOf(UIMessage.user("发文件给我").toMessageNode(), replyNode)
+
+        val (updated, feedbackMessage) = conversation.appendAssistantErrorFeedback(
+            replyNodeId = replyNode.id,
+            targetMessageId = partialReply.id,
+            modelId = null,
+            errorFeedback = "抱歉，本次回复未能完成。",
+            toolFailureReason = "HTTP 503: Service Unavailable",
+        )
+
+        assertEquals(2, updated.messageNodes.size)
+        assertEquals(1, updated.messageNodes.last().messages.size)
+        val tool = feedbackMessage.getTools().single()
+        assertTrue(tool.isExecuted)
+        val toolOutput = (tool.output.single() as UIMessagePart.Text).text
+        assertTrue(toolOutput.contains(""""status":"failed""""))
+        assertTrue(toolOutput.contains("HTTP 503"))
+        assertTrue(!toolOutput.contains("cancelled by user"))
+        assertTrue(feedbackMessage.toText().contains("正在为你发送文件"))
+        assertTrue(feedbackMessage.toText().contains("抱歉，本次回复未能完成。"))
+    }
+
+    @Test
+    fun `appendAssistantErrorFeedback adds a new branch when regenerating an existing assistant node`() {
+        val previousReply = UIMessage.assistant("旧回复")
+        val replyNode = previousReply.toMessageNode()
+        val conversation = conversationOf(UIMessage.user("hi").toMessageNode(), replyNode)
+
+        val (updated, feedbackMessage) = conversation.appendAssistantErrorFeedback(
+            replyNodeId = replyNode.id,
+            targetMessageId = null,
+            modelId = null,
+            errorFeedback = "重试失败反馈",
+            toolFailureReason = "timeout",
+        )
+
+        val updatedNode = updated.messageNodes.last()
+        assertEquals(2, updatedNode.messages.size)
+        assertEquals(1, updatedNode.selectIndex)
+        assertEquals(previousReply.id, updatedNode.messages[0].id)
+        assertEquals(feedbackMessage.id, updatedNode.currentMessage.id)
     }
 
     private fun conversationOf(vararg nodes: MessageNode) =

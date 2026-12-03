@@ -1256,6 +1256,12 @@
   <string name="chat_generation_network_timeout">Connection timed out</string>
   <string name="chat_generation_network_unreachable">Unable to connect to server</string>
   <string name="chat_generation_network_disconnected">Network connection lost</string>
+  <string name="chat_generation_error_rate_limited">Rate limited by server</string>
+  <string name="chat_generation_error_server">Server error (HTTP %1$d)</string>
+  <string name="chat_generation_error_service">Service temporarily unavailable</string>
+  <string name="chat_generation_error_stream_parse">Response stream interrupted</string>
+  <string name="chat_generation_feedback_retried">Sorry, I ran into an error while generating this reply and still couldn\'t complete it after %1$d retries.\n\n**Error details:** %2$s\n\nPlease try again later or regenerate this reply.</string>
+  <string name="chat_generation_feedback_failed">Sorry, I couldn\'t complete this reply.\n\n**Error details:** %1$s\n\nPlease check the configuration or try again later.</string>
   <string name="search_page_scope_current_assistant">Current Assistant</string>
   <string name="search_page_scope_all_assistants">All Assistants</string>
   <string name="chat_page_voice_title">Voice mode</string>

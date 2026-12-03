@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai.tools
 
+import android.util.Log
 import androidx.core.net.toUri
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonObject
@@ -7,6 +8,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import me.rerere.ai.agent.RetryPolicy
+import me.rerere.ai.agent.withRetry
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.DiffMetadata
@@ -27,6 +30,7 @@ import org.koin.java.KoinJavaComponent.getKoin
 import java.io.ByteArrayOutputStream
 import kotlin.uuid.Uuid
 
+private const val TAG = "WorkspaceTools"
 private const val SHELL_TIMEOUT_MAX_SECONDS = 600L
 private const val MAX_READ_FILE_BYTES = 8L * 1024 * 1024
 private const val MAX_SEND_FILE_BYTES = 100L * 1024 * 1024
@@ -111,18 +115,25 @@ private fun createReadFileTool(
     needsApproval = { needsApproval("workspace_read_file") },
     execute = {
         val path = it.jsonObject.absolutePath("path")
-        if (path.isImagePath()) {
-            workspaceRepository.readImageInRootfs(workspaceId, path)
-        } else {
-            val text = workspaceRepository.readTextInRootfs(workspaceId, path)
-            listOf(
-                UIMessagePart.Text(
-                    buildJsonObject {
-                        put("path", path)
-                        put("text", text)
-                    }.toString()
+        withRetry(
+            policy = RetryPolicy.TOOL,
+            onRetry = { attempt ->
+                Log.w(TAG, "workspace_read_file($path) failed, retrying (${attempt.retry}/${attempt.maxRetries})", attempt.cause)
+            },
+        ) {
+            if (path.isImagePath()) {
+                workspaceRepository.readImageInRootfs(workspaceId, path)
+            } else {
+                val text = workspaceRepository.readTextInRootfs(workspaceId, path)
+                listOf(
+                    UIMessagePart.Text(
+                        buildJsonObject {
+                            put("path", path)
+                            put("text", text)
+                        }.toString()
+                    )
                 )
-            )
+            }
         }
     },
 )
@@ -488,16 +499,23 @@ private fun createSendFileTool(
         val rawPath = params.string("path") ?: error("path is required")
         val path = resolveWorkspaceFilePath(rawPath, layout, defaultCwd)
         val fileName = sanitizeDeliveredFileName(params.string("filename"), path)
-        val size = workspaceRepository.absoluteFileSize(workspaceId, path)
-        require(size <= MAX_SEND_FILE_BYTES) {
-            "File is too large to deliver: $path (${size / 1024 / 1024}MB, max ${MAX_SEND_FILE_BYTES / 1024 / 1024}MB)."
-        }
         val filesManager = getKoin().get<FilesManager>()
-        val entity = filesManager.saveManagedByWriter(
-            folder = FileFolders.UPLOAD,
-            displayName = fileName,
-        ) { output ->
-            workspaceRepository.exportAbsoluteFile(workspaceId, path, output)
+        val entity = withRetry(
+            policy = RetryPolicy.TOOL,
+            onRetry = { attempt ->
+                Log.w(TAG, "workspace_send_file($path) failed, retrying (${attempt.retry}/${attempt.maxRetries})", attempt.cause)
+            },
+        ) {
+            val size = workspaceRepository.absoluteFileSize(workspaceId, path)
+            require(size <= MAX_SEND_FILE_BYTES) {
+                "File is too large to deliver: $path (${size / 1024 / 1024}MB, max ${MAX_SEND_FILE_BYTES / 1024 / 1024}MB)."
+            }
+            filesManager.saveManagedByWriter(
+                folder = FileFolders.UPLOAD,
+                displayName = fileName,
+            ) { output ->
+                workspaceRepository.exportAbsoluteFile(workspaceId, path, output)
+            }
         }
         val savedUri = filesManager.getFile(entity).toUri().toString()
         listOf(
