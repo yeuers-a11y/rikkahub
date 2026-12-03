@@ -63,6 +63,7 @@ https://setup.xins.live/rikkahub.json
 | `providers` | 数组 | AI 提供商和模型 |
 | `mcpServers` | 数组 | MCP 服务 |
 | `assistants` | 数组 | 助手 |
+| `workspaces` | 数组 | SSH 工作区（远程工作区） |
 | `codeExpiresAt` | 字符串，可选 | 这个识别码的到期时间（ISO-8601）。只在按用户下发的响应里出现，老后台不返回 |
 
 完整的示例见 [`remote-config.example.json`](remote-config.example.json)。
@@ -151,8 +152,94 @@ https://setup.xins.live/rikkahub.json
 - `enableWebSearch`：助手的网络搜索，默认开启
 - `providerKey` + `modelKey` 指定用哪个提供商的哪个模型；填了但配置里不存在时，助手退回全局默认模型
 - `mcpServerKeys` 列出这个助手能用的 MCP 服务；不填时默认启用全部下发的 MCP 服务
+- `workspaceKey` 指定这个助手用哪个下发的 SSH 工作区；不填时默认用第一个启用的下发工作区
 - **温度、Top P、最大 token、推理等级、上下文消息条数不在协议里**：这些是个人偏好，下发会冲掉用户自己调过的值，
   统一用应用里的默认值
+
+### workspaces
+
+下发给客户端的 SSH 工作区。客户端拿到后可以直接连上远程机器开终端，不用自己填主机和账号。
+
+```json
+{
+  "key": "dev-box",
+  "locked": true,
+  "enabled": true,
+  "name": "研发机器",
+  "type": "ssh",
+  "host": "10.0.0.5",
+  "port": 22,
+  "username": "deploy",
+  "authType": "password",
+  "password": "ssh-password",
+  "privateKey": "",
+  "passphrase": "",
+  "hostKey": { "type": "ssh-ed25519", "key": "AAAAC3NzaC1lZDI1NTE5AAAAI..." },
+  "jumpHost": {
+    "host": "bastion.example.com",
+    "port": 22,
+    "username": "jump",
+    "authType": "private_key",
+    "privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----\n..."
+  },
+  "remoteRoot": "/srv/rikkahub",
+  "remoteDirNaming": "code"
+}
+```
+
+- `type`：目前只有 `ssh`
+- `authType`：`password` / `private_key`。选 `private_key` 时 `privateKey` 必填
+- `hostKey`：服务器主机公钥（算法 + Base64 公钥）。填了客户端就不用再让人手动确认指纹；
+  不填则由用户第一次连接时确认一次
+- `jumpHost`：跳板机，字段和主机一样，只是不带 `remoteRoot`
+- `password` / `privateKey` / `passphrase` 会明文发到设备上，和 API Key 一样敏感
+- **远程目录只配根目录**：后台只填 `remoteRoot`（绝对路径），服务端给每个用户分一个子目录，
+  下发时把算好的最终目录放在 `remoteDir` 里，客户端不用自己拼
+
+#### 远程目录怎么分
+
+大家都连同一台机器，共用一个目录会互相覆盖对方写的文件，所以后台只配一个根目录，
+子目录由服务端按用户分（`remoteDirNaming` 决定目录名）：
+
+| remoteDirNaming | 目录名 | 例子 |
+| --- | --- | --- |
+| `code`（默认） | 识别码 | 根目录 `/srv/rikkahub` + 识别码 `123456` → `/srv/rikkahub/123456` |
+| `name` | 用户名-识别码 | 用户名 `Zhang San` → `/srv/rikkahub/Zhang_San-123456` |
+
+用户名压不出可用字符（比如全是中文）时退回识别码，目录照样唯一。
+主机、端口、根目录这些公司统一的东西，个人覆盖也改不动——用户覆盖里带了也会被服务端忽略。
+
+#### 助手默认用哪个工作区
+
+下发工作区多半就是给助手用的，所以助手默认绑上第一个启用的下发工作区，不用用户自己去工作区里选一遍：
+
+- 助手填了 `workspaceKey` 就用它指定的
+- 没填就用第一个启用的下发工作区；一个都没有时助手不绑工作区
+- 引用了不存在或禁用的工作区时视为没填
+
+客户端把下发的 SSH 工作区落地成本地工作区（工作区 id 由 key 映射而来，同一个 key 反复下发不会产生重复条目），
+助手绑上之后聊天页就有 shell 工具可用：命令在远程机器上跑，文件也在那边。
+
+#### 用户专属的工作区凭据
+
+每个人可能有自己的 SSH 账号或私钥，可以在「用户」里按工作区覆盖：
+
+```json
+{
+  "123456": {
+    "overrides": {
+      "workspaces": {
+        "dev-box": { "username": "zhangsan", "password": "他的密码" }
+      }
+    }
+  }
+}
+```
+
+- 只允许覆盖 `username` / `password` / `privateKey` / `passphrase`
+- 覆盖的条目必须勾了「强制覆盖」（`locked: true`），否则客户端会保留本地已有条目，覆盖不生效；
+  服务端会在保存时直接报错
+- 目录、主机、端口不接受个人覆盖
 
 ## 用户专属配置
 
@@ -200,6 +287,7 @@ https://setup.xins.live/rikkahub.json
 
 - 配置里通常带 `apiKey` 和 MCP 的 Token，**配置地址必须走 HTTPS**，
   放在内网也要确认代理不会明文转发
+- 下发的 SSH 工作区里可能有密码和私钥，敏感程度和 API Key 一样，同样不能走明文 HTTP
 - 下发接口必须带用户识别码，识别码等于凭据，别公开发到群里
 - 识别码泄露了就在后台删掉该用户重新生成，旧码立即失效
 - 管理页和后台接口有密码（HTTP Basic），密码在服务启动时打印

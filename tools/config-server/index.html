@@ -550,6 +550,7 @@
           <button data-view="defaults">默认模型</button>
           <button data-view="mcp">MCP 服务 <span class="count" id="n-mcp">0</span></button>
           <button data-view="assistants">默认助手 <span class="count" id="n-assistants">0</span></button>
+          <button data-view="workspaces">SSH 工作区 <span class="count" id="n-workspaces">0</span></button>
           <button data-view="users">用户 <span class="count" id="n-users">0</span></button>
         </nav>
         <div class="sidebar-foot">
@@ -580,8 +581,17 @@
     <script>
       const PROVIDER_TYPES = ["openai", "google", "claude"];
       const MCP_TYPES = ["sse", "streamable_http"];
+      const SSH_AUTH_TYPES = ["password", "private_key"];
+      const WORKSPACE_DIR_NAMING = ["code", "name"];
 
-      let config = { schemaVersion: 1, version: 0, providers: [], assistants: [], mcpServers: [] };
+      let config = {
+        schemaVersion: 1,
+        version: 0,
+        providers: [],
+        assistants: [],
+        mcpServers: [],
+        workspaces: [],
+      };
       // 用户列表：每位用户一份覆盖配置（主要是自己的 MCP 密钥）
       let users = [];
       let revokedCodes = [];
@@ -592,6 +602,13 @@
         String(value ?? "").replace(/[&<>"']/g, (c) =>
           ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
         );
+      // 用户名压成能当目录名的一串，和服务端保持一致
+      function slugify(value) {
+        return String(value ?? "")
+          .trim()
+          .replace(/[^\w.-]+/g, "_")
+          .replace(/^[._-]+|[._-]+$/g, "");
+      }
 
       // users 是独立于 config 的一份数据，路径以 users. 开头时从 users 里取
       function resolve(path) {
@@ -660,6 +677,10 @@
       function switchField(label, path, value, option) {
         const extra = option ? ` data-value="${escape(option)}"` : "";
         return `<label class="switch"><input type="checkbox" data-path="${path}"${extra}${value ? " checked" : ""} />${label}</label>`;
+      }
+      // 密码类字段用 password 输入框，别把凭据直接摆在屏幕上
+      function secretField(label, path, value, placeholder = "") {
+        return `<label class="field"><span>${label}</span><input type="password" data-path="${path}" value="${escape(value)}" placeholder="${escape(placeholder)}" autocomplete="off" /></label>`;
       }
 
       function headersEditor(path, headers) {
@@ -771,6 +792,18 @@
         return `<label class="field"><span>${label}</span><select data-path="${path}" data-ref="true">${options.join("")}</select></label>`;
       }
 
+      // 工作区下拉：留空表示「默认用第一个启用的下发工作区」
+      function workspaceSelect(label, path, value) {
+        const options = [
+          '<option value="">（默认用第一个启用的工作区）</option>',
+          ...(config.workspaces ?? []).map(
+            (workspace) =>
+              `<option value="${escape(workspace.key)}"${workspace.key === value ? " selected" : ""}>${escape(workspace.name || workspace.key)}</option>`,
+          ),
+        ].join("");
+        return `<label class="field"><span>${label}</span><select data-path="${path}">${options}</select></label>`;
+      }
+
       function defaultsCard() {
         const defaults = config.defaults ?? {};
         return `<div class="card">
@@ -815,6 +848,7 @@
               ${textField("名称", `${path}.name`, assistant.name)}
               ${selectField("提供商", `${path}.providerKey`, assistant.providerKey ?? "", ["", ...providerKeys])}
               ${selectField("模型", `${path}.modelKey`, assistant.modelKey ?? "", ["", ...modelKeys])}
+              ${workspaceSelect("工作区", `${path}.workspaceKey`, assistant.workspaceKey ?? "")}
             </div>
             <div class="divider">
               ${textAreaField("系统提示词", `${path}.systemPrompt`, assistant.systemPrompt, "留空则使用应用默认提示词", 14)}
@@ -833,6 +867,102 @@
         </div>`;
       }
 
+      /* ---------- 工作区 ---------- */
+      function jumpHostBlock(workspace, index) {
+        const jump = workspace.jumpHost;
+        const path = `workspaces.${index}.jumpHost`;
+        if (!jump) {
+          return `<div class="divider">
+            <div class="sub-head">
+              <b>跳板机</b>
+              <button class="btn small ghost" data-add-jump="${index}">+ 添加跳板机</button>
+            </div>
+            <div class="sub-head">直连时不需要填</div>
+          </div>`;
+        }
+        return `<div class="divider">
+          <div class="sub-head">
+            <b>跳板机</b>
+            <button class="btn small ghost danger" data-remove-jump="${index}">移除</button>
+          </div>
+          <div class="grid">
+            ${textField("主机", `${path}.host`, jump.host)}
+            ${numberField("端口", `${path}.port`, jump.port ?? 22)}
+            ${textField("用户名", `${path}.username`, jump.username)}
+            ${selectField("认证方式", `${path}.authType`, jump.authType, SSH_AUTH_TYPES)}
+            ${secretField("密码", `${path}.password`, jump.password)}
+            ${secretField("私钥口令", `${path}.passphrase`, jump.passphrase)}
+          </div>
+          <div class="divider">
+            ${textAreaField("跳板机私钥", `${path}.privateKey`, jump.privateKey, "-----BEGIN OPENSSH PRIVATE KEY-----", 5)}
+          </div>
+          <div class="grid">
+            ${textField("主机公钥算法", `${path}.hostKey.type`, jump.hostKey?.type, "ssh-ed25519")}
+            ${textField("主机公钥", `${path}.hostKey.key`, jump.hostKey?.key, "Base64")}
+          </div>
+        </div>`;
+      }
+
+      function workspaceCard(workspace, index) {
+        const path = `workspaces.${index}`;
+        const authType = workspace.authType ?? "password";
+        return `<div class="card">
+          <div class="card-head">
+            <span class="title">${escape(workspace.name || "未命名工作区")}</span>
+            <span class="chip">${escape(workspace.type || "ssh")}</span>
+            <span class="chip">${escape(workspace.username || "-")}@${escape(workspace.host || "-")}</span>
+            ${workspace.locked ? '<span class="chip brand">强制覆盖</span>' : ""}
+            <span class="spacer"></span>
+            <button class="btn small ghost danger" data-remove="workspaces.${index}">删除</button>
+          </div>
+          <div class="card-body">
+            <div class="grid">
+              ${textField("标识 key", `${path}.key`, workspace.key, "英文唯一标识")}
+              ${textField("名称", `${path}.name`, workspace.name)}
+              ${textField("主机", `${path}.host`, workspace.host, "10.0.0.5 或主机名")}
+              ${numberField("端口", `${path}.port`, workspace.port ?? 22)}
+              ${textField("用户名", `${path}.username`, workspace.username)}
+              ${selectField("认证方式", `${path}.authType`, authType, SSH_AUTH_TYPES)}
+            </div>
+            <div class="grid">
+              ${secretField("密码", `${path}.password`, workspace.password)}
+              ${secretField("私钥口令", `${path}.passphrase`, workspace.passphrase)}
+            </div>
+            <div class="divider">
+              ${textAreaField("私钥", `${path}.privateKey`, workspace.privateKey, "-----BEGIN OPENSSH PRIVATE KEY-----", 5)}
+            </div>
+            <div class="divider">
+              <div class="sub-head"><b>主机公钥</b></div>
+              <div class="grid">
+                ${textField("算法", `${path}.hostKey.type`, workspace.hostKey?.type, "ssh-ed25519")}
+                ${textField("公钥", `${path}.hostKey.key`, workspace.hostKey?.key, "Base64")}
+              </div>
+              <div class="sub-head">填了客户端就不用再手动确认指纹；不填则由用户在 App 里确认一次</div>
+            </div>
+            <div class="divider">
+              <div class="sub-head"><b>远程目录</b></div>
+              <div class="grid">
+                ${textField("根目录", `${path}.remoteRoot`, workspace.remoteRoot, "/srv/rikkahub")}
+                ${selectField(
+                  "子目录命名",
+                  `${path}.remoteDirNaming`,
+                  workspace.remoteDirNaming ?? "code",
+                  WORKSPACE_DIR_NAMING,
+                )}
+              </div>
+              <div class="sub-head">
+                只配一个根目录，服务端给每个用户分一个子目录（识别码或「用户名-识别码」）
+              </div>
+            </div>
+            <div class="switches">
+              ${switchField("启用", `${path}.enabled`, workspace.enabled !== false)}
+              ${switchField("强制覆盖本地同名配置", `${path}.locked`, workspace.locked)}
+            </div>
+            ${jumpHostBlock(workspace, index)}
+          </div>
+        </div>`;
+      }
+
       function expiryLabel(user) {
         if (!user.expiresAt) return '<span class="chip">未设有效期</span>';
         const remaining = new Date(user.expiresAt).getTime() - Date.now();
@@ -846,6 +976,40 @@
       function userCard(user, index) {
         const path = `users.${index}`;
         const link = `${location.origin}/rikkahub.json?user=${user.code}`;
+        const workspaceDirs = (config.workspaces ?? [])
+          .map((workspace) => {
+            const root = String(workspace.remoteRoot ?? "").trim().replace(/\/+$/, "") || "/";
+            const slug = slugify(user.name);
+            const segment =
+              (workspace.remoteDirNaming ?? "code") === "name" && slug
+                ? `${slug}-${user.code}`
+                : user.code;
+            const dir = root === "/" ? `/${segment}` : `${root}/${segment}`;
+            return `<div class="sub-head">${escape(workspace.name || workspace.key)}：<code>${escape(dir)}</code></div>`;
+          })
+          .join("");
+        const workspaceOverrides = (config.workspaces ?? [])
+          .map((workspace) => {
+            const override = user.overrides?.workspaces?.[workspace.key] ?? {};
+            const key = workspace.key;
+            return `<div class="divider">
+              <div class="sub-head"><b>${escape(workspace.name || workspace.key)}</b></div>
+              <div class="grid">
+                ${textField("专属用户名", `${path}.overrides.workspaces.${key}.username`, override.username)}
+                ${secretField("专属密码", `${path}.overrides.workspaces.${key}.password`, override.password)}
+                ${secretField("专属私钥口令", `${path}.overrides.workspaces.${key}.passphrase`, override.passphrase)}
+              </div>
+              <div class="divider">
+                ${textAreaField("专属私钥", `${path}.overrides.workspaces.${key}.privateKey`, override.privateKey, "留空沿用基础配置", 4)}
+              </div>
+              ${
+                workspace.locked
+                  ? ""
+                  : '<div class="sub-head">这个工作区没勾「强制覆盖」，下面的专属凭据不会生效</div>'
+              }
+            </div>`;
+          })
+          .join("");
         const mcpBlocks = config.mcpServers
           .map((mcp) => {
             const headers = user.overrides?.mcpServers?.[mcp.key]?.headers ?? [];
@@ -877,6 +1041,16 @@
           </div>
           <div class="card-body">
             <div class="grid">${textField("姓名", `${path}.name`, user.name)}</div>
+            ${
+              workspaceDirs
+                ? `<div class="divider"><div class="sub-head"><b>这个用户的远程目录</b></div>${workspaceDirs}</div>`
+                : ""
+            }
+            ${
+              workspaceOverrides
+                ? `<div class="divider"><div class="sub-head"><b>专属工作区凭据</b></div></div>${workspaceOverrides}`
+                : ""
+            }
             ${mcpBlocks ? `<div class="divider"><div class="sub-head"><b>专属 MCP 密钥</b></div></div>${mcpBlocks}` : ""}
             <div class="divider">
               <div class="sub-head"><b>专属地址</b></div>
@@ -893,6 +1067,11 @@
         defaults: { title: "默认模型", desc: "设置页「默认模型和提示词」里各槽位的模型" },
         mcp: { title: "MCP 服务", desc: "所有用户默认接入的 MCP 服务", add: ["mcp", "+ 添加 MCP 服务"] },
         assistants: { title: "默认助手", desc: "下发给所有用户的默认助手", add: ["assistant", "+ 添加助手"] },
+        workspaces: {
+          title: "SSH 工作区",
+          desc: "下发给客户端的远程工作区（每人一个远程子目录）",
+          add: ["workspace", "+ 添加工作区"],
+        },
         users: { title: "用户", desc: "按用户隔离 MCP 密钥等专属配置", add: ["user", "+ 生成识别码"] },
       };
 
@@ -904,6 +1083,7 @@
             ${stat("AI 提供商", config.providers.length)}
             ${stat("MCP 服务", config.mcpServers.length)}
             ${stat("默认助手", config.assistants.length)}
+            ${stat("SSH 工作区", (config.workspaces ?? []).length)}
             ${stat("用户", users.length)}
           </div>
           <div class="two-col">
@@ -937,6 +1117,7 @@
         $("#n-providers").textContent = config.providers.length;
         $("#n-mcp").textContent = config.mcpServers.length;
         $("#n-assistants").textContent = config.assistants.length;
+        $("#n-workspaces").textContent = (config.workspaces ?? []).length;
         $("#n-users").textContent = users.length;
         document.querySelectorAll("#nav button").forEach((button) => {
           button.classList.toggle("active", button.dataset.view === view);
@@ -970,6 +1151,10 @@
           html =
             config.assistants.map(assistantCard).join("") ||
             `<div class="empty"><b>还没有默认助手</b>助手会随配置一起下发到每个用户</div>`;
+        } else if (view === "workspaces") {
+          html =
+            (config.workspaces ?? []).map(workspaceCard).join("") ||
+            `<div class="empty"><b>还没有 SSH 工作区</b>添加后客户端可以直接连上去用</div>`;
         } else if (view === "users") {
           const expired = users.filter((user) => user.expired).length;
           html = `
@@ -1009,6 +1194,7 @@
         }
         config = await response.json();
         if (!config.defaults) config.defaults = {};
+        if (!Array.isArray(config.workspaces)) config.workspaces = [];
         const usersResponse = await fetch("/api/users");
         const usersPayload = await usersResponse.json();
         users = usersPayload.users ?? [];
@@ -1152,6 +1338,47 @@
             allowConversationSystemPrompt: false,
             mcpServerKeys: [],
           });
+          render(logs);
+          return;
+        }
+        if (button.dataset.add === "workspace") {
+          config.workspaces.push({
+            key: `workspace-${Date.now() % 100000}`,
+            locked: true,
+            enabled: true,
+            name: "新工作区",
+            type: "ssh",
+            host: "",
+            port: 22,
+            username: "",
+            authType: "password",
+            password: "",
+            privateKey: "",
+            passphrase: "",
+            hostKey: { type: "", key: "" },
+            remoteRoot: "/srv/rikkahub",
+            remoteDirNaming: "code",
+          });
+          render(logs);
+          return;
+        }
+        if (button.dataset.addJump !== undefined) {
+          const workspace = config.workspaces[Number(button.dataset.addJump)];
+          workspace.jumpHost = {
+            host: "",
+            port: 22,
+            username: "",
+            authType: "password",
+            password: "",
+            privateKey: "",
+            passphrase: "",
+            hostKey: { type: "", key: "" },
+          };
+          render(logs);
+          return;
+        }
+        if (button.dataset.removeJump !== undefined) {
+          delete config.workspaces[Number(button.dataset.removeJump)].jumpHost;
           render(logs);
           return;
         }

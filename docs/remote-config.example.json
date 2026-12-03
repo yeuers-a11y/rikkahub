@@ -59,5 +59,27 @@
         "internal-search"
       ]
     }
+  ],
+  "workspaces": [
+    {
+      "key": "dev-box",
+      "locked": true,
+      "enabled": true,
+      "name": "研发机器",
+      "type": "ssh",
+      "host": "10.0.0.5",
+      "port": 22,
+      "username": "deploy",
+      "authType": "password",
+      "password": "在这里填SSH密码",
+      "privateKey": "",
+      "passphrase": "",
+      "hostKey": {
+        "type": "ssh-ed25519",
+        "key": "AAAAC3NzaC1lZDI1NTE5AAAAI在这里填主机公钥"
+      },
+      "remoteRoot": "/srv/rikkahub",
+      "remoteDirNaming": "code"
+    }
   ]
 }

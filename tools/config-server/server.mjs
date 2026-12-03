@@ -42,6 +42,16 @@ const MAX_REVOKED_CODES = 500;
 const SCHEMA_VERSION = 1;
 const PROVIDER_TYPES = ["openai", "google", "claude"];
 const MCP_TYPES = ["sse", "streamable_http"];
+/** 工作区类型：目前只有 SSH 远程工作区 */
+const WORKSPACE_TYPES = ["ssh"];
+/** SSH 认证方式 */
+const SSH_AUTH_TYPES = ["password", "private_key"];
+/**
+ * 远程子目录的命名方式。
+ * - code：只认识别码（默认），保证目录唯一且不会撞名
+ * - name：用户名 + 识别码，好认一点
+ */
+const WORKSPACE_DIR_NAMING = ["code", "name"];
 /** 条目 key 的字符集：前端用 "." 和 "|" 拼表单路径，key 里不能出现这些分隔符 */
 const KEY_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_LOG = 200;
@@ -276,6 +286,7 @@ function emptyConfig() {
     providers: [],
     assistants: [],
     mcpServers: [],
+    workspaces: [],
   };
 }
 
@@ -305,6 +316,10 @@ async function readConfig() {
     const text = await fs.readFile(CONFIG_PATH, "utf8");
     const parsed = JSON.parse(text);
     lastGoodConfig = { ...emptyConfig(), ...parsed };
+    // 文件里的 workspaces 可能被手改成 null 或对象，这里统一成数组
+    lastGoodConfig.workspaces = Array.isArray(lastGoodConfig.workspaces)
+      ? lastGoodConfig.workspaces
+      : [];
     return lastGoodConfig;
   } catch (error) {
     if (error.code === "ENOENT") return emptyConfig();
@@ -442,6 +457,57 @@ function applyUserOverrides(config, user) {
 }
 
 /**
+ * 把名字压成能当目录名的一串。
+ *
+ * 只留 ASCII 字母数字和 .-_，其余（中文、空格）换成下划线。
+ * 全是非 ASCII 时返回空字符串：调用方据此退回识别码。
+ */
+function slugify(value) {
+  return String(value ?? "")
+    .trim()
+    .replace(/[^\w.-]+/g, "_")
+    .replace(/^[._-]+|[._-]+$/g, "");
+}
+
+/**
+ * 给一个工作区算出这个用户的远程目录。
+ *
+ * 后台只配一个根目录（remoteRoot），子目录由服务端按用户分：
+ * 大家都连同一台机器，共用一个目录就会互相覆盖对方写的文件。
+ * 目录名默认用识别码（唯一且不会撞名），也可以用「用户名-识别码」好认一点。
+ */
+function resolveRemoteDir(workspace, userCode, userName) {
+  const root = String(workspace?.remoteRoot ?? "").trim().replace(/\/+$/, "") || "/";
+  const naming = workspace?.remoteDirNaming ?? "code";
+  const slug = slugify(userName);
+  // 名字全是中文之类压不出可用字符时退回识别码，保证目录还是唯一的
+  const segment = naming === "name" && slug ? `${slug}-${userCode}` : userCode;
+  return root === "/" ? `/${segment}` : `${root}/${segment}`;
+}
+
+/**
+ * 把每个工作区的远程目录写进下发的配置里。
+ *
+ * 客户端拿到的是最终目录，不用自己拼——拼的规则只有服务端知道，
+ * 客户端再拼一遍容易和服务端算的不一致。
+ */
+function assignWorkspaceDirs(config, userCode, userName, base) {
+  const baseByKey = new Map((base?.workspaces ?? []).map((item) => [item.key, item]));
+  for (const workspace of config.workspaces ?? []) {
+    // 主机、端口、根目录这些是公司统一的东西，即使用户覆盖里带了也不认
+    const original = baseByKey.get(workspace.key);
+    if (original) {
+      workspace.host = original.host;
+      workspace.port = original.port;
+      workspace.remoteRoot = original.remoteRoot;
+      workspace.remoteDirNaming = original.remoteDirNaming ?? "code";
+    }
+    workspace.remoteDir = resolveRemoteDir(workspace, userCode, userName);
+  }
+  return config;
+}
+
+/**
  * 生成一个没被用过的用户识别码（使用加密安全随机数）。
  *
  * 已经发给过人的码（包括被管理员删掉、已经作废的）都不会再发出去：
@@ -498,6 +564,9 @@ function sanitize(config) {
     );
 
   const headers = (value) => list(value).map((header) => pick(header, ["name", "value"]));
+  const workspaces = list(config.workspaces).map((workspace) => sanitizeWorkspace(workspace));
+  // 助手没指定工作区时，默认用第一个启用的下发工作区
+  const defaultWorkspaceKey = workspaces.find((workspace) => workspace.enabled !== false)?.key ?? null;
 
   return {
     schemaVersion: config.schemaVersion,
@@ -512,8 +581,8 @@ function sanitize(config) {
         ),
       })),
     })),
-    assistants: list(config.assistants).map((assistant) =>
-      pick(assistant, [
+    assistants: list(config.assistants).map((assistant) => {
+      const picked = pick(assistant, [
         "key",
         "locked",
         "name",
@@ -528,14 +597,79 @@ function sanitize(config) {
         "providerKey",
         "modelKey",
         "mcpServerKeys",
-      ]),
-    ),
+        "workspaceKey",
+      ]);
+      // 空字符串和没填一样：都按「用第一个启用的工作区」处理
+      if (!picked.workspaceKey) {
+        if (defaultWorkspaceKey) picked.workspaceKey = defaultWorkspaceKey;
+        else delete picked.workspaceKey;
+      }
+      return picked;
+    }),
     mcpServers: list(config.mcpServers).map((mcp) => ({
       ...pick(mcp, ["key", "locked", "type", "name", "enabled", "url"]),
       headers: headers(mcp.headers),
     })),
+    workspaces,
     defaults: sanitizeDefaults(config.defaults),
   };
+}
+
+/**
+ * 裁剪一个工作区条目的字段。
+ *
+ * remoteDir 不在白名单里：远程目录由服务端按用户分配，
+ * 管理员在后台手填的目录只会被忽略（协议里根本没有这个字段）。
+ */
+function sanitizeWorkspace(workspace) {
+  const pick = (source, keys) =>
+    Object.fromEntries(
+      keys
+        .filter((key) => source && typeof source === "object" && source[key] !== undefined)
+        .map((key) => [key, source[key]]),
+    );
+  const hostKey = (value) => {
+    if (!value || typeof value !== "object") return undefined;
+    const result = pick(value, ["type", "key"]);
+    return result.type !== undefined || result.key !== undefined ? result : undefined;
+  };
+  const jumpHost = workspace?.jumpHost;
+  const result = {
+    ...pick(workspace, [
+      "key",
+      "locked",
+      "enabled",
+      "name",
+      "type",
+      "host",
+      "port",
+      "username",
+      "authType",
+      "password",
+      "privateKey",
+      "passphrase",
+      "remoteRoot",
+      "remoteDirNaming",
+    ]),
+  };
+  const key = hostKey(workspace?.hostKey);
+  if (key) result.hostKey = key;
+  if (jumpHost && typeof jumpHost === "object") {
+    result.jumpHost = {
+      ...pick(jumpHost, [
+        "host",
+        "port",
+        "username",
+        "authType",
+        "password",
+        "privateKey",
+        "passphrase",
+      ]),
+    };
+    const jumpKey = hostKey(jumpHost.hostKey);
+    if (jumpKey) result.jumpHost.hostKey = jumpKey;
+  }
+  return result;
 }
 
 function sanitizeDefaults(defaults) {
@@ -616,6 +750,11 @@ function validate(config) {
     }
   }
 
+  // 工作区的 key 先收齐，助手要引用它们
+  const workspaceKeys = new Set(
+    (config.workspaces ?? []).map((workspace) => workspace.key).filter(Boolean),
+  );
+
   const assistantKeys = new Set();
   for (const [index, assistant] of (config.assistants ?? []).entries()) {
     const at = `assistants[${index}]`;
@@ -645,6 +784,9 @@ function validate(config) {
         errors.push(`${at}.mcpServerKeys 指向了不存在的 MCP 服务：${mcpKey}`);
       }
     }
+    if (assistant.workspaceKey && !workspaceKeys.has(assistant.workspaceKey)) {
+      errors.push(`${at}.workspaceKey 指向了不存在的工作区：${assistant.workspaceKey}`);
+    }
   }
 
   // 默认模型槽位指向的提供商和模型必须存在
@@ -659,6 +801,79 @@ function validate(config) {
     }
   }
 
+  const seenWorkspaceKeys = new Set();
+  for (const [index, workspace] of (config.workspaces ?? []).entries()) {
+    const at = `workspaces[${index}]`;
+    if (!workspace.key) errors.push(`${at}.key 不能为空`);
+    else if (seenWorkspaceKeys.has(workspace.key)) {
+      errors.push(`${at}.key 重复：${workspace.key}`);
+    } else seenWorkspaceKeys.add(workspace.key);
+    const wk = keyError(at, workspace.key);
+    if (wk) errors.push(wk);
+    if (!WORKSPACE_TYPES.includes(workspace.type)) {
+      errors.push(`${at}.type 只能是 ${WORKSPACE_TYPES.join(" / ")}`);
+    }
+    if (!workspace.name) errors.push(`${at}.name 不能为空`);
+    if (!workspace.host) errors.push(`${at}.host 不能为空`);
+    if (!workspace.username) errors.push(`${at}.username 不能为空`);
+    if (!Number.isInteger(workspace.port) || workspace.port < 1 || workspace.port > 65535) {
+      errors.push(`${at}.port 必须是 1-65535 的整数`);
+    }
+    errors.push(...validateSshAuth(at, workspace));
+    if (!workspace.remoteRoot) errors.push(`${at}.remoteRoot 不能为空`);
+    else if (!workspace.remoteRoot.startsWith("/")) {
+      errors.push(`${at}.remoteRoot 必须是绝对路径（以 / 开头）`);
+    }
+    if (
+      workspace.remoteDirNaming &&
+      !WORKSPACE_DIR_NAMING.includes(workspace.remoteDirNaming)
+    ) {
+      errors.push(`${at}.remoteDirNaming 只能是 ${WORKSPACE_DIR_NAMING.join(" / ")}`);
+    }
+    errors.push(...validateHostKey(`${at}.hostKey`, workspace.hostKey));
+    if (workspace.jumpHost) {
+      const jump = workspace.jumpHost;
+      const jat = `${at}.jumpHost`;
+      if (!jump.host) errors.push(`${jat}.host 不能为空`);
+      if (!jump.username) errors.push(`${jat}.username 不能为空`);
+      if (!Number.isInteger(jump.port) || jump.port < 1 || jump.port > 65535) {
+        errors.push(`${jat}.port 必须是 1-65535 的整数`);
+      }
+      errors.push(...validateSshAuth(jat, jump));
+      errors.push(...validateHostKey(`${jat}.hostKey`, jump.hostKey));
+    }
+  }
+
+  return errors;
+}
+
+/**
+ * 校验 SSH 认证字段。
+ *
+ * 私钥模式下必须给私钥：只写 authType 不写私钥的条目连都连不上，
+ * 与其下发下去让用户自己发现，不如在后台就拦住。
+ */
+function validateSshAuth(at, holder) {
+  const errors = [];
+  if (!SSH_AUTH_TYPES.includes(holder.authType)) {
+    errors.push(`${at}.authType 只能是 ${SSH_AUTH_TYPES.join(" / ")}`);
+    return errors;
+  }
+  if (holder.authType === "private_key" && !holder.privateKey) {
+    errors.push(`${at}.privateKey 在私钥认证下不能为空`);
+  }
+  return errors;
+}
+
+/** 校验主机公钥：类型和 Base64 公钥都要有 */
+function validateHostKey(at, hostKey) {
+  if (!hostKey) return [];
+  const errors = [];
+  if (!hostKey.type) errors.push(`${at}.type 不能为空`);
+  if (!hostKey.key) errors.push(`${at}.key 不能为空`);
+  else if (!/^[A-Za-z0-9+/=\s]+$/.test(hostKey.key)) {
+    errors.push(`${at}.key 必须是 Base64 编码的公钥`);
+  }
   return errors;
 }
 
@@ -846,6 +1061,8 @@ const server = http.createServer(async (req, res) => {
       }
       const base = await readConfig();
       const config = applyUserOverrides(base, user);
+      // 远程目录按用户分：同一个工作区，不同用户连过去看到的是各自的子目录
+      assignWorkspaceDirs(config, userCode, user?.name, base);
       // 基础配置和用户覆盖各自递增版本号，累加后仍然单调递增
       config.version = base.version + (Number(user.version) || 0);
       // 顺带把有效期告诉客户端，App 里可以显示「还剩多少天」
@@ -902,6 +1119,7 @@ const server = http.createServer(async (req, res) => {
         providers: config.providers.length,
         assistants: config.assistants.length,
         mcpServers: config.mcpServers.length,
+        workspaces: (config.workspaces ?? []).length,
         endpoint: "/rikkahub.json",
         userCount: Object.keys(users).length,
         expiredUserCount,
@@ -1038,6 +1256,9 @@ const server = http.createServer(async (req, res) => {
       }
       const base = await readConfig();
       const mcpByKey = new Map((base.mcpServers ?? []).map((mcp) => [mcp.key, mcp]));
+      const workspaceByKey = new Map(
+        (base.workspaces ?? []).map((workspace) => [workspace.key, workspace]),
+      );
       let saved = 0;
       // 只更新这次提交的这些用户，不整表替换。
       // 整表替换的话，一个标签页打开太久、别人刚建的用户就会在保存时被删掉，
@@ -1079,6 +1300,34 @@ const server = http.createServer(async (req, res) => {
             }
           }
           if (Object.keys(mcpOverrides).length === 0) delete overrides.mcpServers;
+          // 工作区覆盖：每个人可能有自己的 SSH 账号或私钥
+          const workspaceOverrides = {};
+          for (const [workspaceKey, patch] of Object.entries(
+            user.overrides?.workspaces ?? {},
+          )) {
+            const cleaned = {};
+            // 只允许覆盖这几个字段：主机、端口、目录这些是公司统一的东西，
+            // 让个人改会把「谁的目录」这件事搅乱
+            for (const field of ["username", "password", "privateKey", "passphrase"]) {
+              const value = patch?.[field];
+              if (typeof value === "string" && value !== "") cleaned[field] = value;
+            }
+            if (Object.keys(cleaned).length === 0) continue;
+            const workspace = workspaceByKey.get(workspaceKey);
+            if (!workspace) {
+              // 基础配置里已经删掉的工作区：这条覆盖永远不会生效，
+              // 报错的话管理页里既看不到它也没法删掉它，整个用户表就再也保存不了
+              continue;
+            }
+            if (!workspace.locked) {
+              errors.push(
+                `用户 ${code} 覆盖的工作区 ${workspaceKey} 没勾「强制覆盖」，专属凭据不会生效`,
+              );
+              continue;
+            }
+            workspaceOverrides[workspaceKey] = cleaned;
+          }
+          if (Object.keys(workspaceOverrides).length > 0) overrides.workspaces = workspaceOverrides;
           // 用户配置也带版本号，用户改了自己的密钥之后版本要涨。
           // 用排序后的 JSON 比较，避免键顺序不同被当成「改了」，白白把版本号推高一次
           const changed =
@@ -1260,13 +1509,17 @@ if (isEntryPoint) {
 // 供 node --test 使用的纯函数（测试只读，不碰网络与磁盘）
 export {
   applyUserOverrides,
+  assignWorkspaceDirs,
   clientIp,
   forwardedIp,
   codeState,
   generateUserCode,
   chargeInvalidAttempt,
   rateLimitSnapshot,
+  resolveRemoteDir,
   sanitize,
+  sanitizeWorkspace,
+  slugify,
   touchUser,
   validate,
   KEY_PATTERN,

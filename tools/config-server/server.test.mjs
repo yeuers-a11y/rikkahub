@@ -8,6 +8,7 @@ import test from "node:test";
 
 import {
   applyUserOverrides,
+  assignWorkspaceDirs,
   CODE_HARD_MAX_DAYS,
   CODE_TTL_DAYS,
   codeState,
@@ -16,7 +17,9 @@ import {
   KEY_PATTERN,
   MAX_GLOBAL_FAILS_PER_HOUR,
   chargeInvalidAttempt,
+  resolveRemoteDir,
   sanitize,
+  slugify,
   touchUser,
   validate,
 } from "./server.mjs";
@@ -203,6 +206,115 @@ test("生成识别码时跳过已作废的码", () => {
     assert.ok(code);
     assert.equal(Object.hasOwn(used, code), false);
   }
+});
+
+/* ---------- 工作区 ---------- */
+const workspaceConfig = () => ({
+  ...baseConfig(),
+  workspaces: [
+    {
+      key: "dev-box",
+      locked: true,
+      enabled: true,
+      name: "研发机器",
+      type: "ssh",
+      host: "10.0.0.5",
+      port: 22,
+      username: "deploy",
+      authType: "password",
+      password: "secret",
+      remoteRoot: "/srv/rikkahub",
+      remoteDirNaming: "code",
+    },
+  ],
+});
+
+test("合法的工作区配置通过校验", () => {
+  assert.deepEqual(validate(workspaceConfig()), []);
+});
+
+test("工作区缺主机、用户名或根目录会被拒绝", () => {
+  const config = workspaceConfig();
+  delete config.workspaces[0].host;
+  delete config.workspaces[0].username;
+  delete config.workspaces[0].remoteRoot;
+  const errors = validate(config);
+  assert.ok(errors.some((error) => error.includes("host 不能为空")));
+  assert.ok(errors.some((error) => error.includes("username 不能为空")));
+  assert.ok(errors.some((error) => error.includes("remoteRoot 不能为空")));
+});
+
+test("根目录必须是绝对路径", () => {
+  const config = workspaceConfig();
+  config.workspaces[0].remoteRoot = "srv/rikkahub";
+  assert.ok(validate(config).some((error) => error.includes("绝对路径")));
+});
+
+test("私钥认证却没给私钥会被拒绝", () => {
+  const config = workspaceConfig();
+  config.workspaces[0].authType = "private_key";
+  assert.ok(validate(config).some((error) => error.includes("privateKey")));
+});
+
+test("端口越界会被拒绝", () => {
+  const config = workspaceConfig();
+  config.workspaces[0].port = 70000;
+  assert.ok(validate(config).some((error) => error.includes("port")));
+});
+
+test("sanitize 丢掉协议外的工作区字段，也不接受手填的远程目录", () => {
+  const config = workspaceConfig();
+  config.workspaces[0].remoteDir = "/tmp/别人的目录";
+  config.workspaces[0].unknown = "x";
+  const cleaned = sanitize(config);
+  assert.equal(cleaned.workspaces[0].remoteDir, undefined);
+  assert.equal(cleaned.workspaces[0].unknown, undefined);
+  assert.equal(cleaned.workspaces[0].host, "10.0.0.5");
+});
+
+test("远程目录按识别码分：同一个根目录下不同用户拿到不同子目录", () => {
+  const workspace = workspaceConfig().workspaces[0];
+  assert.equal(resolveRemoteDir(workspace, "123456", "张三"), "/srv/rikkahub/123456");
+  assert.equal(resolveRemoteDir(workspace, "654321", "李四"), "/srv/rikkahub/654321");
+});
+
+test("按用户名命名时目录带用户名，且路径可用", () => {
+  const workspace = { ...workspaceConfig().workspaces[0], remoteDirNaming: "name" };
+  assert.equal(resolveRemoteDir(workspace, "123456", "Zhang San"), "/srv/rikkahub/Zhang_San-123456");
+  assert.equal(slugify("Zhang San"), "Zhang_San");
+  // 名字全是中文时压不出可用字符，退回识别码，目录照样唯一
+  assert.equal(resolveRemoteDir(workspace, "123456", "张三"), "/srv/rikkahub/123456");
+});
+
+test("下发时把最终目录写进配置，用户覆盖也改不了根目录", () => {
+  const base = workspaceConfig();
+  const config = applyUserOverrides(base, {
+    overrides: { workspaces: { "dev-box": { username: "zhangsan", remoteRoot: "/tmp" } } },
+  });
+  assignWorkspaceDirs(config, "123456", "张三", base);
+ assert.equal(config.workspaces[0].username, "zhangsan");
+  assert.equal(config.workspaces[0].remoteDir, "/srv/rikkahub/123456");
+  assert.equal(config.workspaces[0].remoteRoot, "/srv/rikkahub");
+});
+
+test("助手没指定工作区时默认用第一个启用的工作区", () => {
+  const config = workspaceConfig();
+  const cleaned = sanitize(config);
+  assert.equal(cleaned.assistants[0].workspaceKey, "dev-box");
+});
+
+test("助手指定的工作区不存在时会被拒绝", () => {
+  const config = workspaceConfig();
+  config.assistants[0].workspaceKey = "不存在";
+  assert.ok(validate(config).some((error) => error.includes("workspaceKey")));
+});
+
+test("助手可以指定用哪个工作区", () => {
+  const config = workspaceConfig();
+  config.workspaces.push({ ...config.workspaces[0], key: "other-box" });
+  config.assistants[0].workspaceKey = "other-box";
+  assert.deepEqual(validate(config), []);
+  assert.equal(sanitize(config).assistants[0].workspaceKey, "other-box");
 });
 
 // 放在最后：会把全局失败预算打满
