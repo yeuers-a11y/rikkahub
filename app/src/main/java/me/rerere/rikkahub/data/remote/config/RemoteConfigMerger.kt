@@ -247,7 +247,28 @@ object RemoteConfigMerger {
             allowConversationSystemPrompt = allowConversationSystemPrompt,
             chatModelId = chatModelId,
             mcpServers = mcpServerIds,
+            workspaceId = resolveWorkspaceId(this, config),
         )
+    }
+
+    /**
+     * 解析助手绑定的远程工作区。
+     *
+ * 助手指定了 [RemoteAssistant.workspaceKey] 就用它，没指定就默认用第一个启用的下发工作区——
+     * 下发工作区多半就是给这个助手用的，让用户自己再去工作区里选一遍没意义。
+     *
+     * 引用了不存在或禁用的工作区时留空：助手退回没有工作区的状态，
+     * 也不要指向一个本地不存在的 id（那会让聊天页拿不到工作区工具）。
+     */
+    private fun resolveWorkspaceId(
+        assistant: RemoteAssistant,
+        config: RemoteConfig,
+    ): Uuid? {
+        val key = assistant.workspaceKey?.takeIf { it.isNotBlank() }
+            ?: config.workspaces.firstOrNull { it.enabled }?.key
+            ?: return null
+        if (config.workspaces.none { it.key == key && it.enabled }) return null
+        return RemoteConfigIds.of(key)
     }
 
     /**

@@ -33,6 +33,8 @@ sealed interface RemoteSyncResult {
         val addedProviders: Int,
         val addedAssistants: Int,
         val addedMcpServers: Int,
+        val addedWorkspaces: Int,
+        val updatedWorkspaces: Int,
         val overwrittenItems: Int,
         val managedKeys: Set<String>,
     ) : RemoteSyncResult
@@ -48,6 +50,7 @@ class RemoteConfigManager(
     private val settingsStore: SettingsStore,
     private val httpClient: OkHttpClient,
     private val json: Json,
+    private val workspaceApplier: RemoteWorkspaceApplier? = null,
 ) {
     private val syncMutex = Mutex()
 
@@ -75,6 +78,14 @@ class RemoteConfigManager(
         val now = System.currentTimeMillis()
         // 后台顺带下发识别码的到期时间，存下来让界面能显示「还剩多少天」
         val codeExpiresAt = config.codeExpiresAt?.let { parseEpochMillis(it) } ?: 0L
+        // 先把工作区落地，再合并设置：助手要绑到工作区上，工作区得先在
+        // 落地和版本判断无关：上次落地失败时，版本没变也得再试一次，
+        // 不然工作区一直缺着，助手绑上去也没有工具可用
+        val workspaceResult = workspaceApplier?.let { applier ->
+            runCatching { applier.apply(config.workspaces) }
+                .onFailure { Log.w(TAG, "落地下发的远程工作区失败：${it.message}") }
+                .getOrNull()
+        }
         var mergedResult: RemoteMergeResult? = null
         settingsStore.update { latest ->
             // 换了用户就换了一套配置，版本号不能接着上次算
@@ -90,7 +101,7 @@ class RemoteConfigManager(
                     remoteConfigLastVersion = config.version,
                     remoteConfigLastUserCode = userCode,
                     remoteConfigLastSyncAt = now,
-                    remoteConfigManagedKeys = merged.managedKeys,
+                    remoteConfigManagedKeys = merged.managedKeys + workspaceResult?.managedKeys.orEmpty(),
                 )
             }
             // 有效期每次同步都会顺延，所以版本没变时也要更新。
@@ -102,13 +113,16 @@ class RemoteConfigManager(
             TAG,
             "Applied remote config v${config.version}: " +
                 "+${merged.addedProviders} providers, +${merged.addedAssistants} assistants, " +
-                "+${merged.addedMcpServers} mcp servers, ${merged.overwrittenItems} overwritten"
+                "+${merged.addedMcpServers} mcp servers, ${merged.overwrittenItems} overwritten, " +
+                "+${workspaceResult?.added ?: 0} workspaces"
         )
         RemoteSyncResult.Success(
             version = config.version,
             addedProviders = merged.addedProviders,
             addedAssistants = merged.addedAssistants,
             addedMcpServers = merged.addedMcpServers,
+            addedWorkspaces = workspaceResult?.added ?: 0,
+            updatedWorkspaces = workspaceResult?.updated ?: 0,
             overwrittenItems = merged.overwrittenItems,
             managedKeys = merged.managedKeys,
         )

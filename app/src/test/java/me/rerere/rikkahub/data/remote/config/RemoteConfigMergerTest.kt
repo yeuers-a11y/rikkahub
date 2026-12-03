@@ -63,6 +63,75 @@ class RemoteConfigMergerTest {
         headers = listOf(RemoteHeader("Authorization", "Bearer token")),
     )
 
+    private fun remoteWorkspace(
+        key: String,
+        enabled: Boolean = true,
+    ) = RemoteWorkspace(
+        key = key,
+        name = "研发机器",
+        type = RemoteWorkspaceType.SSH,
+        host = "10.0.0.5",
+        username = "deploy",
+        remoteRoot = "/srv/rikkahub",
+        remoteDir = "/srv/rikkahub/123456",
+        enabled = enabled,
+    )
+
+    @Test
+    fun `助手默认绑定第一个启用的下发工作区`() {
+        val config = RemoteConfig(
+            version = 1,
+            providers = listOf(remoteProvider("gateway")),
+            assistants = listOf(remoteAssistant("default")),
+            workspaces = listOf(remoteWorkspace("dev-box"), remoteWorkspace("other-box")),
+        )
+        val result = RemoteConfigMerger.merge(Settings(), config)
+
+        val assistant = result.settings.assistants.first { it.id == RemoteConfigIds.of("default") }
+        assertEquals(RemoteConfigIds.of("dev-box"), assistant.workspaceId)
+    }
+
+    @Test
+    fun `助手可以指定用哪个下发工作区`() {
+        val config = RemoteConfig(
+            version = 1,
+            providers = listOf(remoteProvider("gateway")),
+            assistants = listOf(remoteAssistant("default").copy(workspaceKey = "other-box")),
+            workspaces = listOf(remoteWorkspace("dev-box"), remoteWorkspace("other-box")),
+        )
+        val result = RemoteConfigMerger.merge(Settings(), config)
+
+        val assistant = result.settings.assistants.first { it.id == RemoteConfigIds.of("default") }
+        assertEquals(RemoteConfigIds.of("other-box"), assistant.workspaceId)
+    }
+
+    @Test
+    fun `没有下发工作区时助手不绑定工作区`() {
+        val config = RemoteConfig(
+            version = 1,
+            providers = listOf(remoteProvider("gateway")),
+            assistants = listOf(remoteAssistant("default")),
+        )
+        val result = RemoteConfigMerger.merge(Settings(), config)
+
+        val assistant = result.settings.assistants.first { it.id == RemoteConfigIds.of("default") }
+        assertNull(assistant.workspaceId)
+    }
+
+    @Test
+    fun `引用了不存在的工作区时不绑定`() {
+        val config = RemoteConfig(
+            version = 1,
+            providers = listOf(remoteProvider("gateway")),
+            assistants = listOf(remoteAssistant("default").copy(workspaceKey = "不存在")),
+            workspaces = listOf(remoteWorkspace("dev-box")),
+        )
+        val result = RemoteConfigMerger.merge(Settings(), config)
+
+        val assistant = result.settings.assistants.first { it.id == RemoteConfigIds.of("default") }
+        assertNull(assistant.workspaceId)
+    }
+
     @Test
     fun `同一份配置重复合并不会产生重复条目`() {
         val config = RemoteConfig(

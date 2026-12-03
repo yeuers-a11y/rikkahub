@@ -50,7 +50,8 @@ class RemoteConfigSchemaTest {
         val assistant = example.assistants.single()
         assertEquals("company-default", assistant.key)
         assertEquals("company-gateway", assistant.providerKey)
-        assertEquals("glm-4.6", assistant.modelKey)
+        // 引用的是模型的 key（不是 modelId），key 里用的是连字符
+        assertEquals("glm-4-6", assistant.modelKey)
         assertEquals(listOf("internal-search"), assistant.mcpServerKeys)
     }
 }

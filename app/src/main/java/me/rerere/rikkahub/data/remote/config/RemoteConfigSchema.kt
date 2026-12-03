@@ -30,6 +30,8 @@ data class RemoteConfig(
     val providers: List<RemoteProvider> = emptyList(),
     val assistants: List<RemoteAssistant> = emptyList(),
     val mcpServers: List<RemoteMcpServer> = emptyList(),
+    // 下发的远程工作区，客户端落地成本地 SSH 工作区
+    val workspaces: List<RemoteWorkspace> = emptyList(),
     // 设置页「默认模型和提示词」里那几个槽位默认用哪个模型
     val defaults: RemoteDefaults = RemoteDefaults(),
     // 用户识别码的到期时间（ISO-8601）。老后台不返回这个字段，就是 null
@@ -110,6 +112,73 @@ data class RemoteHeader(
     val value: String,
 )
 
+/** 工作区类型，目前只有 SSH 远程工作区 */
+@Serializable
+enum class RemoteWorkspaceType {
+    @SerialName("ssh")
+    SSH,
+}
+
+/** SSH 认证方式 */
+@Serializable
+enum class RemoteSshAuthType {
+    @SerialName("password")
+    PASSWORD,
+
+    @SerialName("private_key")
+    PRIVATE_KEY,
+}
+
+/** 服务器主机公钥，下发后客户端直接信任，不用再让人手动确认指纹 */
+@Serializable
+data class RemoteSshHostKey(
+    /** 算法名，如 ssh-ed25519 */
+    val type: String,
+    /** Base64 编码的公钥 blob */
+    val key: String,
+)
+
+/** 跳板机，只负责转发 TCP */
+@Serializable
+data class RemoteSshJumpHost(
+    val host: String = "",
+    val port: Int = 22,
+    val username: String = "",
+    val authType: RemoteSshAuthType = RemoteSshAuthType.PASSWORD,
+    val password: String = "",
+    val privateKey: String = "",
+    val passphrase: String = "",
+    val hostKey: RemoteSshHostKey? = null,
+)
+
+/**
+ * 下发的远程工作区。
+ *
+ * 远程目录只由后台配一个根目录 [remoteRoot]，具体目录由服务端按用户分好放在 [remoteDir] 里，
+ * 客户端不再自己拼——拼的规则只有服务端知道。
+ */
+@Serializable
+data class RemoteWorkspace(
+    val key: String,
+    val locked: Boolean = false,
+    val enabled: Boolean = true,
+    val name: String = "",
+    val type: RemoteWorkspaceType = RemoteWorkspaceType.SSH,
+    val host: String = "",
+    val port: Int = 22,
+    val username: String = "",
+    val authType: RemoteSshAuthType = RemoteSshAuthType.PASSWORD,
+    val password: String = "",
+    val privateKey: String = "",
+    val passphrase: String = "",
+    val hostKey: RemoteSshHostKey? = null,
+    val jumpHost: RemoteSshJumpHost? = null,
+    /** 根目录，后台只配这一个 */
+    val remoteRoot: String = "",
+    /** 服务端算好的最终目录 */
+    val remoteDir: String = "",
+)
+
 @Serializable
 data class RemoteMcpServer(
     val key: String,
@@ -155,4 +224,6 @@ data class RemoteAssistant(
     val modelKey: String? = null,
     // 引用的 MCP 服务的 key
     val mcpServerKeys: List<String> = emptyList(),
+    // 引用的工作区的 key；不填时默认用第一个启用的下发工作区
+    val workspaceKey: String? = null,
 )

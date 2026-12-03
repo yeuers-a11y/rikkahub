@@ -38,6 +38,7 @@ import me.rerere.rikkahub.data.remote.SettingsSocks5Authenticator
 import me.rerere.rikkahub.data.remote.SponsorAPI
 import me.rerere.rikkahub.data.remote.config.RemoteConfigManager
 import me.rerere.rikkahub.data.remote.config.RemoteConfigSync
+import me.rerere.rikkahub.data.remote.config.RemoteWorkspaceApplier
 import me.rerere.rikkahub.data.sync.BackupManager
 import me.rerere.rikkahub.data.sync.S3Sync
 import me.rerere.rikkahub.data.sync.webdav.WebDavSync
@@ -271,6 +272,15 @@ val dataSourceModule = module {
             settingsStore = get(),
             httpClient = get(named("remoteConfig")),
             json = get(),
+            workspaceApplier = get(),
+        )
+    }
+
+    // 把下发的远程工作区落地成本地 SSH 工作区
+    single {
+        RemoteWorkspaceApplier(
+            dao = get(),
+            sshPool = get(),
         )
     }
 

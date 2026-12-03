@@ -80,7 +80,8 @@ fun SettingRemoteConfigPage() {
                     "已应用配置 v${result.version}：" +
                         "新增 ${result.addedProviders} 个提供商、" +
                         "${result.addedAssistants} 个助手、" +
-                        "${result.addedMcpServers} 个 MCP 服务"
+                        "${result.addedMcpServers} 个 MCP 服务、" +
+                        "${result.addedWorkspaces} 个工作区"
                 }
 
                 is RemoteSyncResult.Failed -> "同步失败：${result.reason}"
