@@ -58,6 +58,7 @@ class McpManager(
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.MINUTES)
         .writeTimeout(120, TimeUnit.SECONDS)
+        .pingInterval(30, TimeUnit.SECONDS)
         .followSslRedirects(true)
         .followRedirects(true)
         .build()

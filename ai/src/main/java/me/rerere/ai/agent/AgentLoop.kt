@@ -1,9 +1,13 @@
 package me.rerere.ai.agent
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.FlowCollector
+import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.buildJsonObject
@@ -13,6 +17,7 @@ import me.rerere.ai.core.ToolExecutionException
 import me.rerere.ai.core.sum
 import me.rerere.ai.core.toErrorMessageParts
 import me.rerere.ai.provider.TextGenerationParams
+import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.StreamChunkHandler
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
@@ -29,6 +34,11 @@ private const val EMPTY_TOOL_OUTPUT = "(no output)"
 private const val MAX_TOOL_ERROR_CHARS = 32 * 1024
 
 private class StreamChunkHandlingException(override val cause: Throwable) : RuntimeException(cause)
+
+private sealed interface StreamPollResult {
+    data class Chunk(val chunk: StreamChunk) : StreamPollResult
+    data object Closed : StreamPollResult
+}
 
 internal class AgentLoop(
     private val request: AgentRequest,
@@ -134,23 +144,82 @@ internal class AgentLoop(
                 val handler = StreamChunkHandler(params.model)
                 var attempt = stepStart
                 var firstChunk: TimeMark? = null
-                request.provider.streamText(request.providerSetting, messages, params).collect { chunk ->
+                val openServerTools = mutableSetOf<String>()
+                coroutineScope {
+                    val channel = request.provider
+                        .streamText(request.providerSetting, messages, params)
+                        .produceIn(this)
                     try {
-                        val mark = firstChunk ?: TimeSource.Monotonic.markNow().also { firstChunk = it }
-                        attempt = handler.handle(listOf(attempt), chunk).single()
-                        preview(attempt.withStepStats(base, mark.elapsedNow()), newPartsFrom = base.parts.size)
-                    } catch (e: CancellationException) {
-                        if (!currentCoroutineContext().isActive) throw e
-                        throw StreamChunkHandlingException(e)
-                    } catch (e: Throwable) {
-                        // 合并失败或下游处理失败都不是网络故障，不能重放模型请求
-                        throw StreamChunkHandlingException(e)
+                        while (true) {
+                            val phase = when {
+                                firstChunk == null -> StreamTimeoutPhase.FIRST_CHUNK
+                                openServerTools.isNotEmpty() -> StreamTimeoutPhase.SERVER_TOOL
+                                else -> StreamTimeoutPhase.CHUNK_IDLE
+                            }
+                            val timeout = when (phase) {
+                                StreamTimeoutPhase.FIRST_CHUNK -> request.timeouts.firstChunk
+                                StreamTimeoutPhase.SERVER_TOOL -> request.timeouts.serverToolIdle
+                                StreamTimeoutPhase.CHUNK_IDLE -> request.timeouts.chunkIdle
+                                StreamTimeoutPhase.NON_STREAMING -> request.timeouts.nonStreaming
+                            }
+                            val chunk = pollNextMeaningfulChunk(channel, timeout, phase) ?: break
+                            when (chunk) {
+                                is StreamChunk.ServerToolStart -> openServerTools += chunk.id
+                                is StreamChunk.ServerToolEnd -> openServerTools -= chunk.id
+                                else -> Unit
+                            }
+                            try {
+                                val mark = firstChunk ?: TimeSource.Monotonic.markNow().also { firstChunk = it }
+                                attempt = handler.handle(listOf(attempt), chunk).single()
+                                preview(attempt.withStepStats(base, mark.elapsedNow()), newPartsFrom = base.parts.size)
+                            } catch (e: CancellationException) {
+                                if (!currentCoroutineContext().isActive) throw e
+                                throw StreamChunkHandlingException(e)
+                            } catch (e: Throwable) {
+                                // 合并失败或下游处理失败都不是网络故障，不能重放模型请求
+                                throw StreamChunkHandlingException(e)
+                            }
+                        }
+                    } finally {
+                        channel.cancel()
                     }
                 }
                 attempt.withStepStats(base, firstChunk?.elapsedNow() ?: Duration.ZERO)
             }
         } catch (e: StreamChunkHandlingException) {
             throw e.cause
+        }
+    }
+
+    private suspend fun pollNextMeaningfulChunk(
+        channel: ReceiveChannel<StreamChunk>,
+        timeout: Duration,
+        phase: StreamTimeoutPhase,
+    ): StreamChunk? {
+        val result = if (timeout.isInfinite()) {
+            receiveNextMeaningful(channel)
+        } else {
+            withTimeoutOrNull(timeout) { receiveNextMeaningful(channel) }
+                ?: run {
+                    channel.cancel()
+                    throw StreamTimeoutException(phase = phase, timeout = timeout)
+                }
+        }
+        return when (result) {
+            is StreamPollResult.Chunk -> result.chunk
+            StreamPollResult.Closed -> null
+        }
+    }
+
+    private suspend fun receiveNextMeaningful(channel: ReceiveChannel<StreamChunk>): StreamPollResult {
+        while (true) {
+            val received = channel.receiveCatching()
+            if (received.isClosed) {
+                received.exceptionOrNull()?.let { throw it }
+                return StreamPollResult.Closed
+            }
+            val chunk = received.getOrThrow()
+            if (chunk.isMeaningfulProgress()) return StreamPollResult.Chunk(chunk)
         }
     }
 
@@ -161,9 +230,19 @@ internal class AgentLoop(
     ): UIMessage {
         // 非流式拿不到首 token 时间，只能统计最后一次尝试的整个请求耗时
         var requestMark = TimeSource.Monotonic.markNow()
+        val timeout = request.timeouts.nonStreaming
         val result = withRetry(request.retry, onRetry = { events.emit(AgentEvent.Retrying(it)) }) {
             requestMark = TimeSource.Monotonic.markNow()
-            request.provider.generateText(request.providerSetting, messages, params)
+            if (timeout.isInfinite()) {
+                request.provider.generateText(request.providerSetting, messages, params)
+            } else {
+                withTimeoutOrNull(timeout) {
+                    request.provider.generateText(request.providerSetting, messages, params)
+                } ?: throw StreamTimeoutException(
+                    phase = StreamTimeoutPhase.NON_STREAMING,
+                    timeout = timeout,
+                )
+            }
         }
         val requestTime = requestMark.elapsedNow()
         // 和流式一样只追加 part，不并进之前步骤的文本或推理里，否则 newPartsFrom 之后就不全是这一步的内容了。
@@ -249,6 +328,15 @@ internal class AgentLoop(
 
 private fun UIMessagePart?.isModelsTurn() =
     (this is UIMessagePart.Tool && isExecuted) || this is UIMessagePart.Notice
+
+private fun StreamChunk.isMeaningfulProgress(): Boolean = when (this) {
+    is StreamChunk.TextDelta -> text.isNotEmpty() || metadata != null
+    is StreamChunk.ReasoningDelta -> text.isNotEmpty() || metadata != null
+    is StreamChunk.ToolCallDelta -> toolNameDelta.isNotEmpty() || inputDelta.isNotEmpty() || metadata != null
+    is StreamChunk.ImageDelta -> data.isNotEmpty() || metadata != null
+    is StreamChunk.ServerToolInputDelta -> inputDelta.isNotEmpty()
+    else -> true
+}
 
 private fun errorOutput(error: String): List<UIMessagePart> =
     listOf(UIMessagePart.Text(buildJsonObject { put("error", error) }.toString()))

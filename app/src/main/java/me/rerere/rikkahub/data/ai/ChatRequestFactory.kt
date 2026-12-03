@@ -6,10 +6,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.agent.AgentHooks
 import me.rerere.ai.agent.AgentRequest
+import me.rerere.ai.agent.AgentTimeouts
 import me.rerere.ai.agent.RetryPolicy
 import me.rerere.ai.agent.StepRequest
+import me.rerere.ai.agent.StreamTimeoutException
+import me.rerere.ai.agent.StreamTimeoutPhase
 import me.rerere.ai.agent.expandNotices
 import me.rerere.ai.agent.withRetry
 import me.rerere.ai.core.MessageRole
@@ -203,19 +207,25 @@ class ChatRequestFactory(
         compressPrompt: String,
     ): String {
         val (requestMessages, params) = buildStep(turn, messages)
+        val timeout = AgentTimeouts().nonStreaming
         // 压缩指令不经过输入转换器，模板转换器会把其中的花括号当成模板语法
         val result = withRetry(
             policy = turn.settings.retryPolicy(),
             onRetry = { Log.w(TAG, "Compression request failed, retrying in ${it.delay}", it.cause) },
         ) {
-            usageRecorder.wrap(
-                providerManager.getProviderByType(turn.providerSetting),
-                UsageTag(UsageSource.COMPRESSION, turn.assistant.id, turn.conversationId),
-            ).generateText(
-                providerSetting = turn.providerSetting,
-                messages = requestMessages + UIMessage.user(compressPrompt),
-                // 助手的输出上限是给聊天回复定的，结构化摘要写不完会被截断；max_tokens 不属于请求前缀，改了不影响缓存
-                params = params.copy(maxTokens = null),
+            withTimeoutOrNull(timeout) {
+                usageRecorder.wrap(
+                    providerManager.getProviderByType(turn.providerSetting),
+                    UsageTag(UsageSource.COMPRESSION, turn.assistant.id, turn.conversationId),
+                ).generateText(
+                    providerSetting = turn.providerSetting,
+                    messages = requestMessages + UIMessage.user(compressPrompt),
+                    // 助手的输出上限是给聊天回复定的，结构化摘要写不完会被截断；max_tokens 不属于请求前缀，改了不影响缓存
+                    params = params.copy(maxTokens = null),
+                )
+            } ?: throw StreamTimeoutException(
+                phase = StreamTimeoutPhase.NON_STREAMING,
+                timeout = timeout,
             )
         }
         val summary = result.message.compressionSummaryOrNull()

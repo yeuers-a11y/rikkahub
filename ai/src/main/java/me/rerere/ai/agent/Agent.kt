@@ -8,6 +8,25 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
+
+/**
+ * 单次模型请求的超时保护，防止服务端静默挂起、TCP 半开连接或持续发送 SSE 心跳却不再产出内容时无限卡在"生成中"。
+ *
+ * 传入 [Duration.INFINITE] 可关闭对应阶段的超时限制。
+ */
+data class AgentTimeouts(
+    /** 等待流式首个有效分片的超时时间 */
+    val firstChunk: Duration = 90.seconds,
+    /** 流式输出开始后，相邻有效分片之间的最大静默间隔 */
+    val chunkIdle: Duration = 45.seconds,
+    /** 服务端内置工具（如联网搜索、代码执行）运行期间的最大静默间隔 */
+    val serverToolIdle: Duration = 120.seconds,
+    /** 非流式单次请求的总超时时间 */
+    val nonStreaming: Duration = 3.minutes,
+)
 
 /**
  * 一次 agent 运行的输入。
@@ -24,6 +43,7 @@ data class AgentRequest(
     /** 最多请求模型的次数 */
     val maxSteps: Int = 256,
     val retry: RetryPolicy = RetryPolicy.NONE,
+    val timeouts: AgentTimeouts = AgentTimeouts(),
 )
 
 /** 调用方在循环各个节点上的介入点 */

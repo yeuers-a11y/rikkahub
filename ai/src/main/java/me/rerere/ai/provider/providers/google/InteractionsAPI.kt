@@ -54,7 +54,7 @@ import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.ai.util.stringSafe
-import me.rerere.common.http.await
+import me.rerere.common.http.awaitAndUse
 import me.rerere.common.http.jsonArrayOrNull
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.common.http.jsonPrimitiveOrNull
@@ -104,8 +104,7 @@ internal class InteractionsAPI(
         val requestBody = buildRequestBody(messages, params, stream = false)
         val request = buildRequest(providerSetting, params, requestBody)
 
-        // await() waits for the response headers; reading the body can still block.
-        client.newCall(request).await().use { response ->
+        client.newCall(request).awaitAndUse { response ->
             if (!response.isSuccessful) {
                 throw buildHttpFailureException(response, response.body.stringSafe())
             }
@@ -153,13 +152,22 @@ internal class InteractionsAPI(
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                val bodyRaw = response?.body?.stringSafe()
-                close(buildHttpFailureException(response, bodyRaw, t))
+                val exception = try {
+                    val bodyRaw = response?.body?.stringSafe()
+                    buildHttpFailureException(response, bodyRaw, t)
+                } catch (e: Throwable) {
+                    t ?: e
+                }
+                close(exception)
             }
 
             override fun onClosed(eventSource: EventSource) {
-                sendChunks(decoder.onClosed())
-                close()
+                try {
+                    sendChunks(decoder.onClosed())
+                    close()
+                } catch (e: Throwable) {
+                    close(e)
+                }
             }
         }
 

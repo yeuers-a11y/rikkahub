@@ -3,6 +3,7 @@ package me.rerere.ai.agent
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
@@ -20,6 +21,7 @@ import me.rerere.ai.provider.Provider
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.TextGenerationResult
+import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
@@ -31,6 +33,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 class AgentLoopTest {
     private val model = Model(modelId = "test-model")
@@ -43,6 +47,7 @@ class AgentLoopTest {
         stream: Boolean = true,
         maxSteps: Int = 256,
         retry: RetryPolicy = RetryPolicy.NONE,
+        timeouts: AgentTimeouts = AgentTimeouts(),
     ) = AgentRequest(
         provider = provider,
         providerSetting = ProviderSetting.OpenAI(),
@@ -51,6 +56,7 @@ class AgentLoopTest {
         stream = stream,
         maxSteps = maxSteps,
         retry = retry,
+        timeouts = timeouts,
     )
 
     private suspend fun runToEnd(
@@ -638,6 +644,139 @@ class AgentLoopTest {
         assertTrue((tool.output.single() as UIMessagePart.Text).text.contains("TimeoutCancellationException"))
         assertEquals(listOf("发送文件超时，请稍后再试。"), finished.message.texts())
     }
+
+    @Test
+    fun `stream stall before first chunk times out, retries, and recovers`() = runTest {
+        var firstAttemptCancelled = false
+        provider.stream {
+            try {
+                awaitCancellation()
+            } finally {
+                firstAttemptCancelled = true
+            }
+        }
+        provider.stream {
+            text("recovered")
+            finish()
+        }
+
+        val events = runToEnd(
+            request(
+                retry = RetryPolicy.CHAT,
+                timeouts = AgentTimeouts(firstChunk = 5.seconds, chunkIdle = 2.seconds),
+            )
+        )
+
+        val retrying = events.filterIsInstance<AgentEvent.Retrying>().single()
+        val cause = retrying.attempt.cause as StreamTimeoutException
+        assertEquals(StreamTimeoutPhase.FIRST_CHUNK, cause.phase)
+        assertEquals(5.seconds, cause.timeout)
+        assertTrue(firstAttemptCancelled)
+        assertEquals(listOf("recovered"), events.finished().message.texts())
+        assertEquals(2, provider.requests.size)
+    }
+
+    @Test
+    fun `mid-stream stall times out, retries from step start, and does not keep partial text`() = runTest {
+        var stalledCancelled = false
+        provider.stream {
+            emit(StreamChunk.TextStart("text"))
+            emit(StreamChunk.TextDelta("text", "partial"))
+            try {
+                awaitCancellation()
+            } finally {
+                stalledCancelled = true
+            }
+        }
+        provider.stream {
+            text("complete")
+            finish()
+        }
+
+        val events = runToEnd(
+            request(
+                retry = RetryPolicy.CHAT,
+                timeouts = AgentTimeouts(firstChunk = 10.seconds, chunkIdle = 3.seconds),
+            )
+        )
+
+        val retrying = events.filterIsInstance<AgentEvent.Retrying>().single()
+        val cause = retrying.attempt.cause as StreamTimeoutException
+        assertEquals(StreamTimeoutPhase.CHUNK_IDLE, cause.phase)
+        assertEquals(3.seconds, cause.timeout)
+        assertTrue(stalledCancelled)
+        assertEquals(listOf("complete"), events.finished().message.texts())
+        assertEquals(2, provider.requests.size)
+    }
+
+    @Test
+    fun `repeated empty deltas do not reset stream idle timeout`() = runTest {
+        provider.stream {
+            emit(StreamChunk.TextStart("text"))
+            emit(StreamChunk.TextDelta("text", "hi"))
+            while (true) {
+                delay(500.milliseconds)
+                emit(StreamChunk.TextDelta("text", ""))
+            }
+        }
+
+        val error = runCatching {
+            runToEnd(
+                request(
+                    retry = RetryPolicy.NONE,
+                    timeouts = AgentTimeouts(firstChunk = 10.seconds, chunkIdle = 2.seconds),
+                )
+            )
+        }.exceptionOrNull()
+
+        assertTrue(error is StreamTimeoutException)
+        assertEquals(StreamTimeoutPhase.CHUNK_IDLE, (error as StreamTimeoutException).phase)
+    }
+
+    @Test
+    fun `server tool execution uses serverToolIdle timeout instead of shorter chunkIdle`() = runTest {
+        provider.stream {
+            emit(StreamChunk.ServerToolStart("st-1", "web_search"))
+            delay(4.seconds)
+            emit(StreamChunk.ServerToolEnd("st-1", status = ServerToolStatus.COMPLETED))
+            text("found it")
+            finish()
+        }
+
+        val finished = runToEnd(
+            request(
+                retry = RetryPolicy.NONE,
+                timeouts = AgentTimeouts(
+                    firstChunk = 10.seconds,
+                    chunkIdle = 2.seconds,
+                    serverToolIdle = 6.seconds,
+                ),
+            )
+        ).finished()
+
+        assertEquals(AgentFinishReason.Completed, finished.reason)
+        assertEquals(listOf("found it"), finished.message.texts())
+    }
+
+    @Test
+    fun `stalled non-streaming request times out and retries`() = runTest {
+        provider.resultAction { awaitCancellation() }
+        provider.result(UIMessage.assistant("ok"))
+
+        val events = runToEnd(
+            request(
+                stream = false,
+                retry = RetryPolicy.CHAT,
+                timeouts = AgentTimeouts(nonStreaming = 3.seconds),
+            )
+        )
+
+        val retrying = events.filterIsInstance<AgentEvent.Retrying>().single()
+        val cause = retrying.attempt.cause as StreamTimeoutException
+        assertEquals(StreamTimeoutPhase.NON_STREAMING, cause.phase)
+        assertEquals(listOf("ok"), events.finished().message.texts())
+        assertEquals(2, provider.requests.size)
+    }
 }
 
 /** 按调用顺序依次返回预设的响应，并记录每次请求 */
@@ -646,14 +785,18 @@ private class FakeProvider : Provider<ProviderSetting> {
 
     val requests = mutableListOf<Request>()
     private val streams = ArrayDeque<suspend FlowCollector<StreamChunk>.() -> Unit>()
-    private val results = ArrayDeque<TextGenerationResult>()
+    private val results = ArrayDeque<suspend () -> TextGenerationResult>()
 
     fun stream(block: suspend FlowCollector<StreamChunk>.() -> Unit) {
         streams += block
     }
 
     fun result(message: UIMessage, usage: TokenUsage? = null) {
-        results += TextGenerationResult(id = "result", model = "test-model", message = message, usage = usage)
+        results += { TextGenerationResult(id = "result", model = "test-model", message = message, usage = usage) }
+    }
+
+    fun resultAction(block: suspend () -> TextGenerationResult) {
+        results += block
     }
 
     override suspend fun listModels(providerSetting: ProviderSetting): List<Model> = emptyList()
@@ -664,7 +807,7 @@ private class FakeProvider : Provider<ProviderSetting> {
         params: TextGenerationParams,
     ): TextGenerationResult {
         requests += Request(messages, params)
-        return results.removeFirst()
+        return results.removeFirst().invoke()
     }
 
     override suspend fun streamText(

@@ -33,6 +33,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -49,6 +50,8 @@ private const val TAG = "McpSessionRegistry"
 private const val MAX_RECONNECT_ATTEMPTS = 5
 private const val BASE_RECONNECT_DELAY_MS = 1000L
 private const val MAX_RECONNECT_DELAY_MS = 30000L
+private val MCP_CONNECT_TIMEOUT = 45.seconds
+private val MCP_TOKEN_REFRESH_TIMEOUT = 30.seconds
 
 /** 单个 MCP Server 的全部运行时状态。 */
 private class McpSession(initialConfig: McpServerConfig) {
@@ -143,7 +146,9 @@ internal class McpSessionRegistry(
     suspend fun callTool(serverId: Uuid, toolName: String, args: JsonObject): CallToolResult {
         val session = sessions[serverId]
             ?: throw McpClientUnavailableException("No MCP session for server $serverId")
-        val freshConfig = oauthCoordinator.ensureFreshToken(session.config)
+        val freshConfig = withTimeout(MCP_TOKEN_REFRESH_TIMEOUT) {
+            oauthCoordinator.ensureFreshToken(session.config)
+        }
         if (!hasSameConnectionParameters(session.connectedConfig, freshConfig)) {
             session.config = freshConfig
             addClient(freshConfig)
@@ -242,8 +247,10 @@ internal class McpSessionRegistry(
             installTransportCallbacks(config, sdkClient, transport)
 
             try {
-                sdkClient.connect(transport)
-                val syncedConfig = syncTools(session, sdkClient, config)
+                val syncedConfig = withTimeout(MCP_CONNECT_TIMEOUT) {
+                    sdkClient.connect(transport)
+                    syncTools(session, sdkClient, config)
+                }
                 if (sessions[config.id] !== session ||
                     !hasSameConnectionParameters(config, syncedConfig)
                 ) {
@@ -260,7 +267,10 @@ internal class McpSessionRegistry(
                 ConnectResult.Success
             } catch (e: CancellationException) {
                 closeClient(sdkClient, config.commonOptions.name)
-                throw e
+                if (!currentCoroutineContext().isActive) throw e
+                Log.e(TAG, "Timed out connecting MCP server ${config.id}", e)
+                statusStore.update(config.id, McpStatus.Error.from(IOException("MCP connection timed out", e)))
+                ConnectResult.Failed
             } catch (e: Exception) {
                 closeClient(sdkClient, config.commonOptions.name)
                 Log.e(TAG, "Failed to connect MCP server ${config.id}", e)

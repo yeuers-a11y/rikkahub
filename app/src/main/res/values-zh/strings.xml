@@ -1249,6 +1249,10 @@ mDNS 地址：使用 .local 主机名，同一网络中的其他设备可通过�
   <string name="chat_generation_network_retrying">%1$s，正在重试（%2$d/%3$d）…</string>
   <string name="chat_generation_network_unknown_host">无法解析服务器地址</string>
   <string name="chat_generation_network_timeout">连接超时</string>
+  <string name="chat_generation_stream_first_chunk_timeout">等待模型响应超时</string>
+  <string name="chat_generation_stream_idle_timeout">回复长时间无新内容</string>
+  <string name="chat_generation_stream_server_tool_timeout">服务端工具响应超时</string>
+  <string name="chat_generation_stream_timeout_detail">%1$s（已超过 %2$d 秒无响应）</string>
   <string name="chat_generation_network_unreachable">无法连接到服务器</string>
   <string name="chat_generation_network_disconnected">网络连接已断开</string>
   <string name="chat_generation_error_rate_limited">请求频率受限</string>

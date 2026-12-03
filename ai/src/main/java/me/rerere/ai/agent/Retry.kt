@@ -9,11 +9,52 @@ import kotlinx.serialization.SerializationException
 import me.rerere.ai.util.HttpException
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.nio.file.AccessDeniedException
 import java.nio.file.NoSuchFileException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+
+/** 模型请求超时所处的阶段 */
+enum class StreamTimeoutPhase {
+    /** 等待流式首个有效分片 */
+    FIRST_CHUNK,
+
+    /** 流式输出中途长时间未收到新分片 */
+    CHUNK_IDLE,
+
+    /** 服务端内置工具（如联网搜索、代码执行）长时间未返回结果 */
+    SERVER_TOOL,
+
+    /** 非流式单次请求超时 */
+    NON_STREAMING,
+}
+
+/**
+ * 模型请求在等待首包、流式后续分片或非流式响应时超时。
+ * 继承 [SocketTimeoutException] 以便复用网络超时重试与诊断逻辑，且不会被协程误判为外部取消。
+ */
+class StreamTimeoutException(
+    val phase: StreamTimeoutPhase,
+    val timeout: Duration,
+    message: String = formatStreamTimeoutMessage(phase, timeout),
+    cause: Throwable? = null,
+) : SocketTimeoutException(message) {
+    init {
+        if (cause != null) initCause(cause)
+    }
+}
+
+private fun formatStreamTimeoutMessage(phase: StreamTimeoutPhase, timeout: Duration): String {
+    val seconds = timeout.inWholeSeconds
+    return when (phase) {
+        StreamTimeoutPhase.FIRST_CHUNK -> "Timed out after ${seconds}s waiting for the first response chunk"
+        StreamTimeoutPhase.CHUNK_IDLE -> "Response stream stalled with no new content for ${seconds}s"
+        StreamTimeoutPhase.SERVER_TOOL -> "Timed out after ${seconds}s waiting for server tool response"
+        StreamTimeoutPhase.NON_STREAMING -> "Timed out after ${seconds}s waiting for model response"
+    }
+}
 
 private val RETRYABLE_HTTP_STATUS_CODES = setOf(408, 409, 425, 429) + (500..599)
 

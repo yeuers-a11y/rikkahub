@@ -32,6 +32,8 @@ import kotlinx.serialization.SerializationException
 import me.rerere.ai.agent.AgentEvent
 import me.rerere.ai.agent.AgentFinishReason
 import me.rerere.ai.agent.RetryAttempt
+import me.rerere.ai.agent.StreamTimeoutException
+import me.rerere.ai.agent.StreamTimeoutPhase
 import me.rerere.ai.agent.runAgent
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.BuiltInTools
@@ -988,6 +990,15 @@ class ChatService(
             error.message?.takeIf { it.isNotBlank() }?.let { "$reason ($it)" } ?: reason
         }
 
+        is StreamTimeoutException -> {
+            val reason = streamTimeoutReason(error.phase)
+            context.getString(
+                R.string.chat_generation_stream_timeout_detail,
+                reason,
+                error.timeout.inWholeSeconds.coerceAtLeast(1L),
+            )
+        }
+
         is SocketTimeoutException, is TimeoutCancellationException -> {
             val reason = context.getString(R.string.chat_generation_network_timeout)
             error.message?.takeIf { it.isNotBlank() }?.let { "$reason ($it)" } ?: reason
@@ -1037,6 +1048,7 @@ class ChatService(
     private fun retryStatus(attempt: RetryAttempt): String {
         val reason = when (val cause = attempt.cause) {
             is UnknownHostException -> context.getString(R.string.chat_generation_network_unknown_host)
+            is StreamTimeoutException -> streamTimeoutReason(cause.phase)
             is SocketTimeoutException, is TimeoutCancellationException ->
                 context.getString(R.string.chat_generation_network_timeout)
             is ConnectException, is NoRouteToHostException ->
@@ -1056,6 +1068,18 @@ class ChatService(
             attempt.retry,
             attempt.maxRetries,
         )
+    }
+
+    private fun streamTimeoutReason(phase: StreamTimeoutPhase): String = when (phase) {
+        StreamTimeoutPhase.FIRST_CHUNK,
+        StreamTimeoutPhase.NON_STREAMING,
+        -> context.getString(R.string.chat_generation_stream_first_chunk_timeout)
+
+        StreamTimeoutPhase.CHUNK_IDLE ->
+            context.getString(R.string.chat_generation_stream_idle_timeout)
+
+        StreamTimeoutPhase.SERVER_TOOL ->
+            context.getString(R.string.chat_generation_stream_server_tool_timeout)
     }
 
     private suspend fun finishInterruptedPendingTools(session: ConversationSession) {

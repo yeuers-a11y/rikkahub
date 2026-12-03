@@ -136,6 +136,22 @@ class RetryTest {
     }
 
     @Test
+    fun `chat policy retries stream stall timeout exception`() = runTest {
+        var calls = 0
+
+        val result = withRetry(RetryPolicy.CHAT) {
+            calls++
+            if (calls == 1) {
+                throw StreamTimeoutException(StreamTimeoutPhase.CHUNK_IDLE, 45.seconds)
+            }
+            "recovered"
+        }
+
+        assertEquals("recovered", result)
+        assertEquals(2, calls)
+    }
+
+    @Test
     fun `tool policy retries io errors up to two times but not file not found`() = runTest {
         var ioCalls = 0
         val recovered = withRetry(RetryPolicy.TOOL) {

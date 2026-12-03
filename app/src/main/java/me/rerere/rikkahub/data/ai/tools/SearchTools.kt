@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai.tools
 
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -16,7 +17,10 @@ import me.rerere.rikkahub.utils.toLocalString
 import me.rerere.search.SearchService
 import java.time.LocalDate
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
+
+private val SEARCH_TOOL_TIMEOUT = 45.seconds
 
 fun createSearchTools(settings: Settings): Set<Tool> {
     // 没有配置搜索服务就不提供内置搜索工具：搜索改由 MCP 提供
@@ -61,11 +65,13 @@ fun createSearchTools(settings: Settings): Set<Tool> {
                 },
                 execute = {
                     val result = withRetry(RetryPolicy.TOOL) {
-                        service.search(
-                            params = it.jsonObject,
-                            commonOptions = settings.searchCommonOptions,
-                            serviceOptions = options,
-                        ).getOrThrow()
+                        withTimeout(SEARCH_TOOL_TIMEOUT) {
+                            service.search(
+                                params = it.jsonObject,
+                                commonOptions = settings.searchCommonOptions,
+                                serviceOptions = options,
+                            ).getOrThrow()
+                        }
                     }.copy(retrievedAt = Clock.System.now().toString())
                     val results =
                         JsonInstantPretty.encodeToJsonElement(result).jsonObject.let { json ->
@@ -98,11 +104,13 @@ fun createSearchTools(settings: Settings): Set<Tool> {
                 },
                 execute = {
                     val result = withRetry(RetryPolicy.TOOL) {
-                        service.scrape(
-                            params = it.jsonObject,
-                            commonOptions = settings.searchCommonOptions,
-                            serviceOptions = options,
-                        ).getOrThrow()
+                        withTimeout(SEARCH_TOOL_TIMEOUT) {
+                            service.scrape(
+                                params = it.jsonObject,
+                                commonOptions = settings.searchCommonOptions,
+                                serviceOptions = options,
+                            ).getOrThrow()
+                        }
                     }.copy(retrievedAt = Clock.System.now().toString())
                     val payload = JsonInstantPretty.encodeToJsonElement(result).jsonObject
                     listOf(UIMessagePart.Text(payload.toString()))

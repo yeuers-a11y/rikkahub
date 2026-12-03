@@ -60,7 +60,7 @@ import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.ai.util.stringSafe
-import me.rerere.common.http.await
+import me.rerere.common.http.awaitAndUse
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.common.http.jsonPrimitiveOrNull
 import me.rerere.common.http.sse.newEventSource
@@ -135,8 +135,7 @@ class ResponseAPI(
 
         logRequestBody(TAG, "generateText") { json.encodeToString(requestBody) }
 
-        // await() waits for the response headers; reading the body can still block.
-        client.newCall(request).await().use { response ->
+        client.newCall(request).awaitAndUse { response ->
             if (!response.isSuccessful) {
                 throw buildHttpFailureException(response, response.body.stringSafe())
             }
@@ -198,15 +197,23 @@ class ResponseAPI(
                 t?.printStackTrace()
                 println("[onFailure] 发生错误: ${t?.javaClass?.name} ${t?.message} / $response")
 
-                val bodyRaw = response?.body?.stringSafe()
-                val exception = buildHttpFailureException(response, bodyRaw, t)
+                val exception = try {
+                    val bodyRaw = response?.body?.stringSafe()
+                    buildHttpFailureException(response, bodyRaw, t)
+                } catch (e: Throwable) {
+                    t ?: e
+                }
                 Log.i(TAG, "onFailure: $exception")
                 close(exception)
             }
 
             override fun onClosed(eventSource: EventSource) {
-                sendChunks(decoder.onClosed())
-                close()
+                try {
+                    sendChunks(decoder.onClosed())
+                    close()
+                } catch (e: Throwable) {
+                    close(e)
+                }
             }
         }
 

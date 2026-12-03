@@ -5,7 +5,13 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.internal.http.RealResponseBody
+import okio.Buffer
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -53,6 +59,21 @@ class ErrorParserTest {
 
         assertEquals(503, error.statusCode)
         assertEquals("HTTP 503: Service Unavailable", error.message)
+    }
+
+    @Test
+    fun `stringSafe returns null instead of throwing when reading error body fails`() {
+        val failingSource = object : Source {
+            override fun read(sink: Buffer, byteCount: Long): Long {
+                throw IOException("Connection reset while reading error body")
+            }
+
+            override fun timeout(): Timeout = Timeout.NONE
+            override fun close() = Unit
+        }
+        val body = RealResponseBody("application/json", -1L, failingSource.buffer())
+
+        assertNull(body.stringSafe())
     }
 
     private fun responseOf(
