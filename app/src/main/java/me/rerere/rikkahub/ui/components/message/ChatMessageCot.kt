@@ -5,6 +5,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.tools.WORKSPACE_SEND_FILE_TOOL_NAME
 import me.rerere.rikkahub.utils.JsonInstant
 
 internal const val CHART_DISPLAY_TOOL_NAME = "chart_display"
@@ -39,6 +40,9 @@ sealed interface MessagePartBlock {
 
     /** 成功执行的 chart_display 工具调用, 在正文中以图表卡片展示 */
     data class ChartBlock(val tool: UIMessagePart.Tool, val index: Int) : MessagePartBlock
+
+    /** 成功执行的 workspace_send_file 工具调用, 在正文中以文件卡片或图片预览展示 */
+    data class FileBlock(val tool: UIMessagePart.Tool, val index: Int) : MessagePartBlock
 }
 
 /**
@@ -65,11 +69,20 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
             }
 
             is UIMessagePart.Tool -> {
-                if (part.isSuccessfulChartDisplay()) {
-                    flushThinkingSteps()
-                    result.add(MessagePartBlock.ChartBlock(part, index))
-                } else {
-                    currentThinkingSteps.add(ThinkingStep.ToolStep(part))
+                when {
+                    part.isSuccessfulChartDisplay() -> {
+                        flushThinkingSteps()
+                        result.add(MessagePartBlock.ChartBlock(part, index))
+                    }
+
+                    part.isSuccessfulWorkspaceSendFile() -> {
+                        flushThinkingSteps()
+                        result.add(MessagePartBlock.FileBlock(part, index))
+                    }
+
+                    else -> {
+                        currentThinkingSteps.add(ThinkingStep.ToolStep(part))
+                    }
                 }
             }
 
@@ -96,6 +109,14 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
 
 private fun UIMessagePart.Tool.isSuccessfulChartDisplay(): Boolean {
     if (toolName != CHART_DISPLAY_TOOL_NAME || !isExecuted) return false
+    val outputText = output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+    val result = runCatching { JsonInstant.parseToJsonElement(outputText) }.getOrNull() as? JsonObject
+    return (result?.get("success") as? JsonPrimitive)?.booleanOrNull == true
+}
+
+private fun UIMessagePart.Tool.isSuccessfulWorkspaceSendFile(): Boolean {
+    if (toolName != WORKSPACE_SEND_FILE_TOOL_NAME || !isExecuted) return false
+    if (output.any { it is UIMessagePart.Document }) return true
     val outputText = output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
     val result = runCatching { JsonInstant.parseToJsonElement(outputText) }.getOrNull() as? JsonObject
     return (result?.get("success") as? JsonPrimitive)?.booleanOrNull == true

@@ -113,6 +113,7 @@ class WorkspaceReminderTransformerTest {
         assertTrue(promptWith.contains("/srv/rikkahub-skills/files/<skill-name>/"))
         assertTrue(promptWith.contains("READ-ONLY"))
         assertTrue(promptWith.contains("/srv/rikkahub/892355/uploads/"))
+        assertTrue(promptWith.contains("workspace_send_file"))
 
         val withoutSkills = withSkills.copy(
             sshConfig = JsonInstant.encodeToString(

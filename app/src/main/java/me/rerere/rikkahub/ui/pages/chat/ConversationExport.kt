@@ -100,6 +100,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.ui.components.message.MessagePartBlock
 import me.rerere.rikkahub.ui.components.message.ThinkingStep
 import me.rerere.rikkahub.ui.components.message.ChatMessageServerToolStep
+import me.rerere.rikkahub.ui.components.message.extractDeliveredWorkspaceFile
 import me.rerere.rikkahub.ui.components.message.groupMessageParts
 import me.rerere.rikkahub.ui.components.message.tools.memoryToolTitle
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
@@ -686,6 +687,20 @@ private fun ExportedChatMessage(
                     is MessagePartBlock.ChartBlock -> {
                         val spec = remember(block.tool.input) { ChartSpec.fromJson(block.tool.inputAsJson()) }
                         spec?.let { ChartCard(spec = it) }
+                    }
+
+                    is MessagePartBlock.FileBlock -> {
+                        val fileInfo = remember(block.tool) { extractDeliveredWorkspaceFile(block.tool) }
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        ) {
+                            Text(
+                                text = fileInfo.fileName,
+                                style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
                     }
 
                     is MessagePartBlock.ContentBlock -> {

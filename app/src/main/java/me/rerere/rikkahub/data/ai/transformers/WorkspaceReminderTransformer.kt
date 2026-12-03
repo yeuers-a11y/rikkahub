@@ -219,6 +219,12 @@ private fun buildWorkspacePrompt(
         "  - `workspace_shell_output` / `workspace_shell_kill`: read the output of, or stop, a command started with `run_in_background`."
     )
     appendLine(
+        "  - `workspace_send_file`: deliver a file from the workspace directly to the user in chat so they can open, preview, save, or share it."
+    )
+    appendLine(
+        "- The user cannot access workspace file paths directly. Whenever you create, generate, or export a file for the user (such as a document, spreadsheet, PDF, image, archive, or script), ALWAYS call `workspace_send_file` with its absolute path instead of only replying with the path."
+    )
+    appendLine(
         "- Start long-running commands such as dev servers, watchers or long builds with `run_in_background` instead of appending `&`: processes left running with `&` are killed when the shell call returns. When a background command finishes you are notified with its exit code and the last lines of its output, so do not poll it; keep working on anything that does not depend on it, or end your reply if there is nothing else to do."
     )
     appendLine(
@@ -284,6 +290,12 @@ internal fun buildSshWorkspacePrompt(
     appendLine("- Available tools:")
     appendLine("  - `workspace_read_file`: read file contents.")
     appendLine("  - `workspace_shell`: run shell commands on the remote machine (defaults to the workspace directory).")
+    appendLine(
+        "  - `workspace_send_file`: deliver a file from the remote workspace directly to the user in chat so they can open, preview, save, or share it."
+    )
+    appendLine(
+        "- The user cannot access remote workspace file paths directly. Whenever you create, generate, or export a file for the user (such as a document, spreadsheet, PDF, image, archive, or script), ALWAYS call `workspace_send_file` with its absolute path instead of only replying with the path."
+    )
     appendLine(
         "- There are no file write or edit tools in this workspace. Create and modify files with `workspace_shell`, for example a quoted heredoc (`cat > file <<'EOF'`) for new content, or `sed`, `patch` or a short script for targeted edits. Prefer targeted edits over rewriting whole files."
     )

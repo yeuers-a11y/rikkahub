@@ -51,6 +51,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.MemoryToolNames
+import me.rerere.rikkahub.data.ai.tools.WORKSPACE_SEND_FILE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
 import me.rerere.rikkahub.ui.modifier.shimmer
 
@@ -234,7 +235,7 @@ internal fun deriveChatLoadingActivity(
 
 private fun classifyClientToolKind(toolName: String): WorkingKind = when (toolName) {
     "search_web", "scrape_web" -> WorkingKind.SEARCHING
-    "workspace_read_file", "workspace_write_file", "workspace_edit_file" -> WorkingKind.FILES
+    "workspace_read_file", "workspace_write_file", "workspace_edit_file", WORKSPACE_SEND_FILE_TOOL_NAME -> WorkingKind.FILES
     "workspace_shell", "workspace_shell_output", "workspace_shell_kill", "eval_javascript" -> WorkingKind.COMPUTING
     MemoryToolNames.READ,
     MemoryToolNames.WRITE,

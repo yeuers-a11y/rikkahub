@@ -7,6 +7,7 @@ import android.util.Log
 import androidx.core.net.toFile
 import androidx.core.net.toUri
 import java.io.File
+import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import kotlinx.coroutines.Dispatchers
@@ -70,6 +71,33 @@ class FilesManager(
             file = target,
             displayName = displayName,
             mimeType = mimeType,
+        )
+    }
+
+    /**
+     * 通过流式写入回调保存受管文件，避免大文件整块读入内存；写入失败时清理残留文件。
+     */
+    suspend fun saveManagedByWriter(
+        folder: String,
+        displayName: String,
+        mimeType: String? = null,
+        writer: suspend (OutputStream) -> Unit,
+    ): ManagedFileEntity = withContext(Dispatchers.IO) {
+        val target = createTargetFile(folder, displayName, mimeType)
+        try {
+            target.outputStream().use { output ->
+                writer(output)
+            }
+        } catch (e: Throwable) {
+            runCatching { target.delete() }
+            throw e
+        }
+        val resolvedMime = mimeType?.takeIf { it.isNotBlank() } ?: guessMimeType(target, displayName)
+        createManagedFileEntity(
+            folder = folder,
+            file = target,
+            displayName = displayName,
+            mimeType = resolvedMime,
         )
     }
 

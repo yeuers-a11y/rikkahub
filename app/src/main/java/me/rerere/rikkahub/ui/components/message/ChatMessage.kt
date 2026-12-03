@@ -248,10 +248,12 @@ fun ChatMessage(
             }
         }
 
-        EditedFilesList(
-            parts = message.parts,
-            assistant = assistant,
-        )
+        if (message.role == MessageRole.ASSISTANT) {
+            EditedFilesList(
+                parts = message.parts,
+                assistant = assistant,
+            )
+        }
 
         ProvideTextStyle(textStyle) {
             ChatMessageNerdLine(message = message)
@@ -367,6 +369,13 @@ private fun MessagePartsBlock(
             is MessagePartBlock.ChartBlock -> key(block.index) {
                 val spec = remember(block.tool.input) { ChartSpec.fromJson(block.tool.inputAsJson()) }
                 spec?.let { ChartCard(spec = it) }
+            }
+
+            is MessagePartBlock.FileBlock -> key(block.index) {
+                DeliveredWorkspaceFileCard(
+                    tool = block.tool,
+                    workspaceId = assistant?.workspaceId?.toString(),
+                )
             }
 
             is MessagePartBlock.ContentBlock -> key(block.index) {

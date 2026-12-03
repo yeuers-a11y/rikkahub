@@ -38,8 +38,10 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.hugeicons.stroke.FileAdd
 import me.rerere.hugeicons.stroke.FileEdit
+import me.rerere.hugeicons.stroke.FileExport
 import me.rerere.hugeicons.stroke.FileView
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.tools.WORKSPACE_SEND_FILE_TOOL_NAME
 import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.service.BackgroundShellStatus
 import me.rerere.rikkahub.ui.components.ai.BackgroundTaskLog
@@ -236,6 +238,23 @@ object WriteFileToolUI : ToolUIRenderer {
             return
         }
         FileContentPreview(path = context.arguments.getStringContent("path"), code = text)
+    }
+}
+
+/**
+ * 工作空间发送文件给用户: 成功时由正文中的 FileBlock 直接渲染，此处用于等待审批或执行失败的回退展示
+ */
+object SendFileToolUI : ToolUIRenderer {
+    override val toolName: String = WORKSPACE_SEND_FILE_TOOL_NAME
+
+    override fun icon(context: ToolUIContext): ImageVector = HugeIcons.FileExport
+
+    @Composable
+    override fun title(context: ToolUIContext): String {
+        val name = context.arguments.getStringContent("filename")
+            ?.takeIf { it.isNotBlank() }
+            ?: context.arguments.getStringContent("path")?.substringAfterLast('/')
+        return if (!name.isNullOrBlank()) "发送文件 $name" else "发送工作区文件"
     }
 }
 

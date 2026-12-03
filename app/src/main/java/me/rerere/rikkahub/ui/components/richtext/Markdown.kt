@@ -30,10 +30,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,6 +46,7 @@ import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -51,7 +54,9 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import me.rerere.hugeicons.HugeIcons
@@ -59,10 +64,12 @@ import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Download04
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.ui.components.message.WorkspaceFileActionSheet
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.context.LocalWorkspaceId
 import me.rerere.rikkahub.ui.modifier.onClick
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
+import java.io.File
 import me.rerere.bettertext.latex.LatexInline
 import me.rerere.bettertext.markdown.InlineDecoration
 import me.rerere.bettertext.markdown.MarkdownBlock
@@ -205,6 +212,10 @@ fun MarkdownBlock(
         )
     }
 
+    val workspaceId = LocalWorkspaceId.current
+    val uriHandler = LocalUriHandler.current
+    var clickedWorkspacePath by remember { mutableStateOf<String?>(null) }
+
     MaterialMarkdown(
         content = content,
         modifier = modifier.padding(horizontal = 4.dp),
@@ -212,25 +223,97 @@ fun MarkdownBlock(
         theme = theme,
         components = components,
         streaming = streaming,
+        onLinkClick = if (workspaceId != null) {
+            { url ->
+                val workspacePath = resolveWorkspaceLinkPath(url)
+                if (workspacePath != null) {
+                    clickedWorkspacePath = workspacePath
+                } else {
+                    runCatching { uriHandler.openUri(url) }
+                }
+            }
+        } else {
+            null
+        },
     )
+
+    if (workspaceId != null && clickedWorkspacePath != null) {
+        WorkspaceFileActionSheet(
+            workspaceId = workspaceId,
+            workspacePath = clickedWorkspacePath!!,
+            onDismissRequest = { clickedWorkspacePath = null },
+        )
+    }
+}
+
+private const val MAX_REMOTE_MARKDOWN_IMAGE_BYTES = 20L * 1024 * 1024
+
+internal fun resolveWorkspaceLinkPath(url: String): String? {
+    val trimmed = url.trim()
+    val candidate = when {
+        trimmed.startsWith("/") && !trimmed.startsWith("//") -> trimmed
+        trimmed.startsWith("file:///") -> trimmed
+        else -> return null
+    }
+    return runCatching { candidate.toUri().path }
+        .getOrNull()
+        ?.takeIf { it.startsWith("/") && it.length > 1 }
 }
 
 /**
- * 绑定了工作区时, 把 Rootfs 绝对路径 (如 /workspace/out.png) 解析成宿主机上的文件路径;
- * 解析期间返回 null 显示占位图, 找不到文件时原样返回交给 Coil
+ * 绑定了工作区时, 把 Rootfs / 远程工作区绝对路径 (如 /workspace/out.png) 解析成宿主机上的文件路径;
+ * 本地工作区直接映射宿主机文件，SSH 等远程工作区按需拉取到本地缓存，解析期间返回 null 显示占位图。
  *
  * Markdown 解析器会对 src 做百分号编码 (空格、中文等), 需取解码后的 path 并丢掉 query/fragment
  */
 @Composable
 private fun rememberWorkspaceImageUrl(url: String): String? {
     val workspaceId = LocalWorkspaceId.current
-    if (workspaceId == null || !url.startsWith("/") || url.startsWith("//")) return url
-    val path = remember(url) { url.toUri().path } ?: return url
+    val path = remember(url) { resolveWorkspaceLinkPath(url) }
+    if (workspaceId == null || path == null) return url
+    val context = LocalContext.current
     val workspaceRepository: WorkspaceRepository = koinInject()
     val resolved by produceState<String?>(initialValue = null, workspaceId, path) {
-        value = workspaceRepository.resolveAbsoluteFile(workspaceId, path)?.absolutePath ?: url
+        value = runCatching {
+            workspaceRepository.resolveAbsoluteFile(workspaceId, path)?.absolutePath
+                ?: fetchRemoteWorkspaceImageToCache(context.cacheDir, workspaceRepository, workspaceId, path)
+        }.getOrNull() ?: url
     }
     return resolved
+}
+
+private suspend fun fetchRemoteWorkspaceImageToCache(
+    cacheDir: File,
+    workspaceRepository: WorkspaceRepository,
+    workspaceId: String,
+    path: String,
+): String? = withContext(Dispatchers.IO) {
+    val size = workspaceRepository.absoluteFileSize(workspaceId, path)
+    if (size <= 0L || size > MAX_REMOTE_MARKDOWN_IMAGE_BYTES) return@withContext null
+    val ext = path.substringAfterLast('/', "").substringAfterLast('.', "").lowercase()
+        .takeIf { it.length in 1..8 && it.all { ch -> ch.isLetterOrDigit() } }
+        ?: "img"
+    val hash = "$workspaceId|$path".hashCode().toUInt().toString(16)
+    val dir = File(cacheDir, "workspace_images").apply { mkdirs() }
+    val target = File(dir, "$hash.$ext")
+    if (target.isFile && target.length() == size) {
+        return@withContext target.absolutePath
+    }
+    val tmp = File(dir, "$hash.$ext.tmp")
+    try {
+        tmp.outputStream().use { output ->
+            workspaceRepository.exportAbsoluteFile(workspaceId, path, output)
+        }
+        if (target.exists()) target.delete()
+        if (!tmp.renameTo(target)) {
+            tmp.copyTo(target, overwrite = true)
+            tmp.delete()
+        }
+    } catch (e: Throwable) {
+        runCatching { tmp.delete() }
+        throw e
+    }
+    target.absolutePath
 }
 
 // 搜索引用在正文里写作 [citation,域名](引用id)，渲染成可点击的角标

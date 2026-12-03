@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai.tools
 
+import androidx.core.net.toUri
 import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -11,6 +12,7 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.DiffMetadata
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.toMetadata
+import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.service.BackgroundShellManager
@@ -20,18 +22,23 @@ import me.rerere.workspace.WorkspaceCapabilities
 import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.workspace.WorkspaceLayout
 import me.rerere.workspace.WorkspaceManager
+import me.rerere.workspace.WorkspaceStorageArea
 import org.koin.java.KoinJavaComponent.getKoin
 import java.io.ByteArrayOutputStream
 import kotlin.uuid.Uuid
 
 private const val SHELL_TIMEOUT_MAX_SECONDS = 600L
 private const val MAX_READ_FILE_BYTES = 8L * 1024 * 1024
+private const val MAX_SEND_FILE_BYTES = 100L * 1024 * 1024
+
+const val WORKSPACE_SEND_FILE_TOOL_NAME = "workspace_send_file"
 
 val WorkspaceToolDefaultApprovals: Map<String, Boolean> = mapOf(
     "workspace_read_file" to false,
     "workspace_write_file" to false,
     "workspace_edit_file" to false,
     "workspace_shell" to false,
+    WORKSPACE_SEND_FILE_TOOL_NAME to false,
 )
 
 /** 直接写文件的工具, 只在支持 [WorkspaceCapabilities.fileWriteTools] 的工作区提供 */
@@ -66,6 +73,7 @@ suspend fun createWorkspaceTools(
             add(createEditFileTool(workspaceId, layout, ::needsApproval, workspaceRepository))
         }
         add(createShellTool(workspaceId, layout, ::needsApproval, workspaceRepository, shellCwd, background))
+        add(createSendFileTool(workspaceId, layout, ::needsApproval, workspaceRepository, shellCwd))
         if (background != null) {
             add(createShellOutputTool(background))
             add(createShellKillTool(background))
@@ -443,6 +451,99 @@ private suspend fun WorkspaceRepository.readImageInRootfs(
             }.toString()
         ),
     )
+}
+
+private fun createSendFileTool(
+    workspaceId: String,
+    layout: WorkspaceLayout,
+    needsApproval: (String) -> Boolean,
+    workspaceRepository: WorkspaceRepository,
+    defaultCwd: String? = null,
+) = Tool(
+    name = WORKSPACE_SEND_FILE_TOOL_NAME,
+    description = """
+        Deliver a file from the workspace directly to the user in chat so they can open, preview, save, or share it.
+        Always call this tool whenever you create, generate, or export a file for the user (such as documents, spreadsheets, PDFs, images, archives, or scripts);
+        the user cannot access workspace paths directly.
+        Paths should be absolute inside the workspace (use ${layout.workspaceDir} for the workspace files area).
+    """.trimIndent().replace("\n", " "),
+    parameters = {
+        InputSchema.Obj(
+            properties = buildJsonObject {
+                putPathProperty(layout, required = true)
+                put("filename", buildJsonObject {
+                    put("type", "string")
+                    put(
+                        "description",
+                        "Optional friendly filename shown to the user (e.g. 'report.xlsx'). Defaults to the file's basename."
+                    )
+                })
+            },
+            required = listOf("path"),
+        )
+    },
+    needsApproval = { needsApproval(WORKSPACE_SEND_FILE_TOOL_NAME) },
+    execute = {
+        val params = it.jsonObject
+        val rawPath = params.string("path") ?: error("path is required")
+        val path = resolveWorkspaceFilePath(rawPath, layout, defaultCwd)
+        val fileName = sanitizeDeliveredFileName(params.string("filename"), path)
+        val size = workspaceRepository.absoluteFileSize(workspaceId, path)
+        require(size <= MAX_SEND_FILE_BYTES) {
+            "File is too large to deliver: $path (${size / 1024 / 1024}MB, max ${MAX_SEND_FILE_BYTES / 1024 / 1024}MB)."
+        }
+        val filesManager = getKoin().get<FilesManager>()
+        val entity = filesManager.saveManagedByWriter(
+            folder = FileFolders.UPLOAD,
+            displayName = fileName,
+        ) { output ->
+            workspaceRepository.exportAbsoluteFile(workspaceId, path, output)
+        }
+        val savedUri = filesManager.getFile(entity).toUri().toString()
+        listOf(
+            UIMessagePart.Text(
+                buildJsonObject {
+                    put("success", true)
+                    put("path", path)
+                    put("fileName", entity.displayName)
+                    put("mimeType", entity.mimeType)
+                    put("sizeBytes", entity.sizeBytes)
+                    put("message", "File delivered to the user in chat. They can open, save, or share it directly.")
+                }.toString()
+            ),
+            UIMessagePart.Document(
+                url = savedUri,
+                fileName = entity.displayName,
+                mime = entity.mimeType,
+            ),
+        )
+    },
+)
+
+internal fun resolveWorkspaceFilePath(
+    rawPath: String,
+    layout: WorkspaceLayout,
+    defaultCwd: String? = null,
+): String {
+    val trimmed = rawPath.replace('\\', '/').trim()
+    require(trimmed.isNotBlank()) { "path is required" }
+    require(!trimmed.contains('\u0000')) { "path contains invalid character" }
+    if (trimmed.startsWith("/")) return trimmed
+    val cleanedRelative = trimmed.removePrefix("./").trimStart('/')
+    val base = defaultCwd?.trim()?.trim('/')?.takeIf { it.isNotEmpty() }
+    val combined = if (base != null) "$base/$cleanedRelative" else cleanedRelative
+    return layout.absolutePath(WorkspaceStorageArea.FILES, combined)
+}
+
+internal fun sanitizeDeliveredFileName(rawFilename: String?, resolvedPath: String): String {
+    val candidate = rawFilename?.trim()?.takeIf { it.isNotEmpty() }
+        ?: resolvedPath.substringAfterLast('/')
+    val cleaned = candidate
+        .replace('\\', '/')
+        .substringAfterLast('/')
+        .filterNot { it.isISOControl() }
+        .trim()
+    return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "file" else cleaned
 }
 
 private fun kotlinx.serialization.json.JsonObject.absolutePath(name: String): String {
