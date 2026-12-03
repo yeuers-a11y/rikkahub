@@ -62,6 +62,10 @@ interface WorkspaceBackend {
         stdin: ByteArray?,
     ): WorkspaceCommandResult
 
+    /** 启动可双向读写的流式进程, [cwd] 为相对文件区的路径 */
+    fun startProcess(command: String, cwd: String): WorkspaceProcess =
+        throw UnsupportedOperationException("Streaming process is not supported in this workspace")
+
     /** 在后台启动命令并立即返回, [cwd] 为相对文件区的路径; 只在支持 [WorkspaceCapabilities.backgroundShell] 的环境可用 */
     fun startBackgroundCommand(command: String, cwd: String, id: String): WorkspaceBackgroundCommand =
         throw UnsupportedOperationException("Background commands are not supported in this workspace")

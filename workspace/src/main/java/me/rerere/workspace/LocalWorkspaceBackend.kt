@@ -112,6 +112,17 @@ class LocalWorkspaceBackend(
         )
     }
 
+    override fun startProcess(command: String, cwd: String): WorkspaceProcess {
+        manager.ensureWorkspace(root)
+        return manager.startProcess(
+            root = root,
+            command = command,
+            cwd = cwd,
+            shellCompatibilityMode = shellCompatibilityMode,
+            extraMounts = extraMounts,
+        )
+    }
+
     override fun startBackgroundCommand(command: String, cwd: String, id: String): WorkspaceBackgroundCommand {
         manager.ensureWorkspace(root)
         return manager.startBackgroundCommand(root, command, cwd, id, shellCompatibilityMode, extraMounts)

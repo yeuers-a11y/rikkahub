@@ -197,6 +197,9 @@ class SettingsStore internal constructor(
         val REMOTE_CONFIG_MANAGED_SKILLS = stringPreferencesKey("remote_config_managed_skills")
         val REMOTE_CONFIG_CODE_EXPIRES_AT = longPreferencesKey("remote_config_code_expires_at")
 
+        // 工具调度策略（按需加载工具 & 工作区代码模式）
+        val TOOL_HARNESS_CONFIG = stringPreferencesKey("tool_harness_config")
+
         // Uses the same DataStore singleton without starting settings flows or requiring Koin.
         internal suspend fun restoreBeforeInitialization(context: Context, settings: Settings, launchCount: Int) {
             require(!settings.init) { "Cannot restore uninitialized settings" }

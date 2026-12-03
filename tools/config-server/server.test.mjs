@@ -383,6 +383,30 @@ test("buildEffectiveUserConfig 合并用户覆盖、分配远程目录、过滤�
   assert.equal(effective.codeExpiresAt, "2027-01-01T00:00:00.000Z");
 });
 
+test("toolHarness 默认开启，支持自定义下发并拦截非法阈值", () => {
+  const cleanedDefault = sanitize(baseConfig());
+  assert.deepEqual(cleanedDefault.toolHarness, {
+    onDemandTools: true,
+    onDemandThreshold: 8,
+    codeMode: true,
+  });
+  assert.deepEqual(validate(cleanedDefault), []);
+
+  const custom = baseConfig();
+  custom.toolHarness = { onDemandTools: true, onDemandThreshold: 0, codeMode: false };
+  const cleanedCustom = sanitize(custom);
+  assert.deepEqual(cleanedCustom.toolHarness, {
+    onDemandTools: true,
+    onDemandThreshold: 0,
+    codeMode: false,
+  });
+  assert.deepEqual(validate(cleanedCustom), []);
+
+  const invalid = baseConfig();
+  invalid.toolHarness = { onDemandTools: true, onDemandThreshold: -1, codeMode: true };
+  assert.ok(validate(invalid).some((error) => error.includes("onDemandThreshold")));
+});
+
 // 放在最后：会把全局失败预算打满
 test("全局预算耗尽后不再放行新的无效尝试", () => {
   // 把预算用光（前面的用例已经消耗了一部分，多刷几次确保见底）

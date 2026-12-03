@@ -1,0 +1,557 @@
+package me.rerere.rikkahub.ui.components.message.tools
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.util.fastForEach
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.longOrNull
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.common.http.jsonObjectOrNull
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.ComputerTerminal01
+import me.rerere.hugeicons.stroke.Search01
+import me.rerere.hugeicons.stroke.Tools
+import me.rerere.rikkahub.data.ai.tools.CALL_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.CODE_EXECUTE_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.SEARCH_TOOLS_NAME
+import me.rerere.rikkahub.ui.components.richtext.HighlightCodeBlock
+import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
+import me.rerere.rikkahub.ui.modifier.shimmer
+import me.rerere.rikkahub.utils.JsonInstant
+import me.rerere.rikkahub.utils.JsonInstantPretty
+import me.rerere.rikkahub.utils.jsonPrimitiveOrNull
+import me.rerere.ui.components.FormItem
+import me.rerere.ui.richtext.DiffAddedColor
+
+internal fun formatDisplayToolName(rawName: String): String {
+    if (!rawName.startsWith("mcp__")) return rawName
+    val rest = rawName.removePrefix("mcp__")
+    val sep = rest.indexOf("__")
+    return if (sep > 0) {
+        "${rest.substring(0, sep)} / ${rest.substring(sep + 2)}"
+    } else {
+        rawName
+    }
+}
+
+/**
+ * 按需加载工具检索（search_tools）渲染器
+ */
+object SearchToolsUI : ToolUIRenderer {
+    override val toolName: String = SEARCH_TOOLS_NAME
+
+    override fun icon(context: ToolUIContext): ImageVector = HugeIcons.Search01
+
+    @Composable
+    override fun title(context: ToolUIContext): String {
+        val query = context.arguments.getStringContent("query")?.trim()?.takeIf { it.isNotEmpty() }
+        if (query != null) return "查找工具: $query"
+        val names = (context.arguments.jsonObjectOrNull?.get("names") as? JsonArray)?.size ?: 0
+        if (names > 0) return "加载工具定义 ($names)"
+        return "查找可用工具"
+    }
+
+    private fun matchedTools(content: JsonElement?): List<JsonObject> =
+        (content?.jsonObjectOrNull?.get("tools") as? JsonArray)
+            ?.mapNotNull { it as? JsonObject }
+            .orEmpty()
+
+    override fun hasSummary(context: ToolUIContext): Boolean =
+        matchedTools(context.content).isNotEmpty()
+
+    @OptIn(ExperimentalLayoutApi::class)
+    @Composable
+    override fun Summary(context: ToolUIContext) {
+        val tools = remember(context.content) { matchedTools(context.content) }
+        if (tools.isEmpty()) return
+        val maxShow = 6
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            tools.take(maxShow).forEach { item ->
+                val name = item["name"]?.jsonPrimitiveOrNull?.contentOrNull ?: return@forEach
+                ToolTagChip(text = formatDisplayToolName(name))
+            }
+            if (tools.size > maxShow) {
+                ToolTagChip(text = "+${tools.size - maxShow}")
+            }
+        }
+    }
+
+    @Composable
+    override fun Preview(context: ToolUIContext, onDismissRequest: () -> Unit) {
+        val tools = remember(context.content) { matchedTools(context.content) }
+        if (tools.isEmpty()) {
+            DefaultToolPreview(context = context)
+            return
+        }
+        val totalDeferred = context.content?.jsonObjectOrNull?.get("totalDeferred")?.jsonPrimitiveOrNull?.intOrNull
+        Column(
+            modifier = Modifier
+                .fillMaxHeight(0.8f)
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = if (totalDeferred != null) {
+                    "命中 ${tools.size} 个工具（共 $totalDeferred 个延迟工具）"
+                } else {
+                    "命中 ${tools.size} 个工具"
+                },
+                style = MaterialTheme.typography.titleMedium,
+            )
+            tools.forEach { item ->
+                val name = item["name"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
+                val description = item["description"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
+                val requiresApproval = item["requiresApproval"]?.jsonPrimitiveOrNull?.booleanOrNull == true
+                val parameters = item["parameters"]
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = formatDisplayToolName(name),
+                                style = MaterialTheme.typography.titleSmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (requiresApproval) {
+                                ToolTagChip(text = "需审批")
+                            }
+                        }
+                        if (description.isNotBlank()) {
+                            Text(
+                                text = description,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (parameters != null) {
+                            HighlightCodeBlock(
+                                code = JsonInstantPretty.encodeToString(parameters),
+                                language = "json",
+                                style = TextStyle(fontSize = 10.sp, lineHeight = 13.sp),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 代理调用延迟工具（call_tool）渲染器
+ */
+object CallToolUI : ToolUIRenderer {
+    override val toolName: String = CALL_TOOL_NAME
+
+    override fun icon(context: ToolUIContext): ImageVector = HugeIcons.Tools
+
+    @Composable
+    override fun title(context: ToolUIContext): String {
+        val targetName = context.arguments.getStringContent("name")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: return "调用工具"
+        return formatDisplayToolName(targetName)
+    }
+
+    @Composable
+    override fun Preview(context: ToolUIContext, onDismissRequest: () -> Unit) {
+        val targetName = context.arguments.getStringContent("name").orEmpty()
+        val targetArgs = context.arguments.jsonObjectOrNull?.get("arguments") ?: JsonObject(emptyMap())
+        Column(
+            modifier = Modifier
+                .fillMaxHeight(0.8f)
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = formatDisplayToolName(targetName.ifBlank { CALL_TOOL_NAME }),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            FormItem(label = { Text("参数") }) {
+                HighlightCodeBlock(
+                    code = JsonInstantPretty.encodeToString(targetArgs),
+                    language = "json",
+                    style = TextStyle(fontSize = 10.sp, lineHeight = 13.sp),
+                )
+            }
+            if (context.tool.output.isNotEmpty()) {
+                FormItem(label = { Text("结果") }) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        context.tool.output.fastForEach { part ->
+                            when (part) {
+                                is UIMessagePart.Text -> HighlightCodeBlock(
+                                    code = runCatching {
+                                        JsonInstantPretty.encodeToString(JsonInstant.parseToJsonElement(part.text))
+                                    }.getOrElse { part.text },
+                                    language = "json",
+                                    style = TextStyle(fontSize = 10.sp, lineHeight = 13.sp),
+                                )
+
+                                is UIMessagePart.Image -> ZoomableAsyncImage(
+                                    model = part.url,
+                                    contentDescription = null,
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+
+                                else -> Unit
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 工作区代码模式（code_execute）渲染器：展示语言、代码、内部工具调用链与输出
+ */
+object CodeExecuteToolUI : ToolUIRenderer {
+    private const val SUMMARY_MAX_LINES = 6
+
+    override val toolName: String = CODE_EXECUTE_TOOL_NAME
+
+    override fun icon(context: ToolUIContext): ImageVector = HugeIcons.ComputerTerminal01
+
+    private fun descriptionOf(context: ToolUIContext): String? =
+        context.arguments.getStringContent("description")?.trim()?.takeIf { it.isNotEmpty() }
+
+    private fun languageOf(context: ToolUIContext): String =
+        context.arguments.getStringContent("language")?.trim()?.lowercase().let {
+            if (it == "javascript" || it == "js" || it == "node") "javascript" else "python"
+        }
+
+    private fun toolCallsOf(content: JsonElement?): List<JsonObject> =
+        (content?.jsonObjectOrNull?.get("toolCalls") as? JsonArray)
+            ?.mapNotNull { it as? JsonObject }
+            .orEmpty()
+
+    @Composable
+    override fun title(context: ToolUIContext): String {
+        val desc = descriptionOf(context)
+        if (desc != null) return desc
+        val langLabel = if (languageOf(context) == "javascript") "JavaScript" else "Python"
+        return "代码模式 ($langLabel)"
+    }
+
+    override fun hasSummary(context: ToolUIContext): Boolean =
+        context.content != null || !context.arguments.getStringContent("code").isNullOrBlank()
+
+    @OptIn(ExperimentalLayoutApi::class)
+    @Composable
+    override fun Summary(context: ToolUIContext) {
+        val content = context.content
+        val calls = remember(content) { toolCallsOf(content) }
+        val ok = content?.jsonObjectOrNull?.get("ok")?.jsonPrimitiveOrNull?.booleanOrNull
+        val timedOut = content?.jsonObjectOrNull?.get("timedOut")?.jsonPrimitiveOrNull?.booleanOrNull == true
+        val previewText = remember(content, context.arguments) {
+            if (content != null) {
+                val stdout = content.getStringContent("stdout")?.trim().orEmpty()
+                val error = content.getStringContent("error")?.trim().orEmpty()
+                val result = content.jsonObjectOrNull?.get("result")
+                    ?.takeIf { it !is JsonNull }
+                    ?.let { JsonInstant.encodeToString(it) }
+                    .orEmpty()
+                listOf(stdout, result, error).firstOrNull { it.isNotBlank() }.orEmpty()
+            } else {
+                context.arguments.getStringContent("code")?.trim().orEmpty()
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (content != null) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val statusText = when {
+                        timedOut -> "执行超时"
+                        ok == true -> "执行完成"
+                        else -> "执行失败"
+                    }
+                    val statusColor = when {
+                        ok == true -> DiffAddedColor
+                        else -> MaterialTheme.colorScheme.error
+                    }
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = statusColor,
+                    )
+                    if (calls.isNotEmpty()) {
+                        Text(
+                            text = "· 调用 ${calls.size} 次工具",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            if (calls.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    calls.take(6).forEach { call ->
+                        val name = call["name"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
+                        val callOk = call["ok"]?.jsonPrimitiveOrNull?.booleanOrNull ?: true
+                        val duration = call["durationMs"]?.jsonPrimitiveOrNull?.longOrNull
+                        val suffix = buildString {
+                            if (duration != null) append(" ${duration}ms")
+                            append(if (callOk) " ✓" else " ✕")
+                        }
+                        ToolTagChip(
+                            text = "${formatDisplayToolName(name)}$suffix",
+                            isError = !callOk,
+                        )
+                    }
+                    if (calls.size > 6) {
+                        ToolTagChip(text = "+${calls.size - 6}")
+                    }
+                }
+            }
+
+            if (previewText.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.small)
+                        .background(MaterialTheme.colorScheme.surfaceContainer)
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .shimmer(isLoading = context.loading),
+                ) {
+                    Text(
+                        text = previewText.lineSequence().take(SUMMARY_MAX_LINES).joinToString("\n"),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                        fontSize = 11.sp,
+                        lineHeight = 14.sp,
+                        maxLines = SUMMARY_MAX_LINES,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+    }
+
+    @Composable
+    override fun Preview(context: ToolUIContext, onDismissRequest: () -> Unit) {
+        val code = context.arguments.getStringContent("code").orEmpty()
+        val language = languageOf(context)
+        val content = context.content
+        val calls = remember(content) { toolCallsOf(content) }
+        val stdout = content?.getStringContent("stdout").orEmpty()
+        val stderr = content?.getStringContent("stderr").orEmpty()
+        val error = content?.getStringContent("error").orEmpty()
+        val result = content?.jsonObjectOrNull?.get("result")?.takeIf { it !is JsonNull }
+        val ok = content?.jsonObjectOrNull?.get("ok")?.jsonPrimitiveOrNull?.booleanOrNull
+
+        Column(
+            modifier = Modifier
+                .fillMaxHeight(0.85f)
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = descriptionOf(context) ?: "代码模式 (${if (language == "javascript") "JavaScript" else "Python"})",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f),
+                )
+                if (ok != null) {
+                    Text(
+                        text = if (ok) "成功" else "失败",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (ok) DiffAddedColor else MaterialTheme.colorScheme.error,
+                    )
+                }
+            }
+
+            if (code.isNotBlank()) {
+                HighlightCodeBlock(
+                    code = code,
+                    language = language,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            if (calls.isNotEmpty()) {
+                Text(
+                    text = "内部工具调用 (${calls.size})",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    calls.forEach { call ->
+                        val name = call["name"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
+                        val duration = call["durationMs"]?.jsonPrimitiveOrNull?.longOrNull ?: 0L
+                        val callOk = call["ok"]?.jsonPrimitiveOrNull?.booleanOrNull ?: true
+                        val callError = call["error"]?.jsonPrimitiveOrNull?.contentOrNull
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = formatDisplayToolName(name),
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = "${duration}ms " + if (callOk) "✓" else "✕",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (callOk) DiffAddedColor else MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                                if (!callError.isNullOrBlank()) {
+                                    Text(
+                                        text = callError,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (result != null) {
+                Text(text = "返回值", style = MaterialTheme.typography.labelMedium)
+                HighlightCodeBlock(
+                    code = JsonInstantPretty.encodeToString(result),
+                    language = "json",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            if (stdout.isNotBlank()) {
+                Text(text = "stdout", style = MaterialTheme.typography.labelMedium)
+                HighlightCodeBlock(
+                    code = stdout,
+                    language = "plaintext",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            if (stderr.isNotBlank()) {
+                Text(
+                    text = "stderr",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                HighlightCodeBlock(
+                    code = stderr,
+                    language = "plaintext",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            if (error.isNotBlank()) {
+                Text(
+                    text = "error",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                HighlightCodeBlock(
+                    code = error,
+                    language = "plaintext",
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            context.tool.output.filterIsInstance<UIMessagePart.Image>().fastForEach { img ->
+                ZoomableAsyncImage(
+                    model = img.url,
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolTagChip(
+    text: String,
+    isError: Boolean = false,
+) {
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = if (isError) {
+            MaterialTheme.colorScheme.errorContainer
+        } else {
+            MaterialTheme.colorScheme.secondaryContainer
+        },
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+            color = if (isError) {
+                MaterialTheme.colorScheme.onErrorContainer
+            } else {
+                MaterialTheme.colorScheme.onSecondaryContainer
+            },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+        )
+    }
+}

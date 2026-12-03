@@ -39,6 +39,20 @@ class ProotShellRunner(
         }
     }
 
+    override fun startProcess(context: WorkspaceShellContext): WorkspaceProcess {
+        unavailableReason(context)?.let { error(it) }
+        val pidFile = File(context.linuxDir, "${EXEC_DIR.trimStart('/')}/${UUID.randomUUID()}.pid")
+        pidFile.parentFile?.mkdirs()
+        val process = processBuilder(context, buildCommand(context, TRACKED_SCRIPT, "$EXEC_DIR/${pidFile.name}"))
+            .redirectErrorStream(false)
+            .start()
+        return LocalJvmWorkspaceProcess(
+            process = process,
+            onTerminate = { terminateProot(this, pidFile) },
+            onClose = { pidFile.delete() },
+        )
+    }
+
     override fun startBackground(context: WorkspaceShellContext, id: String): WorkspaceBackgroundCommand {
         unavailableReason(context)?.let { error(it) }
         // 日志放在 Rootfs 的 /tmp 下, 模型可以用 shell 直接 tail/grep; 应用启动时随 /tmp 一起清理

@@ -246,6 +246,16 @@ class WorkspaceManager(
         shellContext(root, command, cwd, timeoutMillis, stdin, shellCompatibilityMode, extraMounts)
     )
 
+    fun startProcess(
+        root: String,
+        command: String,
+        cwd: String = "",
+        shellCompatibilityMode: Boolean = false,
+        extraMounts: List<WorkspaceBindMount> = emptyList(),
+    ): WorkspaceProcess = shellRunner.startProcess(
+        shellContext(root, command, cwd, 0, null, shellCompatibilityMode, extraMounts)
+    )
+
     fun startBackgroundCommand(
         root: String,
         command: String,

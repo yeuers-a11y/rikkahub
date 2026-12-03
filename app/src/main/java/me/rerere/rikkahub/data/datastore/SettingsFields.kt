@@ -222,6 +222,9 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
             REMOTE_CONFIG_CODE_EXPIRES_AT,
             Settings::remoteConfigCodeExpiresAt
         ) { copy(remoteConfigCodeExpiresAt = it) },
+
+        // 工具调度策略
+        json(TOOL_HARNESS_CONFIG, Settings::toolHarnessConfig) { copy(toolHarnessConfig = it) },
     )
 }
 

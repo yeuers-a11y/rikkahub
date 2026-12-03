@@ -11,6 +11,7 @@ import me.rerere.rikkahub.data.ai.mcp.McpCommonOptions
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANTS
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.ToolHarnessConfig
 import me.rerere.rikkahub.data.model.Assistant
 import kotlin.uuid.Uuid
 
@@ -147,6 +148,13 @@ object RemoteConfigMerger {
                 fastModelId = resolveModel(config.defaults.fastModel) ?: settings.fastModelId,
                 translateModeId = resolveModel(config.defaults.translateModel) ?: settings.translateModeId,
                 ocrModelId = resolveModel(config.defaults.ocrModel) ?: settings.ocrModelId,
+                toolHarnessConfig = config.toolHarness?.let {
+                    ToolHarnessConfig(
+                        onDemandTools = it.onDemandTools,
+                        onDemandThreshold = it.onDemandThreshold.coerceAtLeast(0),
+                        codeMode = it.codeMode,
+                    )
+                } ?: settings.toolHarnessConfig,
             ),
             managedKeys = managedKeys,
             addedProviders = addedProviders,

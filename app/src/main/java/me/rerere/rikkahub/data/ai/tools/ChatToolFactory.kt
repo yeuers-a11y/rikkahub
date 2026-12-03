@@ -10,6 +10,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -18,6 +19,7 @@ import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.data.repository.memoryId
 import me.rerere.rikkahub.data.skills.SkillManager
 import me.rerere.rikkahub.service.BackgroundShellManager
+import me.rerere.workspace.WorkspaceLayout
 import me.rerere.workspace.WorkspaceShellStatus
 import java.io.File
 import kotlin.uuid.Uuid
@@ -54,9 +56,20 @@ class ChatToolFactory(
         conversationId: Uuid,
         workspaceCwd: String? = null,
     ): List<Tool> {
-        val workspaceTools =
-            createWorkspaceToolsIfReady(assistant.workspaceId?.toString(), workspaceCwd, conversationId)
-        val tools = buildList {
+        val readyWorkspace = resolveReadyWorkspace(assistant.workspaceId?.toString())
+        val workspaceTools = if (readyWorkspace != null) {
+            createWorkspaceTools(
+                workspaceId = readyWorkspace.entity.id,
+                workspaceRepository = workspaceRepository,
+                cwd = workspaceCwd,
+                conversationId = conversationId,
+                backgroundShellManager = backgroundShellManager,
+            )
+        } else {
+            emptyList()
+        }
+
+        val baseTools = buildList {
             if (assistant.enableMemory) {
                 addAll(buildMemoryTools(memoryRepository, assistant.memoryId))
             }
@@ -76,31 +89,83 @@ class ChatToolFactory(
                     )
                 )
             }
+        }
 
-            val mcpTools = mcpManager.getAllAvailableTools(assistant)
-            val invalidNames = mcpTools
-                .map { it.second }
-                .distinct()
-                .filter { name -> name.isEmpty() || !name.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' } }
-            if (invalidNames.isNotEmpty()) {
-                throw InvalidMcpServerNamesException(invalidNames)
+        val mcpTools = mcpManager.getAllAvailableTools(assistant)
+        val invalidNames = mcpTools
+            .map { it.second }
+            .distinct()
+            .filter { name -> name.isEmpty() || !name.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' } }
+        if (invalidNames.isNotEmpty()) {
+            throw InvalidMcpServerNamesException(invalidNames)
+        }
+
+        val harness = settings.toolHarnessConfig
+        val shouldDeferMcp = shouldUseOnDemandMcp(
+            enabled = harness.onDemandTools,
+            threshold = harness.onDemandThreshold,
+            mcpToolCount = mcpTools.size,
+        )
+        val shouldEnableCodeMode = harness.codeMode && readyWorkspace != null && workspaceTools.isNotEmpty()
+
+        val mcpCatalogEntries = mcpTools.map { (serverId, serverName, tool) ->
+            CatalogToolEntry(
+                tool = Tool(
+                    name = "mcp__${serverName}__${tool.name}",
+                    description = tool.description ?: "",
+                    parameters = { tool.inputSchema },
+                    needsApproval = { tool.needsApproval },
+                    execute = { mcpManager.callTool(serverId, tool.name, it.jsonObject) },
+                ),
+                server = serverName,
+                shortName = tool.name,
+                deferred = shouldDeferMcp,
+            )
+        }
+
+        val tools = buildList {
+            addAll(baseTools)
+
+            if (shouldDeferMcp) {
+                // 延迟加载模式：MCP 工具不直接进入顶层 tools 数组，改由固定元工具 search_tools / call_tool 代理以保持 Prompt Cache
+                val catalog = mcpCatalogEntries + baseTools
+                    .filter(::isCallableInCodeMode)
+                    .map { tool ->
+                        CatalogToolEntry(
+                            tool = tool,
+                            server = null,
+                            shortName = tool.name,
+                            deferred = false,
+                        )
+                    }
+                addAll(createOnDemandTools(catalog = catalog, codeModeEnabled = shouldEnableCodeMode))
+            } else {
+                addAll(mcpCatalogEntries.map { it.tool })
             }
-            mcpTools.forEach { (serverId, serverName, tool) ->
+
+            if (shouldEnableCodeMode) {
+                val callableTools = (mcpCatalogEntries.map { it.tool } + baseTools)
+                    .filter(::isCallableInCodeMode)
+                    .associateBy { it.name }
+                val approvalOverrides = readyWorkspace.entity.toolApprovalOverrides()
+                val defaultCwd = workspaceCwd?.let(readyWorkspace.layout::relativeToWorkspace)
                 add(
-                    Tool(
-                        name = "mcp__${serverName}__${tool.name}",
-                        description = tool.description ?: "",
-                        parameters = { tool.inputSchema },
-                        needsApproval = { tool.needsApproval },
-                        execute = { mcpManager.callTool(serverId, tool.name, it.jsonObject) },
+                    createCodeModeTool(
+                        workspaceId = readyWorkspace.entity.id,
+                        layout = readyWorkspace.layout,
+                        defaultCwd = defaultCwd,
+                        needsShellApproval = { resolveWorkspaceToolApproval("workspace_shell", approvalOverrides) },
+                        workspaceRepository = workspaceRepository,
+                        callableTools = callableTools,
                     )
                 )
             }
         }
+
         // 过长的输出存成文件让模型用 shell 按需读取；没有 shell 时模型读不到文件，只能原样返回。
         // 文件放在本机, 只有本地 Rootfs 挂载了 /tool_outputs, 远程工作区同样读不到
         val canReadToolOutputs = workspaceTools.isNotEmpty() &&
-            assistant.workspaceId?.let { workspaceRepository.getById(it.toString()) }?.capabilities()?.rootfs == true
+            readyWorkspace?.entity?.capabilities()?.rootfs == true
         return if (canReadToolOutputs) tools.map(::withOutputTruncation) else tools
     }
 
@@ -135,20 +200,28 @@ class ChatToolFactory(
         ) + output.filter { it !is UIMessagePart.Text }
     }
 
-    private suspend fun createWorkspaceToolsIfReady(
-        workspaceId: String?,
-        cwd: String?,
-        conversationId: Uuid,
-    ): List<Tool> {
-        if (workspaceId.isNullOrBlank()) return emptyList()
-        val workspace = workspaceRepository.getById(workspaceId) ?: return emptyList()
+    private data class ReadyWorkspace(
+        val entity: WorkspaceEntity,
+        val layout: WorkspaceLayout,
+    )
+
+    private suspend fun resolveReadyWorkspace(workspaceId: String?): ReadyWorkspace? {
+        if (workspaceId.isNullOrBlank()) return null
+        val workspace = workspaceRepository.getById(workspaceId) ?: return null
         if (workspace.shellStatus != WorkspaceShellStatus.READY.name) {
             Log.d(
                 TAG,
-                "createWorkspaceToolsIfReady: skip workspace tools, workspace=$workspaceId, status=${workspace.shellStatus}"
+                "resolveReadyWorkspace: skip workspace tools, workspace=$workspaceId, status=${workspace.shellStatus}"
             )
-            return emptyList()
+            return null
         }
-        return createWorkspaceTools(workspaceId, workspaceRepository, cwd, conversationId, backgroundShellManager)
+        val layout = workspaceRepository.layout(workspaceId) ?: return null
+        return ReadyWorkspace(entity = workspace, layout = layout)
     }
 }
+
+internal fun shouldUseOnDemandMcp(
+    enabled: Boolean,
+    threshold: Int,
+    mcpToolCount: Int,
+): Boolean = enabled && mcpToolCount > 0 && mcpToolCount >= threshold.coerceAtLeast(0)

@@ -82,6 +82,11 @@ const REVOKED_CODES_PATH = path.join(path.dirname(USERS_PATH), "revoked-codes.js
 const MAX_REVOKED_CODES = 500;
 
 const SCHEMA_VERSION = 1;
+const DEFAULT_TOOL_HARNESS = {
+  onDemandTools: true,
+  onDemandThreshold: 8,
+  codeMode: true,
+};
 const PROVIDER_TYPES = ["openai", "google", "claude"];
 const MCP_TYPES = ["sse", "streamable_http"];
 /** 工作区类型：目前只有 SSH 远程工作区 */
@@ -331,6 +336,7 @@ function emptyConfig() {
     mcpServers: [],
     workspaces: [],
     skills: [],
+    toolHarness: { ...DEFAULT_TOOL_HARNESS },
   };
 }
 
@@ -671,6 +677,7 @@ function sanitize(config) {
       ...pick(skill, ["name", "locked", "enabled", "sha256", "size", "downloadPath"]),
     })),
     defaults: sanitizeDefaults(config.defaults),
+    toolHarness: sanitizeToolHarness(config.toolHarness),
   };
 }
 
@@ -741,6 +748,21 @@ function sanitizeDefaults(defaults) {
     }
   }
   return result;
+}
+
+function sanitizeToolHarness(raw) {
+  if (!raw || typeof raw !== "object") {
+    return { ...DEFAULT_TOOL_HARNESS };
+  }
+  return {
+    onDemandTools:
+      raw.onDemandTools === undefined ? DEFAULT_TOOL_HARNESS.onDemandTools : Boolean(raw.onDemandTools),
+    onDemandThreshold:
+      raw.onDemandThreshold === undefined || raw.onDemandThreshold === null
+        ? DEFAULT_TOOL_HARNESS.onDemandThreshold
+        : raw.onDemandThreshold,
+    codeMode: raw.codeMode === undefined ? DEFAULT_TOOL_HARNESS.codeMode : Boolean(raw.codeMode),
+  };
 }
 
 /**
@@ -923,6 +945,23 @@ function validate(config) {
     else seenSkillNames.add(skill.name);
     if (skill?.downloadPath && (typeof skill.downloadPath !== "string" || skill.downloadPath.includes(".."))) {
       errors.push(`${at}.downloadPath 无效`);
+    }
+  }
+
+  if (config.toolHarness !== undefined) {
+    const th = config.toolHarness;
+    if (!th || typeof th !== "object") {
+      errors.push("toolHarness 必须是对象");
+    } else {
+      if (typeof th.onDemandTools !== "boolean") {
+        errors.push("toolHarness.onDemandTools 必须是布尔值");
+      }
+      if (!Number.isInteger(th.onDemandThreshold) || th.onDemandThreshold < 0) {
+        errors.push("toolHarness.onDemandThreshold 必须是非负整数");
+      }
+      if (typeof th.codeMode !== "boolean") {
+        errors.push("toolHarness.codeMode 必须是布尔值");
+      }
     }
   }
 

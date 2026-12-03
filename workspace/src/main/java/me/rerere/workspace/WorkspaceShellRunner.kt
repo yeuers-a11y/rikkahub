@@ -8,6 +8,10 @@ import java.util.concurrent.TimeUnit
 interface WorkspaceShellRunner {
     fun execute(context: WorkspaceShellContext): WorkspaceCommandResult
 
+    /** 启动可双向读写的流式进程; [WorkspaceShellContext.timeoutMillis] 与 [WorkspaceShellContext.stdin] 不生效 */
+    fun startProcess(context: WorkspaceShellContext): WorkspaceProcess =
+        throw UnsupportedOperationException("Streaming process is not supported by this shell")
+
     /** 在后台启动命令并立即返回, [id] 用来命名日志文件; [WorkspaceShellContext.timeoutMillis] 不起作用 */
     fun startBackground(context: WorkspaceShellContext, id: String): WorkspaceBackgroundCommand =
         throw UnsupportedOperationException("Background commands are not supported by this shell")
@@ -55,8 +59,45 @@ class HostShellRunner : WorkspaceShellRunner {
         return process.readResult(context.timeoutMillis, context.stdin)
     }
 
+    override fun startProcess(context: WorkspaceShellContext): WorkspaceProcess {
+        val process = ProcessBuilder(defaultShell(), "-c", context.command)
+            .directory(context.workingDir)
+            .redirectErrorStream(false)
+            .start()
+        return LocalJvmWorkspaceProcess(process)
+    }
+
     private fun defaultShell(): String =
         if (File("/system/bin/sh").exists()) "/system/bin/sh" else "/bin/sh"
+}
+
+internal class LocalJvmWorkspaceProcess(
+    private val process: Process,
+    private val onTerminate: Process.() -> Unit = { destroyForcibly() },
+    private val onClose: () -> Unit = {},
+) : WorkspaceProcess {
+    override val stdin: java.io.OutputStream get() = process.outputStream
+    override val stdout: InputStream get() = process.inputStream
+    override val stderr: InputStream get() = process.errorStream
+
+    override fun waitFor(timeoutMillis: Long): Int? {
+        val finished = process.waitFor(timeoutMillis.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+        return if (finished) process.exitValue() else null
+    }
+
+    override fun terminate() {
+        runCatching { process.onTerminate() }
+    }
+
+    override fun close() {
+        if (process.isAlive) {
+            terminate()
+        }
+        runCatching { stdin.close() }
+        runCatching { stdout.close() }
+        runCatching { stderr.close() }
+        runCatching { onClose() }
+    }
 }
 
 // 单个流保留的最大字符数, 防止命令疯狂输出导致 OOM 或撑爆 LLM 上下文

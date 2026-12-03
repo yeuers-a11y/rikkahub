@@ -36,7 +36,7 @@
       desc: "统一维护模型接口、密钥与模型能力标记",
       action: { id: "add-provider", label: "添加提供商", icon: "plus" },
     },
-    defaults: { title: "默认模型", desc: "分配客户端各默认场景槽位使用的模型" },
+    defaults: { title: "默认模型与工具调度", desc: "分配客户端默认模型槽位及工具按需加载、代码模式策略" },
     mcp: {
       title: "MCP 服务",
       desc: "统一接入 MCP 服务端并精细控制可用工具白名单",
@@ -124,6 +124,7 @@
       workspaces: [],
       skills: [],
       defaults: {},
+      toolHarness: { onDemandTools: true, onDemandThreshold: 8, codeMode: true },
     },
     users: [],
     revokedCodes: [],
@@ -376,6 +377,12 @@
     };
     check("providers", "providers");
     check("defaults", "defaults");
+    if (
+      !modules.includes("defaults") &&
+      stableStringify(state.config.toolHarness ?? null) !== stableStringify(state.baselineConfig.toolHarness ?? null)
+    ) {
+      modules.push("defaults");
+    }
     check("mcpServers", "mcp");
     check("skills", "skills");
     check("workspaces", "workspaces");
@@ -900,7 +907,44 @@
         </div>`;
       })
       .join("");
-    return `<div class="grid-2">${cards}</div>`;
+    const th = {
+      onDemandTools: true,
+      onDemandThreshold: 8,
+      codeMode: true,
+      ...(state.config.toolHarness ?? {}),
+    };
+    const harnessCard = `<div class="panel" style="margin-top:16px">
+      <div class="panel-head">
+        <div class="panel-title">${icon("wrench")} 工具调度策略（Agent Harness）</div>
+        <span class="badge ${th.onDemandTools || th.codeMode ? "ok" : "muted"}">全局下发</span>
+      </div>
+      <div class="panel-body">
+        <p style="margin:0 0 14px;font-size:12.5px;color:var(--muted)">控制客户端的按需加载工具与工作区代码模式；客户端不暴露独立配置页，由此处统一下发管理。</p>
+        <div class="grid-2">
+          <div class="field">
+            <label class="toggle" style="margin-bottom:8px">
+              <input type="checkbox" data-path="toolHarness.onDemandTools"${th.onDemandTools ? " checked" : ""} />
+              <span>启用按需加载 MCP 工具</span>
+            </label>
+            <p style="margin:0 0 10px;font-size:12px;color:var(--muted)">可用 MCP 工具数达到阈值时，改由固定元工具 <code>search_tools</code> / <code>call_tool</code> 按需检索 Schema 并调用，全程不改 <code>tools</code> 列表以保持 Prompt Cache。</p>
+            ${
+              th.onDemandTools
+                ? `<div class="field-label"><span>触发阈值（MCP 工具数）</span><span style="font-size:11.5px;color:var(--muted)">0 表示只要有 MCP 工具即启用</span></div>
+                   <input type="number" min="0" step="1" data-path="toolHarness.onDemandThreshold" value="${esc(th.onDemandThreshold)}" />`
+                : ""
+            }
+          </div>
+          <div class="field">
+            <label class="toggle" style="margin-bottom:8px">
+              <input type="checkbox" data-path="toolHarness.codeMode"${th.codeMode ? " checked" : ""} />
+              <span>启用工作区代码模式（code_execute）</span>
+            </label>
+            <p style="margin:0;font-size:12px;color:var(--muted)">助手绑定就绪的工作区（本地 PRoot 或远程 SSH）时注入 <code>code_execute</code>，允许模型在工作区内运行 Python / Node.js 脚本批量编排 MCP 与非交互内置工具，将中间数据消化在沙箱内。</p>
+          </div>
+        </div>
+      </div>
+    </div>`;
+    return `<div class="grid-2">${cards}</div>${harnessCard}`;
   }
 
   function renderMcp() {
@@ -2373,6 +2417,12 @@
 
     state.config = cfgRes.data;
     if (!state.config.defaults) state.config.defaults = {};
+    state.config.toolHarness = {
+      onDemandTools: true,
+      onDemandThreshold: 8,
+      codeMode: true,
+      ...(state.config.toolHarness ?? {}),
+    };
     if (!Array.isArray(state.config.workspaces)) state.config.workspaces = [];
     if (!Array.isArray(state.config.skills)) state.config.skills = [];
 

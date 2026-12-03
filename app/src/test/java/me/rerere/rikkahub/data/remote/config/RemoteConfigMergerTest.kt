@@ -10,6 +10,7 @@ import me.rerere.rikkahub.data.ai.mcp.McpTool
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -425,5 +426,35 @@ class RemoteConfigMergerTest {
             mapOf("tool_keep" to true, "tool_drop" to true),
             restored.commonOptions.tools.associate { it.name to it.enable },
         )
+    }
+
+    @Test
+    fun `toolHarness 配置默认开启，下发后按服务端值覆盖，缺省时保留本地设置`() {
+        val defaults = Settings()
+        assertTrue(defaults.toolHarnessConfig.onDemandTools)
+        assertEquals(8, defaults.toolHarnessConfig.onDemandThreshold)
+        assertTrue(defaults.toolHarnessConfig.codeMode)
+
+        val updated = RemoteConfigMerger.merge(
+            settings = defaults,
+            config = RemoteConfig(
+                version = 2,
+                toolHarness = RemoteToolHarness(
+                    onDemandTools = false,
+                    onDemandThreshold = -3,
+                    codeMode = true,
+                ),
+            ),
+        )
+        assertFalse(updated.settings.toolHarnessConfig.onDemandTools)
+        assertEquals(0, updated.settings.toolHarnessConfig.onDemandThreshold)
+        assertTrue(updated.settings.toolHarnessConfig.codeMode)
+
+        // 老后台未返回 toolHarness 字段时保留现有设置
+        val kept = RemoteConfigMerger.merge(
+            settings = updated.settings,
+            config = RemoteConfig(version = 3, toolHarness = null),
+        )
+        assertEquals(updated.settings.toolHarnessConfig, kept.settings.toolHarnessConfig)
     }
 }

@@ -106,12 +106,24 @@ data class Settings(
     val remoteConfigManagedSkills: Map<String, String> = emptyMap(),
     // 用户识别码的到期时间（毫秒），0 表示还不知道。过期后要联系管理员续期
     val remoteConfigCodeExpiresAt: Long = 0L,
+    // 工具调度策略（按需加载工具 & 工作区代码模式），默认开启，可由远程配置后台覆盖
+    val toolHarnessConfig: ToolHarnessConfig = ToolHarnessConfig(),
 ) {
     companion object {
         // 构造一个用于初始化的settings, 但它不能用于保存，防止使用初始值存储
         fun dummy() = Settings(init = true)
     }
 }
+
+@Serializable
+data class ToolHarnessConfig(
+    /** 开启后，当可用 MCP 工具数 >= [onDemandThreshold] 时通过 search_tools / call_tool 按需加载，保持 Prompt Cache */
+    val onDemandTools: Boolean = true,
+    /** 触发按需加载的 MCP 工具数阈值；0 表示只要有 MCP 工具即启用 */
+    val onDemandThreshold: Int = 8,
+    /** 开启后，当助手绑定就绪的工作区时注入 code_execute 工具，用 Python/Node.js 编排 MCP 与内置工具 */
+    val codeMode: Boolean = true,
+)
 
 @Serializable
 data class NetworkSetting(

@@ -16,6 +16,7 @@ import com.jcraft.jsch.UserInfo
 import me.rerere.workspace.StreamCollector
 import me.rerere.workspace.StreamWriter
 import me.rerere.workspace.WorkspaceCommandResult
+import me.rerere.workspace.WorkspaceProcess
 import java.io.Closeable
 import java.io.IOException
 import java.io.InputStream
@@ -31,6 +32,7 @@ import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 
 /**
@@ -159,6 +161,48 @@ internal class SshConnection private constructor(
         // 连接失败时 JSch 自己会清理; 被取消时后台可能还在打开, 不能提前断开, 交给 connectExec 的放弃处理
         channel.connectExec()
         return SshShell(channel, input, output, this, onClose)
+    }
+
+    /** 在无 PTY 的 exec channel 里启动流式进程（支持双向 stdin/stdout/stderr），关闭时释放连接租约 */
+    fun startProcess(command: String, onClose: () -> Unit): WorkspaceProcess {
+        val channel = openChannel { session.openChannel("exec") as ChannelExec }
+        channel.setCommand(command)
+        // 流必须在 connect 之前取, 否则开头的输出会丢
+        val stdoutStream = channel.inputStream
+        val stderrStream = channel.extInputStream
+        val stdinStream = channel.outputStream
+        channel.connectExec()
+        val closed = AtomicBoolean(false)
+        return object : WorkspaceProcess {
+            override val stdin: OutputStream = stdinStream
+            override val stdout: InputStream = stdoutStream
+            override val stderr: InputStream = stderrStream
+
+            override fun waitFor(timeoutMillis: Long): Int? {
+                val deadline = System.nanoTime() + timeoutMillis.coerceAtLeast(0L) * 1_000_000L
+                while (!channel.isClosed && System.nanoTime() < deadline) {
+                    Thread.sleep(EXEC_POLL_INTERVAL_MS)
+                }
+                return if (channel.isClosed) channel.exitStatus else null
+            }
+
+            override fun terminate() {
+                channel.kill()
+            }
+
+            override fun close() {
+                if (!closed.compareAndSet(false, true)) return
+                if (!channel.isClosed) {
+                    channel.kill()
+                } else {
+                    runCatching { channel.disconnect() }
+                }
+                runCatching { stdinStream.close() }
+                runCatching { stdoutStream.close() }
+                runCatching { stderrStream.close() }
+                onClose()
+            }
+        }
     }
 
     // 不等 SFTP 锁: 断开 session 会关闭所有 channel, 卡住的 SFTP 操作随之失败并释放锁

@@ -36,8 +36,18 @@ data class RemoteConfig(
     val skills: List<RemoteSkill> = emptyList(),
     // 设置页「默认模型和提示词」里那几个槽位默认用哪个模型
     val defaults: RemoteDefaults = RemoteDefaults(),
+    // 工具调度策略（按需加载工具 & 工作区代码模式），老后台不返回时为 null，客户端保留现有配置
+    val toolHarness: RemoteToolHarness? = null,
     // 用户识别码的到期时间（ISO-8601）。老后台不返回这个字段，就是 null
     val codeExpiresAt: String? = null,
+)
+
+/** 后台下发的工具调度策略 */
+@Serializable
+data class RemoteToolHarness(
+    val onDemandTools: Boolean = true,
+    val onDemandThreshold: Int = 8,
+    val codeMode: Boolean = true,
 )
 
 /**

@@ -8,6 +8,7 @@ import me.rerere.workspace.WorkspaceCommandResult
 import me.rerere.workspace.WorkspaceConfig
 import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.workspace.WorkspaceLayout
+import me.rerere.workspace.WorkspaceProcess
 import me.rerere.workspace.WorkspaceStorageArea
 import me.rerere.workspace.shellQuote
 import java.io.ByteArrayInputStream
@@ -189,24 +190,34 @@ class SshWorkspaceBackend(
         val workingDir = normalizeAbsolute(layout.absolutePath(WorkspaceStorageArea.FILES, cwd))
         return pool.use(id, config, retry = false) { connection ->
             connection.ensureDir(workspaceDir)
-            // 远程登录 shell 不一定是 POSIX shell, 统一交给探测到的 shell 执行;
-            // 命令通过位置参数传入, eval "$2" 对命令文本只求值一次
-            val remoteCommand = listOf(
-                "env",
-                "CI=true",
-                "NO_COLOR=1",
-                "PAGER=cat",
-                connection.shell,
-                "-l",
-                "-c",
-                "cd -- \"\$1\" && eval \"\$2\"",
-                "rikkahub",
-                workingDir,
-                command,
-            ).joinToString(" ") { it.shellQuote() }
-            connection.exec(remoteCommand, timeoutMillis, stdin)
+            connection.exec(buildRemoteExecCommand(connection.shell, workingDir, command), timeoutMillis, stdin)
         }
     }
+
+    override fun startProcess(command: String, cwd: String): WorkspaceProcess {
+        val workingDir = normalizeAbsolute(layout.absolutePath(WorkspaceStorageArea.FILES, cwd))
+        return pool.openManaged(id, config) { connection, onClose ->
+            connection.ensureDir(workspaceDir)
+            connection.startProcess(buildRemoteExecCommand(connection.shell, workingDir, command), onClose)
+        }
+    }
+
+    // 远程登录 shell 不一定是 POSIX shell, 统一交给探测到的 shell 执行;
+    // 命令通过位置参数传入, eval "$2" 对命令文本只求值一次
+    private fun buildRemoteExecCommand(shell: String, workingDir: String, command: String): String =
+        listOf(
+            "env",
+            "CI=true",
+            "NO_COLOR=1",
+            "PAGER=cat",
+            shell,
+            "-l",
+            "-c",
+            "cd -- \"\$1\" && eval \"\$2\"",
+            "rikkahub",
+            workingDir,
+            command,
+        ).joinToString(" ") { it.shellQuote() }
 
     /** 打开交互式终端: 在工作目录下启动用户的登录 shell */
     fun openShell(columns: Int, rows: Int): SshShell =

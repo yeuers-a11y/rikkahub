@@ -192,6 +192,7 @@ private val SAMPLE = Settings(
     remoteConfigManagedKeys = setOf("gateway"),
     remoteConfigManagedSkills = mapOf("skill" to "1.0.0"),
     remoteConfigCodeExpiresAt = 1800000000000L,
+    toolHarnessConfig = ToolHarnessConfig(onDemandTools = false, onDemandThreshold = 3, codeMode = false),
 )
 
 private val STORED_KEYS = setOf(
@@ -255,4 +256,5 @@ private val STORED_KEYS = setOf(
     "remote_config_managed_keys",
     "remote_config_managed_skills",
     "remote_config_code_expires_at",
+    "tool_harness_config",
 )
