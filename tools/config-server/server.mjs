@@ -82,6 +82,7 @@ const REVOKED_CODES_PATH = path.join(path.dirname(USERS_PATH), "revoked-codes.js
 const MAX_REVOKED_CODES = 500;
 
 const SCHEMA_VERSION = 1;
+const MAX_ON_DEMAND_THRESHOLD = 10000;
 const DEFAULT_TOOL_HARNESS = {
   onDemandTools: true,
   onDemandThreshold: 8,
@@ -751,17 +752,17 @@ function sanitizeDefaults(defaults) {
 }
 
 function sanitizeToolHarness(raw) {
-  if (!raw || typeof raw !== "object") {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return { ...DEFAULT_TOOL_HARNESS };
   }
+  // 不把字符串 "false" 等非布尔值强转为 Boolean，保留原值交由 validate 拦截
   return {
-    onDemandTools:
-      raw.onDemandTools === undefined ? DEFAULT_TOOL_HARNESS.onDemandTools : Boolean(raw.onDemandTools),
+    onDemandTools: raw.onDemandTools === undefined ? DEFAULT_TOOL_HARNESS.onDemandTools : raw.onDemandTools,
     onDemandThreshold:
       raw.onDemandThreshold === undefined || raw.onDemandThreshold === null
         ? DEFAULT_TOOL_HARNESS.onDemandThreshold
         : raw.onDemandThreshold,
-    codeMode: raw.codeMode === undefined ? DEFAULT_TOOL_HARNESS.codeMode : Boolean(raw.codeMode),
+    codeMode: raw.codeMode === undefined ? DEFAULT_TOOL_HARNESS.codeMode : raw.codeMode,
   };
 }
 
@@ -950,14 +951,18 @@ function validate(config) {
 
   if (config.toolHarness !== undefined) {
     const th = config.toolHarness;
-    if (!th || typeof th !== "object") {
+    if (!th || typeof th !== "object" || Array.isArray(th)) {
       errors.push("toolHarness 必须是对象");
     } else {
       if (typeof th.onDemandTools !== "boolean") {
         errors.push("toolHarness.onDemandTools 必须是布尔值");
       }
-      if (!Number.isInteger(th.onDemandThreshold) || th.onDemandThreshold < 0) {
-        errors.push("toolHarness.onDemandThreshold 必须是非负整数");
+      if (
+        !Number.isInteger(th.onDemandThreshold) ||
+        th.onDemandThreshold < 0 ||
+        th.onDemandThreshold > MAX_ON_DEMAND_THRESHOLD
+      ) {
+        errors.push(`toolHarness.onDemandThreshold 必须是 0-${MAX_ON_DEMAND_THRESHOLD} 的整数`);
       }
       if (typeof th.codeMode !== "boolean") {
         errors.push("toolHarness.codeMode 必须是布尔值");

@@ -930,7 +930,7 @@
             ${
               th.onDemandTools
                 ? `<div class="field-label"><span>触发阈值（MCP 工具数）</span><span style="font-size:11.5px;color:var(--muted)">0 表示只要有 MCP 工具即启用</span></div>
-                   <input type="number" min="0" step="1" data-path="toolHarness.onDemandThreshold" value="${esc(th.onDemandThreshold)}" />`
+                   <input type="number" min="0" max="10000" step="1" data-path="toolHarness.onDemandThreshold" value="${esc(th.onDemandThreshold)}" />`
                 : ""
             }
           </div>

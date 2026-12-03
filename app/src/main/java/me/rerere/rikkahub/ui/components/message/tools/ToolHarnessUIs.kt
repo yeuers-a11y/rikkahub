@@ -31,6 +31,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
@@ -54,6 +55,25 @@ import me.rerere.rikkahub.utils.JsonInstantPretty
 import me.rerere.rikkahub.utils.jsonPrimitiveOrNull
 import me.rerere.ui.components.FormItem
 import me.rerere.ui.richtext.DiffAddedColor
+
+private const val TRUNCATED_OUTPUT_MARKER = "[Tool output truncated:"
+
+private fun rawOutputText(tool: UIMessagePart.Tool): String =
+    tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }.trim()
+
+private fun isTruncatedToolOutput(tool: UIMessagePart.Tool): Boolean =
+    tool.isExecuted && rawOutputText(tool).startsWith(TRUNCATED_OUTPUT_MARKER)
+
+internal fun parseDisplayArguments(raw: JsonElement?): JsonElement {
+    if (raw == null) return JsonObject(emptyMap())
+    if (raw is JsonPrimitive && raw.isString) {
+        val text = raw.contentOrNull?.trim().orEmpty()
+        if (text.isNotEmpty()) {
+            runCatching { JsonInstant.parseToJsonElement(text) }.getOrNull()?.let { return it }
+        }
+    }
+    return raw
+}
 
 internal fun formatDisplayToolName(rawName: String): String {
     if (!rawName.startsWith("mcp__")) return rawName
@@ -89,13 +109,18 @@ object SearchToolsUI : ToolUIRenderer {
             .orEmpty()
 
     override fun hasSummary(context: ToolUIContext): Boolean =
-        matchedTools(context.content).isNotEmpty()
+        matchedTools(context.content).isNotEmpty() || isTruncatedToolOutput(context.tool)
 
     @OptIn(ExperimentalLayoutApi::class)
     @Composable
     override fun Summary(context: ToolUIContext) {
         val tools = remember(context.content) { matchedTools(context.content) }
-        if (tools.isEmpty()) return
+        if (tools.isEmpty()) {
+            if (isTruncatedToolOutput(context.tool)) {
+                ToolTagChip(text = "结果已截断（点击查看）")
+            }
+            return
+        }
         val maxShow = 6
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -201,7 +226,9 @@ object CallToolUI : ToolUIRenderer {
     @Composable
     override fun Preview(context: ToolUIContext, onDismissRequest: () -> Unit) {
         val targetName = context.arguments.getStringContent("name").orEmpty()
-        val targetArgs = context.arguments.jsonObjectOrNull?.get("arguments") ?: JsonObject(emptyMap())
+        val targetArgs = remember(context.arguments) {
+            parseDisplayArguments(context.arguments.jsonObjectOrNull?.get("arguments"))
+        }
         Column(
             modifier = Modifier
                 .fillMaxHeight(0.8f)
@@ -290,8 +317,9 @@ object CodeExecuteToolUI : ToolUIRenderer {
         val calls = remember(content) { toolCallsOf(content) }
         val ok = content?.jsonObjectOrNull?.get("ok")?.jsonPrimitiveOrNull?.booleanOrNull
         val timedOut = content?.jsonObjectOrNull?.get("timedOut")?.jsonPrimitiveOrNull?.booleanOrNull == true
-        val previewText = remember(content, context.arguments) {
-            if (content != null) {
+        val truncated = remember(context.tool) { isTruncatedToolOutput(context.tool) }
+        val previewText = remember(content, context.arguments, context.tool) {
+            if (content != null && ok != null) {
                 val stdout = content.getStringContent("stdout")?.trim().orEmpty()
                 val error = content.getStringContent("error")?.trim().orEmpty()
                 val result = content.jsonObjectOrNull?.get("result")
@@ -299,6 +327,8 @@ object CodeExecuteToolUI : ToolUIRenderer {
                     ?.let { JsonInstant.encodeToString(it) }
                     .orEmpty()
                 listOf(stdout, result, error).firstOrNull { it.isNotBlank() }.orEmpty()
+            } else if (context.tool.isExecuted) {
+                rawOutputText(context.tool)
             } else {
                 context.arguments.getStringContent("code")?.trim().orEmpty()
             }
@@ -313,11 +343,14 @@ object CodeExecuteToolUI : ToolUIRenderer {
                     val statusText = when {
                         timedOut -> "执行超时"
                         ok == true -> "执行完成"
-                        else -> "执行失败"
+                        ok == false -> "执行失败"
+                        truncated -> "输出已截断（点击查看）"
+                        else -> "已执行"
                     }
                     val statusColor = when {
                         ok == true -> DiffAddedColor
-                        else -> MaterialTheme.colorScheme.error
+                        ok == false || timedOut -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
                     }
                     Text(
                         text = statusText,

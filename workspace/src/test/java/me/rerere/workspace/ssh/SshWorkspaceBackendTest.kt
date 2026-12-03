@@ -551,6 +551,54 @@ class SshWorkspaceBackendTest {
     }
 
     @Test
+    fun startProcessSupportsBidirectionalIoAndTerminatesChildTree() {
+        val backend = backend()
+
+        // 越界 cwd 被拒绝
+        assertThrows(IllegalArgumentException::class.java) {
+            backend.startProcess("pwd", cwd = "../../etc")
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            backend.executeCommand("pwd", cwd = "../../etc", timeoutMillis = 5_000, stdin = null)
+        }
+
+        // 双向流式通信 + terminate 清理远端子进程树
+        val process = backend.startProcess(
+            command = """sleep 30 & child=$!; echo "PID:${'$'}child"; read line; echo "ECHO:${'$'}line"; wait""",
+            cwd = "",
+        )
+        var childPid: Int? = null
+        try {
+            val reader = process.stdout.bufferedReader()
+            val pidLine = reader.readLine()
+            assertNotNull(pidLine)
+            assertTrue("Unexpected line: $pidLine", pidLine.startsWith("PID:"))
+            childPid = pidLine.removePrefix("PID:").trim().toInt()
+
+            process.stdin.write("hello-ssh\n".toByteArray())
+            process.stdin.flush()
+            assertEquals("ECHO:hello-ssh", reader.readLine())
+
+            // 子进程此刻存活
+            assertEquals(0, ProcessBuilder("kill", "-0", childPid.toString()).start().waitFor())
+
+            // terminate 后不仅关 channel，也递归清理远端 sleep 子进程
+            process.terminate()
+            assertTrue(
+                "Child process $childPid should have been killed",
+                waitUntil(5_000) {
+                    ProcessBuilder("kill", "-0", childPid.toString()).start().waitFor() != 0
+                },
+            )
+        } finally {
+            process.close()
+            if (childPid != null) {
+                runCatching { ProcessBuilder("kill", "-9", childPid.toString()).start().waitFor() }
+            }
+        }
+    }
+
+    @Test
     fun shellReportsConnectionLoss() {
         val shell = backend().openShell(columns = 80, rows = 24)
         server.stop(true)

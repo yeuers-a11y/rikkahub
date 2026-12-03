@@ -17,6 +17,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.UUID
 
 /**
  * 远程 SSH 主机上的工作区: 文件走 SFTP, 命令走 exec channel。
@@ -187,7 +188,7 @@ class SshWorkspaceBackend(
         timeoutMillis: Long,
         stdin: ByteArray?,
     ): WorkspaceCommandResult {
-        val workingDir = normalizeAbsolute(layout.absolutePath(WorkspaceStorageArea.FILES, cwd))
+        val workingDir = resolve(WorkspaceStorageArea.FILES, cwd)
         return pool.use(id, config, retry = false) { connection ->
             connection.ensureDir(workspaceDir)
             connection.exec(buildRemoteExecCommand(connection.shell, workingDir, command), timeoutMillis, stdin)
@@ -195,10 +196,19 @@ class SshWorkspaceBackend(
     }
 
     override fun startProcess(command: String, cwd: String): WorkspaceProcess {
-        val workingDir = normalizeAbsolute(layout.absolutePath(WorkspaceStorageArea.FILES, cwd))
+        val workingDir = resolve(WorkspaceStorageArea.FILES, cwd)
+        val pidFile = "/tmp/.rikkahub-ssh-proc-${UUID.randomUUID()}.pid"
         return pool.openManaged(id, config) { connection, onClose ->
             connection.ensureDir(workspaceDir)
-            connection.startProcess(buildRemoteExecCommand(connection.shell, workingDir, command), onClose)
+            val remoteCommand = buildTrackedRemoteExecCommand(connection.shell, workingDir, command, pidFile)
+            val killCommand = buildRemoteTreeKillCommand(pidFile)
+            connection.startProcess(
+                command = remoteCommand,
+                onClose = onClose,
+                onTerminate = {
+                    connection.exec(killCommand, REMOTE_KILL_TIMEOUT_MS)
+                },
+            )
         }
     }
 
@@ -218,6 +228,46 @@ class SshWorkspaceBackend(
             workingDir,
             command,
         ).joinToString(" ") { it.shellQuote() }
+
+    private fun buildTrackedRemoteExecCommand(
+        shell: String,
+        workingDir: String,
+        command: String,
+        pidFile: String,
+    ): String = listOf(
+        "env",
+        "CI=true",
+        "NO_COLOR=1",
+        "PAGER=cat",
+        shell,
+        "-l",
+        "-c",
+        "echo \"\$\$\" > \"\$3\"; trap 'rm -f \"\$3\"' EXIT; cd -- \"\$1\" && eval \"\$2\"",
+        "rikkahub",
+        workingDir,
+        command,
+        pidFile,
+    ).joinToString(" ") { it.shellQuote() }
+
+    // 递归终止记录的 shell PID 及其所有远端子进程（兼容 Linux / macOS / BusyBox）
+    private fun buildRemoteTreeKillCommand(pidFile: String): String {
+        val quoted = pidFile.shellQuote()
+        return """
+            if [ -f $quoted ]; then
+              p=${'$'}(cat $quoted 2>/dev/null)
+              rm -f $quoted
+              if [ -n "${'$'}p" ]; then
+                kill_tree() {
+                  for c in ${'$'}(ps -eo pid=,ppid= 2>/dev/null | awk -v pp="${'$'}1" '${'$'}2 == pp { print ${'$'}1 }'); do
+                    kill_tree "${'$'}c"
+                  done
+                  kill -KILL "${'$'}1" 2>/dev/null || true
+                }
+                kill_tree "${'$'}p"
+              fi
+            fi
+        """.trimIndent()
+    }
 
     /** 打开交互式终端: 在工作目录下启动用户的登录 shell */
     fun openShell(columns: Int, rows: Int): SshShell =
@@ -260,6 +310,8 @@ class SshWorkspaceBackend(
         path.removePrefix(areaRoot(area)).trimStart('/')
 
     companion object {
+        private const val REMOTE_KILL_TIMEOUT_MS = 2_000L
+
         /** 不需要连接即可得到的目录约定, 供界面展示路径使用 */
         fun layoutOf(remoteDir: String): WorkspaceLayout {
             val workspaceDir = normalizeAbsolute(remoteDir)

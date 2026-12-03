@@ -9,6 +9,7 @@ import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.ai.mcp.McpTool
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.utils.JsonInstant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -456,5 +457,12 @@ class RemoteConfigMergerTest {
             config = RemoteConfig(version = 3, toolHarness = null),
         )
         assertEquals(updated.settings.toolHarnessConfig, kept.settings.toolHarnessConfig)
+
+        // 后台异常大数（超过 Int.MAX_VALUE）解码不崩溃并安全裁剪到上限
+        val hugeJson = """{"schemaVersion":1,"version":4,"toolHarness":{"onDemandTools":true,"onDemandThreshold":100000000000,"codeMode":false}}"""
+        val decoded = JsonInstant.decodeFromString<RemoteConfig>(hugeJson)
+        val clamped = RemoteConfigMerger.resolveToolHarness(decoded.toolHarness!!)
+        assertEquals(10_000, clamped.onDemandThreshold)
+        assertFalse(clamped.codeMode)
     }
 }

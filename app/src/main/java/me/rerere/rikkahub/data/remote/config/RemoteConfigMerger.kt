@@ -42,8 +42,15 @@ data class RemoteMergeResult(
  */
 /** 下发的模型统一按这个上下文长度处理 */
 private const val REMOTE_MODEL_CONTEXT_LENGTH = 200_000
+private const val MAX_ON_DEMAND_THRESHOLD = 10_000L
 
 object RemoteConfigMerger {
+
+    fun resolveToolHarness(remote: RemoteToolHarness): ToolHarnessConfig = ToolHarnessConfig(
+        onDemandTools = remote.onDemandTools,
+        onDemandThreshold = remote.onDemandThreshold.coerceIn(0L, MAX_ON_DEMAND_THRESHOLD).toInt(),
+        codeMode = remote.codeMode,
+    )
 
     fun merge(
         settings: Settings,
@@ -148,13 +155,7 @@ object RemoteConfigMerger {
                 fastModelId = resolveModel(config.defaults.fastModel) ?: settings.fastModelId,
                 translateModeId = resolveModel(config.defaults.translateModel) ?: settings.translateModeId,
                 ocrModelId = resolveModel(config.defaults.ocrModel) ?: settings.ocrModelId,
-                toolHarnessConfig = config.toolHarness?.let {
-                    ToolHarnessConfig(
-                        onDemandTools = it.onDemandTools,
-                        onDemandThreshold = it.onDemandThreshold.coerceAtLeast(0),
-                        codeMode = it.codeMode,
-                    )
-                } ?: settings.toolHarnessConfig,
+                toolHarnessConfig = config.toolHarness?.let(::resolveToolHarness) ?: settings.toolHarnessConfig,
             ),
             managedKeys = managedKeys,
             addedProviders = addedProviders,

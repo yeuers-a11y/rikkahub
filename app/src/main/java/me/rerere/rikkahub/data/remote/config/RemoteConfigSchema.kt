@@ -46,7 +46,8 @@ data class RemoteConfig(
 @Serializable
 data class RemoteToolHarness(
     val onDemandTools: Boolean = true,
-    val onDemandThreshold: Int = 8,
+    // 使用 Long 接收，避免后台异常大数触发 Int 溢出导致整份 RemoteConfig 解码失败
+    val onDemandThreshold: Long = 8L,
     val codeMode: Boolean = true,
 )
 

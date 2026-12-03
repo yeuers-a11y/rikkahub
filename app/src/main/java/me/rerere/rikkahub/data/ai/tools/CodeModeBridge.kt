@@ -1,21 +1,23 @@
 package me.rerere.rikkahub.data.ai.tools
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.async
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -102,10 +104,10 @@ internal data class CodeModeExecutionResult(
  * 在工作区（本地 PRoot 或远程 SSH）中通过独立文件描述符 fd 3/4 启动 Python 3 / Node.js 引导脚本，
  * 以单行 JSON-RPC 帧双向桥接脚本与 App 端工具（MCP + 非交互内置工具）。
  *
- * - fd 1 重定向到临时文件以捕获用户 `print()` / `console.log()` 与子进程输出，永不污染 RPC 通道；
+ * - fd 1 重定向到临时文件并在引导脚本打开后立即 unlink，既隔离用户/子进程标准输出，又在 SIGKILL 时无残留；
  * - fd 0 重定向到 `/dev/null`，防止用户代码误读 RPC 响应；
  * - 每帧带有唯一魔数前缀，彻底免疫远程 SSH 登录 shell（`.bashrc`/MOTD）的杂音输出；
- * - 无需打开任何 TCP 端口，不依赖 SSH `AllowTcpForwarding`。
+ * - 取消或超时会立即通过守护协程终止进程、关闭流并取消所有在途工具调用协程，保证 `timeout` 为硬上界。
  */
 internal object CodeModeBridge {
     private const val RPC_FRAME_PREFIX = "__RIKKAHUB_RPC__:"
@@ -113,6 +115,8 @@ internal object CodeModeBridge {
     private const val MAX_SINGLE_TOOL_TEXT_CHARS = 512 * 1024
     private const val MAX_STDERR_CHARS = 16 * 1024
     private const val MAX_STDOUT_CHARS = 64 * 1024
+    private const val POST_DONE_EXIT_GRACE_MS = 500L
+    private const val STDERR_DRAIN_GRACE_MS = 300L
 
     suspend fun execute(
         code: String,
@@ -127,7 +131,6 @@ internal object CodeModeBridge {
         val process = startProcess(launchCommand, cwd)
 
         val closed = AtomicBoolean(false)
-        val timedOut = AtomicBoolean(false)
         fun forceClose() {
             if (closed.compareAndSet(false, true)) {
                 runCatching { process.terminate() }
@@ -135,163 +138,205 @@ internal object CodeModeBridge {
             }
         }
 
-        val cancelHandle = currentCoroutineContext().job.invokeOnCompletion { forceClose() }
         val writeLock = Any()
         val toolCallCount = AtomicInteger(0)
         val traces = Collections.synchronizedList(mutableListOf<CodeModeToolTrace>())
         val extraParts = Collections.synchronizedList(mutableListOf<UIMessagePart>())
+        val stderrBuffer = StringBuilder()
+        val stderrLock = Any()
+        val rawStdoutFallback = StringBuilder()
 
-        try {
-            return coroutineScope {
-                val timeoutJob = launch {
-                    delay(timeoutMillis)
-                    timedOut.set(true)
-                    forceClose()
-                }
+        fun snapshotStderr(): String = synchronized(stderrLock) { stderrBuffer.toString().trim() }
 
-                val stderrDeferred = async(Dispatchers.IO) {
-                    readBoundedStderr(process)
-                }
-
-                val writer = BufferedWriter(OutputStreamWriter(process.stdin, Charsets.UTF_8))
-                fun sendLine(payload: JsonObject) {
-                    synchronized(writeLock) {
-                        if (closed.get()) return
-                        try {
-                            writer.write(payload.toString())
-                            writer.newLine()
-                            writer.flush()
-                        } catch (_: IOException) {
-                            // 子进程已退出或管道关闭
+        // 独立守护线程采集 stderr，进程关闭后自然退出；收到 done 后若后台子进程仍占着 stderr 也不阻塞
+        val stderrThread = Thread({
+            try {
+                BufferedReader(InputStreamReader(process.stderr, Charsets.UTF_8)).use { reader ->
+                    val buf = CharArray(4096)
+                    while (true) {
+                        val read = reader.read(buf)
+                        if (read < 0) break
+                        synchronized(stderrLock) {
+                            val remaining = MAX_STDERR_CHARS - stderrBuffer.length
+                            if (remaining > 0) {
+                                stderrBuffer.append(buf, 0, minOf(read, remaining))
+                            }
                         }
                     }
                 }
+            } catch (_: IOException) {
+                // 进程被终止时流关闭
+            }
+        }, "codemode-stderr").apply {
+            isDaemon = true
+            start()
+        }
 
-                // 通过首帧发送脚本正文，避免命令行长度限制与 shell 转义问题
-                withContext(Dispatchers.IO) {
-                    sendLine(buildJsonObject {
-                        put("type", "init")
-                        put("code", code)
-                        put("maxStdoutChars", MAX_STDOUT_CHARS)
-                    })
-                }
+        try {
+            var doneFrame: JsonObject? = null
+            var exitCode: Int? = null
 
-                var doneFrame: JsonObject? = null
-                val rawStdoutFallback = StringBuilder()
+            val completedWithinTimeout = withTimeoutOrNull(timeoutMillis) {
+                coroutineScope {
+                    // 取消或超时瞬间 awaitCancellation 立即抛出，finally 内立刻强杀进程并关闭管道，
+                    // 打断阻塞在 Dispatchers.IO 的 readLine()；同时 coroutineScope 立即取消所有在途 handleToolCall。
+                    val cancelKiller = launch {
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            forceClose()
+                        }
+                    }
 
-                withContext(Dispatchers.IO) {
-                    val reader = BufferedReader(InputStreamReader(process.stdout, Charsets.UTF_8))
-                    try {
-                        while (true) {
-                            val line = reader.readLine() ?: break
-                            if (!line.startsWith(RPC_FRAME_PREFIX)) {
-                                if (rawStdoutFallback.length < MAX_STDOUT_CHARS) {
-                                    if (rawStdoutFallback.isNotEmpty()) rawStdoutFallback.append('\n')
-                                    rawStdoutFallback.append(line.take(MAX_STDOUT_CHARS - rawStdoutFallback.length))
-                                }
-                                continue
+                    val writer = BufferedWriter(OutputStreamWriter(process.stdin, Charsets.UTF_8))
+                    fun sendLine(payload: JsonObject) {
+                        synchronized(writeLock) {
+                            if (closed.get()) return
+                            try {
+                                writer.write(payload.toString())
+                                writer.newLine()
+                                writer.flush()
+                            } catch (_: IOException) {
+                                // 子进程已退出或管道关闭
                             }
-                            val frame = runCatching {
-                                JsonInstant.parseToJsonElement(line.removePrefix(RPC_FRAME_PREFIX)).jsonObject
-                            }.getOrNull() ?: continue
+                        }
+                    }
 
-                            when (frame["type"]?.jsonPrimitive?.contentOrNull) {
-                                "done" -> {
-                                    doneFrame = frame
-                                    break
-                                }
-                                "call" -> {
-                                    val reqId = frame["id"]?.jsonPrimitive?.intOrNull ?: continue
-                                    val toolName = frame["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                                    val rawArgs = frame["args"] as? JsonObject ?: JsonObject(emptyMap())
-                                    launch {
-                                        val response = handleToolCall(
-                                            reqId = reqId,
-                                            toolName = toolName,
-                                            args = rawArgs,
-                                            allowedTools = allowedTools,
-                                            toolCallCount = toolCallCount,
-                                            maxToolCalls = maxToolCalls,
-                                            traces = traces,
-                                            extraParts = extraParts,
-                                        )
-                                        withContext(Dispatchers.IO) {
-                                            sendLine(response)
+                    // 通过首帧发送脚本正文，避免命令行长度限制与 shell 转义问题
+                    withContext(Dispatchers.IO) {
+                        sendLine(buildJsonObject {
+                            put("type", "init")
+                            put("code", code)
+                            put("maxStdoutChars", MAX_STDOUT_CHARS)
+                        })
+                    }
+
+                    // 子作用域派发并发工具调用：父协程取消/超时或收到 done 帧时立即取消所有在途调用，不遗留孤儿协程
+                    val rpcDispatchScope = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext.job))
+                    try {
+                        withContext(Dispatchers.IO) {
+                            val reader = BufferedReader(InputStreamReader(process.stdout, Charsets.UTF_8))
+                            try {
+                                while (isActive) {
+                                    val line = reader.readLine() ?: break
+                                    if (!line.startsWith(RPC_FRAME_PREFIX)) {
+                                        if (rawStdoutFallback.length < MAX_STDOUT_CHARS) {
+                                            if (rawStdoutFallback.isNotEmpty()) rawStdoutFallback.append('\n')
+                                            rawStdoutFallback.append(
+                                                line.take(MAX_STDOUT_CHARS - rawStdoutFallback.length)
+                                            )
+                                        }
+                                        continue
+                                    }
+                                    val frame = runCatching {
+                                        JsonInstant.parseToJsonElement(line.removePrefix(RPC_FRAME_PREFIX)).jsonObject
+                                    }.getOrNull() ?: continue
+
+                                    when (frame["type"]?.jsonPrimitive?.contentOrNull) {
+                                        "done" -> {
+                                            doneFrame = frame
+                                            break
+                                        }
+                                        "call" -> {
+                                            val reqId = frame["id"]?.jsonPrimitive?.intOrNull ?: continue
+                                            val toolName = frame["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                            val rawArgs = frame["args"] as? JsonObject ?: JsonObject(emptyMap())
+                                            rpcDispatchScope.launch {
+                                                val response = handleToolCall(
+                                                    reqId = reqId,
+                                                    toolName = toolName,
+                                                    args = rawArgs,
+                                                    allowedTools = allowedTools,
+                                                    toolCallCount = toolCallCount,
+                                                    maxToolCalls = maxToolCalls,
+                                                    traces = traces,
+                                                    extraParts = extraParts,
+                                                )
+                                                withContext(Dispatchers.IO) {
+                                                    sendLine(response)
+                                                }
+                                            }
                                         }
                                     }
                                 }
+                            } catch (_: IOException) {
+                                // 超时或取消强杀进程后会打断 readLine
                             }
                         }
-                    } catch (_: IOException) {
-                        // 超时或取消强杀进程后会打断 readLine
+                    } finally {
+                        rpcDispatchScope.cancel()
                     }
-                }
 
-                timeoutJob.cancel()
-                val exitCode = withContext(Dispatchers.IO) {
-                    runCatching { process.waitFor(2_000L) }.getOrNull()
-                }
-                if (exitCode == null) {
+                    // 主脚本已结束，给进程极短宽限期自然退出，随后释放进程（包括可能持有 stderr 的后台子进程）
+                    exitCode = withContext(Dispatchers.IO) {
+                        runCatching { process.waitFor(POST_DONE_EXIT_GRACE_MS) }.getOrNull()
+                    }
                     forceClose()
+                    cancelKiller.cancel()
                 }
-                val stderrText = stderrDeferred.await().trim()
+                true
+            } != null
 
-                if (timedOut.get()) {
-                    return@coroutineScope CodeModeExecutionResult(
-                        ok = false,
-                        language = language,
-                        stdout = rawStdoutFallback.toString().trim(),
-                        stderr = stderrText,
-                        result = JsonNull,
-                        error = "Code execution timed out after ${timeoutMillis / 1000}s",
-                        timedOut = true,
-                        toolCalls = traces.toList(),
-                        extraParts = extraParts.toList(),
-                    )
-                }
+            // 等待 stderr 采集线程短暂收敛；不无限等待，防止孤儿进程占管道导致挂起
+            withContext(Dispatchers.IO) {
+                runCatching { stderrThread.join(STDERR_DRAIN_GRACE_MS) }
+            }
+            val stderrText = snapshotStderr()
 
-                val done = doneFrame
-                if (done != null) {
-                    val ok = done["ok"]?.jsonPrimitive?.booleanOrNull ?: false
-                    val stdoutText = done["stdout"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                    val resultElem = done["result"] ?: JsonNull
-                    val errorMsg = done["error"]?.jsonPrimitive?.contentOrNull
-                    return@coroutineScope CodeModeExecutionResult(
-                        ok = ok,
-                        language = language,
-                        stdout = stdoutText,
-                        stderr = stderrText,
-                        result = resultElem,
-                        error = errorMsg,
-                        toolCalls = traces.toList(),
-                        extraParts = extraParts.toList(),
-                    )
-                }
-
-                // 进程未发回 done 帧就退出（如 python3/node 未安装、语法初始化崩溃等）
-                val fallbackError = buildString {
-                    if (stderrText.isNotBlank()) {
-                        append(stderrText)
-                    } else {
-                        append("Process exited unexpectedly without returning a result")
-                    }
-                    if (exitCode != null && exitCode != 0) {
-                        append(" (exitCode=$exitCode)")
-                    }
-                }
-                CodeModeExecutionResult(
+            if (!completedWithinTimeout) {
+                return CodeModeExecutionResult(
                     ok = false,
                     language = language,
                     stdout = rawStdoutFallback.toString().trim(),
                     stderr = stderrText,
                     result = JsonNull,
-                    error = fallbackError,
+                    error = "Code execution timed out after ${timeoutMillis / 1000}s",
+                    timedOut = true,
                     toolCalls = traces.toList(),
                     extraParts = extraParts.toList(),
                 )
             }
+
+            val done = doneFrame
+            if (done != null) {
+                val ok = done["ok"]?.jsonPrimitive?.booleanOrNull ?: false
+                val stdoutText = done["stdout"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val resultElem = done["result"] ?: JsonNull
+                val errorMsg = done["error"]?.jsonPrimitive?.contentOrNull
+                return CodeModeExecutionResult(
+                    ok = ok,
+                    language = language,
+                    stdout = stdoutText,
+                    stderr = stderrText,
+                    result = resultElem,
+                    error = errorMsg,
+                    toolCalls = traces.toList(),
+                    extraParts = extraParts.toList(),
+                )
+            }
+
+            // 进程未发回 done 帧就退出（如 python3/node 未安装、语法初始化崩溃等）
+            val fallbackError = buildString {
+                if (stderrText.isNotBlank()) {
+                    append(stderrText)
+                } else {
+                    append("Process exited unexpectedly without returning a result")
+                }
+                if (exitCode != null && exitCode != 0) {
+                    append(" (exitCode=$exitCode)")
+                }
+            }
+            return CodeModeExecutionResult(
+                ok = false,
+                language = language,
+                stdout = rawStdoutFallback.toString().trim(),
+                stderr = stderrText,
+                result = JsonNull,
+                error = fallbackError,
+                toolCalls = traces.toList(),
+                extraParts = extraParts.toList(),
+            )
         } finally {
-            cancelHandle.dispose()
             withContext(NonCancellable) {
                 forceClose()
             }
@@ -414,26 +459,6 @@ internal object CodeModeBridge {
         put("error", message)
     }
 
-    private fun readBoundedStderr(process: WorkspaceProcess): String {
-        val sb = StringBuilder()
-        try {
-            BufferedReader(InputStreamReader(process.stderr, Charsets.UTF_8)).use { reader ->
-                val buf = CharArray(4096)
-                while (true) {
-                    val read = reader.read(buf)
-                    if (read < 0) break
-                    val remaining = MAX_STDERR_CHARS - sb.length
-                    if (remaining > 0) {
-                        sb.append(buf, 0, minOf(read, remaining))
-                    }
-                }
-            }
-        } catch (_: IOException) {
-            // 进程被终止时流会关闭
-        }
-        return sb.toString()
-    }
-
     internal fun buildLaunchCommand(language: CodeModeLanguage): String = when (language) {
         CodeModeLanguage.PYTHON -> """
             command -v python3 >/dev/null 2>&1 || { echo "python3 is not installed in this workspace" >&2; exit 127; }
@@ -457,12 +482,20 @@ internal object CodeModeBridge {
     private fun String.shellSingleQuote(): String = "'" + replace("'", "'\\''") + "'"
 
     private const val PYTHON_BOOTSTRAP = """
-import ast, concurrent.futures, json, os, sys, threading, traceback
+import ast, concurrent.futures, json, math, os, sys, threading, traceback
 
 PREFIX = "$RPC_FRAME_PREFIX"
 _rpc_out = os.fdopen(3, "w", encoding="utf-8", buffering=1)
 _rpc_in = os.fdopen(4, "r", encoding="utf-8", buffering=1)
-_out_file = os.environ.get("RIKKAHUB_CODE_OUT", "")
+_out_path = os.environ.get("RIKKAHUB_CODE_OUT", "")
+_out_reader = None
+if _out_path and os.path.exists(_out_path):
+    # 打开读句柄后立即 unlink，即使进程被 SIGKILL 强杀也不在 /tmp 遗留临时文件
+    _out_reader = open(_out_path, "r", encoding="utf-8", errors="replace")
+    try:
+        os.unlink(_out_path)
+    except OSError:
+        pass
 
 class ToolError(RuntimeError):
     pass
@@ -472,9 +505,23 @@ _state_lock = threading.Lock()
 _next_id = 1
 _pending = {}
 _closed = False
+_finished = False
+
+def _sanitize_json(value):
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN"
+        if math.isinf(value):
+            return "Infinity" if value > 0 else "-Infinity"
+        return value
+    if isinstance(value, dict):
+        return {str(k): _sanitize_json(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_json(v) for v in value]
+    return value
 
 def _send(obj):
-    line = PREFIX + json.dumps(obj, ensure_ascii=False) + "\n"
+    line = PREFIX + json.dumps(_sanitize_json(obj), ensure_ascii=False, allow_nan=False) + "\n"
     with _write_lock:
         _rpc_out.write(line)
         _rpc_out.flush()
@@ -500,11 +547,15 @@ def _reader_loop():
     finally:
         with _state_lock:
             _closed = True
+            done_already = _finished
             leftover = list(_pending.values())
             _pending.clear()
         for slot in leftover:
             slot[1] = {"ok": False, "error": "Host RPC channel closed"}
             slot[0].set()
+        # 宿主断开管道（取消/超时/SSH 断线）时立即退出，避免远端残留孤儿脚本
+        if not done_already:
+            os._exit(137)
 
 def call_tool(name, args=None):
     global _next_id
@@ -568,7 +619,8 @@ def _serialize_result(value):
     if value is None:
         return None
     try:
-        encoded = json.dumps(value, ensure_ascii=False)
+        sanitized = _sanitize_json(value)
+        encoded = json.dumps(sanitized, ensure_ascii=False, allow_nan=False)
         if len(encoded) > 65536:
             return encoded[:65536] + "... [result truncated]"
         return json.loads(encoded)
@@ -578,10 +630,10 @@ def _serialize_result(value):
 
 def _read_stdout(limit):
     sys.stdout.flush()
-    if not _out_file or not os.path.exists(_out_file):
+    if _out_reader is None:
         return ""
-    with open(_out_file, "r", encoding="utf-8", errors="replace") as f:
-        data = f.read(limit + 1)
+    _out_reader.seek(0)
+    data = _out_reader.read(limit + 1)
     if len(data) > limit:
         return data[:limit] + "\n[stdout truncated]"
     return data
@@ -612,6 +664,8 @@ try:
         last_expr = ast.Expression(tree.body.pop().value)
     exec(compile(tree, "<code_mode>", "exec"), env)
     ret = eval(compile(last_expr, "<code_mode>", "eval"), env) if last_expr is not None else env.get("result", None)
+    with _state_lock:
+        _finished = True
     _send({
         "type": "done",
         "ok": True,
@@ -619,6 +673,8 @@ try:
         "result": _serialize_result(ret),
     })
 except BaseException:
+    with _state_lock:
+        _finished = True
     _send({
         "type": "done",
         "ok": False,
@@ -632,7 +688,13 @@ const fs = require("fs");
 const readline = require("readline");
 
 const PREFIX = "$RPC_FRAME_PREFIX";
-const outFile = process.env.RIKKAHUB_CODE_OUT || "";
+const outPath = process.env.RIKKAHUB_CODE_OUT || "";
+let outFd = null;
+if (outPath && fs.existsSync(outPath)) {
+  // 打开只读 fd 后立即 unlink，SIGKILL 时不留临时文件
+  outFd = fs.openSync(outPath, "r");
+  try { fs.unlinkSync(outPath); } catch (_) {}
+}
 
 class ToolError extends Error {
   constructor(message) {
@@ -646,9 +708,26 @@ function sendFrame(obj) {
 }
 
 function readStdout(limit) {
-  if (!outFile || !fs.existsSync(outFile)) return "";
-  const buf = fs.readFileSync(outFile, "utf8");
-  return buf.length > limit ? buf.slice(0, limit) + "\n[stdout truncated]" : buf;
+  if (outFd === null) return "";
+  // 按有界缓冲区读取，防止脚本打印超大输出时全量读入导致 OOM
+  const maxBytes = Math.min(limit * 4 + 16, 1024 * 1024);
+  const buf = Buffer.allocUnsafe(maxBytes);
+  let total = 0;
+  let truncatedByBytes = false;
+  while (total < maxBytes) {
+    const n = fs.readSync(outFd, buf, total, maxBytes - total, total);
+    if (n <= 0) break;
+    total += n;
+  }
+  if (total === maxBytes) {
+    const probe = Buffer.allocUnsafe(1);
+    if (fs.readSync(outFd, probe, 0, 1, total) > 0) truncatedByBytes = true;
+  }
+  const text = buf.toString("utf8", 0, total);
+  if (text.length > limit || truncatedByBytes) {
+    return text.slice(0, limit) + "\n[stdout truncated]";
+  }
+  return text;
 }
 
 function serializeResult(value) {
@@ -670,6 +749,7 @@ const rl = readline.createInterface({ input: rpcIn, crlfDelay: Infinity });
 let nextId = 1;
 const pending = new Map();
 let initialized = false;
+let finished = false;
 
 function callTool(name, args = {}) {
   return new Promise((resolve, reject) => {
@@ -705,6 +785,9 @@ rl.on("close", () => {
     p.reject(new ToolError("Host RPC channel closed"));
   }
   pending.clear();
+  if (!finished) {
+    process.exit(137);
+  }
 });
 
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
@@ -725,6 +808,7 @@ rl.on("line", async (line) => {
       const fn = new AsyncFunction("callTool", "call_tool", "mcp", "tools", "ToolError", msg.code || "");
       const ret = await fn(callTool, callTool, mcp, tools, ToolError);
       await new Promise((r) => process.stdout.write("", r));
+      finished = true;
       sendFrame({
         type: "done",
         ok: true,
@@ -733,6 +817,7 @@ rl.on("line", async (line) => {
       });
     } catch (err) {
       await new Promise((r) => process.stdout.write("", r));
+      finished = true;
       sendFrame({
         type: "done",
         ok: false,

@@ -164,7 +164,11 @@ internal class SshConnection private constructor(
     }
 
     /** 在无 PTY 的 exec channel 里启动流式进程（支持双向 stdin/stdout/stderr），关闭时释放连接租约 */
-    fun startProcess(command: String, onClose: () -> Unit): WorkspaceProcess {
+    fun startProcess(
+        command: String,
+        onClose: () -> Unit,
+        onTerminate: (() -> Unit)? = null,
+    ): WorkspaceProcess {
         val channel = openChannel { session.openChannel("exec") as ChannelExec }
         channel.setCommand(command)
         // 流必须在 connect 之前取, 否则开头的输出会丢
@@ -173,6 +177,7 @@ internal class SshConnection private constructor(
         val stdinStream = channel.outputStream
         channel.connectExec()
         val closed = AtomicBoolean(false)
+        val terminated = AtomicBoolean(false)
         return object : WorkspaceProcess {
             override val stdin: OutputStream = stdinStream
             override val stdout: InputStream = stdoutStream
@@ -187,13 +192,19 @@ internal class SshConnection private constructor(
             }
 
             override fun terminate() {
+                if (!terminated.compareAndSet(false, true)) return
+                // 先关闭 stdin 传递 EOF，再在父 shell 尚未退出（子进程未被过继给 PID 1）前递归杀掉整棵进程树，最后断开 channel
+                runCatching { stdinStream.close() }
+                if (onTerminate != null && session.isConnected) {
+                    runCatching { onTerminate() }
+                }
                 channel.kill()
             }
 
             override fun close() {
                 if (!closed.compareAndSet(false, true)) return
                 if (!channel.isClosed) {
-                    channel.kill()
+                    terminate()
                 } else {
                     runCatching { channel.disconnect() }
                 }

@@ -8,8 +8,10 @@ import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.mcp.McpManager
+import me.rerere.rikkahub.data.ai.mcp.McpTool
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.ToolHarnessConfig
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.model.Assistant
@@ -100,56 +102,16 @@ class ChatToolFactory(
             throw InvalidMcpServerNamesException(invalidNames)
         }
 
-        val harness = settings.toolHarnessConfig
-        val shouldDeferMcp = shouldUseOnDemandMcp(
-            enabled = harness.onDemandTools,
-            threshold = harness.onDemandThreshold,
-            mcpToolCount = mcpTools.size,
-        )
-        val shouldEnableCodeMode = harness.codeMode && readyWorkspace != null && workspaceTools.isNotEmpty()
-
-        val mcpCatalogEntries = mcpTools.map { (serverId, serverName, tool) ->
-            CatalogToolEntry(
-                tool = Tool(
-                    name = "mcp__${serverName}__${tool.name}",
-                    description = tool.description ?: "",
-                    parameters = { tool.inputSchema },
-                    needsApproval = { tool.needsApproval },
-                    execute = { mcpManager.callTool(serverId, tool.name, it.jsonObject) },
-                ),
-                server = serverName,
-                shortName = tool.name,
-                deferred = shouldDeferMcp,
-            )
-        }
-
-        val tools = buildList {
-            addAll(baseTools)
-
-            if (shouldDeferMcp) {
-                // 延迟加载模式：MCP 工具不直接进入顶层 tools 数组，改由固定元工具 search_tools / call_tool 代理以保持 Prompt Cache
-                val catalog = mcpCatalogEntries + baseTools
-                    .filter(::isCallableInCodeMode)
-                    .map { tool ->
-                        CatalogToolEntry(
-                            tool = tool,
-                            server = null,
-                            shortName = tool.name,
-                            deferred = false,
-                        )
-                    }
-                addAll(createOnDemandTools(catalog = catalog, codeModeEnabled = shouldEnableCodeMode))
-            } else {
-                addAll(mcpCatalogEntries.map { it.tool })
-            }
-
-            if (shouldEnableCodeMode) {
-                val callableTools = (mcpCatalogEntries.map { it.tool } + baseTools)
-                    .filter(::isCallableInCodeMode)
-                    .associateBy { it.name }
-                val approvalOverrides = readyWorkspace.entity.toolApprovalOverrides()
-                val defaultCwd = workspaceCwd?.let(readyWorkspace.layout::relativeToWorkspace)
-                add(
+        val uniqueMcpTools = disambiguateMcpServerNames(mcpTools)
+        val tools = assembleChatTools(
+            baseTools = baseTools,
+            mcpTools = uniqueMcpTools,
+            harness = settings.toolHarnessConfig,
+            callMcpTool = { serverId, toolName, args -> mcpManager.callTool(serverId, toolName, args) },
+            codeModeBuilder = if (readyWorkspace != null && workspaceTools.isNotEmpty()) {
+                { callableTools ->
+                    val approvalOverrides = readyWorkspace.entity.toolApprovalOverrides()
+                    val defaultCwd = workspaceCwd?.let(readyWorkspace.layout::relativeToWorkspace)
                     createCodeModeTool(
                         workspaceId = readyWorkspace.entity.id,
                         layout = readyWorkspace.layout,
@@ -158,9 +120,11 @@ class ChatToolFactory(
                         workspaceRepository = workspaceRepository,
                         callableTools = callableTools,
                     )
-                )
-            }
-        }
+                }
+            } else {
+                null
+            },
+        )
 
         // 过长的输出存成文件让模型用 shell 按需读取；没有 shell 时模型读不到文件，只能原样返回。
         // 文件放在本机, 只有本地 Rootfs 挂载了 /tool_outputs, 远程工作区同样读不到
@@ -225,3 +189,90 @@ internal fun shouldUseOnDemandMcp(
     threshold: Int,
     mcpToolCount: Int,
 ): Boolean = enabled && mcpToolCount > 0 && mcpToolCount >= threshold.coerceAtLeast(0)
+
+/**
+ * 若启用了多个同名的 MCP 服务器，按出现顺序为后续服务器附加数字后缀（如 `github2`），
+ * 防止工具名 `mcp__<server>__<tool>` 冲突导致另一台服务器的工具被静默覆盖。
+ */
+internal fun disambiguateMcpServerNames(
+    mcpTools: List<Triple<Uuid, String, McpTool>>,
+): List<Triple<Uuid, String, McpTool>> {
+    val assignedById = LinkedHashMap<Uuid, String>()
+    val usedNames = HashSet<String>()
+    for ((serverId, rawName, _) in mcpTools) {
+        if (serverId in assignedById) continue
+        var candidate = rawName
+        var suffix = 2
+        while (candidate in usedNames) {
+            candidate = "$rawName$suffix"
+            suffix++
+        }
+        assignedById[serverId] = candidate
+        usedNames += candidate
+    }
+    return mcpTools.map { (serverId, _, tool) ->
+        Triple(serverId, assignedById.getValue(serverId), tool)
+    }
+}
+
+internal fun assembleChatTools(
+    baseTools: List<Tool>,
+    mcpTools: List<Triple<Uuid, String, McpTool>>,
+    harness: ToolHarnessConfig,
+    callMcpTool: suspend (
+        serverId: Uuid,
+        toolName: String,
+        args: kotlinx.serialization.json.JsonObject
+    ) -> List<UIMessagePart>,
+    codeModeBuilder: ((callableTools: Map<String, Tool>) -> Tool)?,
+): List<Tool> {
+    val shouldDeferMcp = shouldUseOnDemandMcp(
+        enabled = harness.onDemandTools,
+        threshold = harness.onDemandThreshold,
+        mcpToolCount = mcpTools.size,
+    )
+    val shouldEnableCodeMode = harness.codeMode && codeModeBuilder != null
+
+    val mcpCatalogEntries = mcpTools.map { (serverId, serverName, tool) ->
+        CatalogToolEntry(
+            tool = Tool(
+                name = "mcp__${serverName}__${tool.name}",
+                description = tool.description ?: "",
+                parameters = { tool.inputSchema },
+                needsApproval = { tool.needsApproval },
+                execute = { callMcpTool(serverId, tool.name, it.jsonObject) },
+            ),
+            server = serverName,
+            shortName = tool.name,
+            deferred = shouldDeferMcp,
+        )
+    }
+
+    return buildList {
+        addAll(baseTools)
+
+        if (shouldDeferMcp) {
+            // 延迟加载模式：MCP 工具不直接进入顶层 tools 数组，改由固定元工具 search_tools / call_tool 代理以保持 Prompt Cache
+            val catalog = mcpCatalogEntries + baseTools
+                .filter(::isCallableInCodeMode)
+                .map { tool ->
+                    CatalogToolEntry(
+                        tool = tool,
+                        server = null,
+                        shortName = tool.name,
+                        deferred = false,
+                    )
+                }
+            addAll(createOnDemandTools(catalog = catalog, codeModeEnabled = shouldEnableCodeMode))
+        } else {
+            addAll(mcpCatalogEntries.map { it.tool })
+        }
+
+        if (shouldEnableCodeMode) {
+            val callableTools = (mcpCatalogEntries.map { it.tool } + baseTools)
+                .filter(::isCallableInCodeMode)
+                .associateBy { it.name }
+            add(codeModeBuilder(callableTools))
+        }
+    }
+}

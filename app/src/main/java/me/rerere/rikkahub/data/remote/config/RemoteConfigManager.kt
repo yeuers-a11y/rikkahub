@@ -112,20 +112,25 @@ class RemoteConfigManager(
             val nextManagedSkills = skillResult?.managedSkills ?: latest.remoteConfigManagedSkills
 
             val updated = if (!force && config.version <= lastVersion) {
-                // 版本未变化时也要刷新同步时间；若技能有补齐/清理，顺手同步助手的 enabledSkills
+                // 版本未变化时也要刷新同步时间；若技能有补齐/清理，顺手同步助手的 enabledSkills；
+                // toolHarness 属于无客户端配置页的全局下发策略，老版本 APK 升级后版本号相等时也要同步生效
                 val patchedAssistants = RemoteConfigMerger.applySkillsToAssistants(
                     assistants = latest.assistants,
                     activeSkillNames = activeSkills,
                     removedSkillNames = removedSkills,
                 )
+                val nextToolHarness = config.toolHarness?.let(RemoteConfigMerger::resolveToolHarness)
+                    ?: latest.toolHarnessConfig
                 skillsStateChanged =
                     (skillResult?.hasChanges == true) ||
                     patchedAssistants != latest.assistants ||
-                    nextManagedSkills != latest.remoteConfigManagedSkills
+                    nextManagedSkills != latest.remoteConfigManagedSkills ||
+                    nextToolHarness != latest.toolHarnessConfig
                 latest.copy(
                     assistants = patchedAssistants,
                     remoteConfigLastSyncAt = now,
                     remoteConfigManagedSkills = nextManagedSkills,
+                    toolHarnessConfig = nextToolHarness,
                 )
             } else {
                 val merged = RemoteConfigMerger.merge(

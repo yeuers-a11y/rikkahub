@@ -158,10 +158,17 @@ private fun buildCallToolTool(
     },
     needsApproval = { input ->
         val obj = runCatching { input.jsonObject }.getOrNull()
-        val rawName = obj?.get("name")?.jsonPrimitive?.contentOrNull?.trim()
+        val rawName = runCatching { obj?.get("name")?.jsonPrimitive?.contentOrNull?.trim() }.getOrNull()
         val entry = rawName?.let { resolveEntry(it, byName, catalog) }
-        val args = obj?.get("arguments")?.let(::coerceArgumentsObject) ?: JsonObject(emptyMap())
-        entry != null && runCatching { entry.tool.needsApproval(args) }.getOrDefault(false)
+        val args = runCatching { obj?.get("arguments")?.let(::coerceArgumentsObject) ?: JsonObject(emptyMap()) }
+            .getOrNull()
+        if (entry == null || args == null) {
+            // 畸形入参交给 execute 阶段向模型返回可读错误，不在这里抛异常打断整轮生成
+            false
+        } else {
+            // 目标工具自身审批判断异常时 fail-closed，避免静默绕过审批
+            runCatching { entry.tool.needsApproval(args) }.getOrDefault(true)
+        }
     },
     execute = { input ->
         val obj = input.jsonObject

@@ -405,6 +405,18 @@ test("toolHarness 默认开启，支持自定义下发并拦截非法阈值", ()
   const invalid = baseConfig();
   invalid.toolHarness = { onDemandTools: true, onDemandThreshold: -1, codeMode: true };
   assert.ok(validate(invalid).some((error) => error.includes("onDemandThreshold")));
+
+  // 超过上限（避免客户端 Int 溢出）必须被拒绝
+  const overflow = baseConfig();
+  overflow.toolHarness = { onDemandTools: true, onDemandThreshold: 100000000000, codeMode: true };
+  assert.ok(validate(sanitize(overflow)).some((error) => error.includes("onDemandThreshold")));
+
+  // 字符串 "false" 不得被静默转成 true，应被 validate 拦截
+  const badBool = baseConfig();
+  badBool.toolHarness = { onDemandTools: "false", onDemandThreshold: 8, codeMode: "false" };
+  const badBoolErrors = validate(sanitize(badBool));
+  assert.ok(badBoolErrors.some((error) => error.includes("onDemandTools")));
+  assert.ok(badBoolErrors.some((error) => error.includes("codeMode")));
 });
 
 // 放在最后：会把全局失败预算打满
