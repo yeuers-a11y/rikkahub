@@ -21,6 +21,8 @@ class SshConnectionPool(
     sweepIntervalMillis: Long = DEFAULT_SWEEP_INTERVAL_MS,
     /** 打开 channel 并等待请求回应的超时 */
     private val channelTimeoutMillis: Int = SshConnection.DEFAULT_CHANNEL_TIMEOUT_MS,
+    /** 单条 SSH 连接最多并发打开的 exec/shell channel 数量, 避免打满服务端 MaxSessions */
+    private val maxConcurrentChannels: Int = SshConnection.DEFAULT_MAX_CONCURRENT_CHANNELS,
 ) : Closeable {
     private val connections = ConcurrentHashMap<String, PooledConnection>()
 
@@ -83,7 +85,16 @@ class SshConnectionPool(
             block(pooled.connection)
         } catch (e: Exception) {
             if (e.isInterruption()) throw e
-            val channelFailed = e is SshChannelOpenException
+            val channelOpenError = e as? SshChannelOpenException
+            if (channelOpenError != null &&
+                channelOpenError.sessionAlive &&
+                pooled.connection.isConnected &&
+                pooled.activeCount > 1
+            ) {
+                // 连接本身仍存活且有其他终端/进程正在复用, 避免因服务端 MaxSessions 满而踢断整条连接
+                throw e
+            }
+            val channelFailed = channelOpenError != null
             if (pooled.connection.isConnected && !channelFailed) throw e
             evict(id, pooled)
             if (!retry && !channelFailed) throw e
@@ -121,9 +132,18 @@ class SshConnectionPool(
         return try {
             open(pooled.connection, pooled::release)
         } catch (e: Exception) {
+            val hasOtherActiveUses = pooled.activeCount > 1
             pooled.release()
             if (e.isInterruption()) throw e
-            val channelFailed = e is SshChannelOpenException
+            val channelOpenError = e as? SshChannelOpenException
+            if (channelOpenError != null &&
+                channelOpenError.sessionAlive &&
+                pooled.connection.isConnected &&
+                hasOtherActiveUses
+            ) {
+                throw e
+            }
+            val channelFailed = channelOpenError != null
             if (pooled.connection.isConnected && !channelFailed) throw e
             evict(id, pooled)
             if (!channelFailed) throw e
@@ -156,7 +176,7 @@ class SshConnectionPool(
             }
             // 被取消时放弃等待, 之后建好的连接直接关掉
             val connection = awaitInterruptibly(
-                step = { SshConnection.open(config, channelTimeoutMillis) },
+                step = { SshConnection.open(config, channelTimeoutMillis, maxConcurrentChannels) },
                 onAbandoned = { it.close() },
             )
             val pooled = PooledConnection(connection).also { it.retain() }
@@ -200,6 +220,9 @@ class SshConnectionPool(
         @Volatile
         private var lastUsedAt = System.nanoTime()
 
+        val activeCount: Int
+            get() = activeUses.get()
+
         fun retain() {
             activeUses.incrementAndGet()
         }
@@ -214,7 +237,7 @@ class SshConnectionPool(
     }
 
     private companion object {
-        const val DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000L
+        const val DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000L
         const val DEFAULT_SWEEP_INTERVAL_MS = 30_000L
     }
 }

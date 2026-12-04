@@ -22,6 +22,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.InterruptedIOException
 import java.io.OutputStream
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.Base64
@@ -31,6 +32,8 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.Semaphore
+import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
@@ -46,10 +49,14 @@ internal class SshConnection private constructor(
     private val session: Session,
     val hostKey: SshHostKey,
     private val channelTimeoutMillis: Int,
+    maxConcurrentChannels: Int,
 ) : Closeable {
     private val sftpLock = ReentrantLock()
     private var sftpChannel: ChannelSftp? = null
     private val ensuredDirs = ConcurrentHashMap.newKeySet<String>()
+
+    // 限制单条连接同时打开的 exec/shell channel 数量, 避免触发服务端 MaxSessions 上限
+    private val channelSlots = Semaphore(maxConcurrentChannels.coerceAtLeast(1), true)
 
     val isConnected: Boolean
         get() = session.isConnected
@@ -79,11 +86,21 @@ internal class SshConnection private constructor(
         }
     }
 
-    private fun openSftpChannel(): ChannelSftp {
-        val channel = openChannel { session.openChannel("sftp") as ChannelSftp }
-        connectChannel(step = { openChannel { channel.connect(channelTimeoutMillis) } }, onAbandoned = channel::disconnect)
-        return channel
-    }
+    private fun openSftpChannel(): ChannelSftp = openChannelWithRetry(
+        createAndConnect = {
+            val channel = openChannel { session.openChannel("sftp") as ChannelSftp }
+            try {
+                connectChannel(
+                    step = { openChannel { channel.connect(channelTimeoutMillis) } },
+                    onAbandoned = channel::disconnect,
+                )
+                channel
+            } catch (e: Exception) {
+                if (!e.isInterruption()) runCatching { channel.disconnect() }
+                throw e
+            }
+        },
+    )
 
     /**
      * 在后台连接 channel, 被取消时放弃等待: 之后连上了就用 [onAbandoned] 关掉 channel; 失败了则断开整条连接。
@@ -101,66 +118,110 @@ internal class SshConnection private constructor(
         ensuredDirs += dir
     }
 
-    fun exec(command: String, timeoutMillis: Long, stdin: ByteArray? = null): WorkspaceCommandResult {
-        val channel = openChannel { session.openChannel("exec") as ChannelExec }
-        channel.setCommand(command)
-        // 输入流必须在 connect 之前取, 否则开头的输出会丢
-        val stdoutStream = channel.inputStream
-        val stderrStream = channel.extInputStream
-        channel.connectExec()
-        val stdout = StreamCollector(stdoutStream)
-        val stderr = StreamCollector(stderrStream)
-        // 没有 stdin 时立即发送 EOF, 避免按 isatty 判断的工具一直等待输入
-        val stdinWriter = if (stdin != null) {
-            StreamWriter(channel.outputStream, stdin)
-        } else {
-            runCatching { channel.outputStream.close() }
-            null
-        }
+    fun exec(
+        command: String,
+        timeoutMillis: Long,
+        stdin: ByteArray? = null,
+        bypassSlotLimit: Boolean = false,
+    ): WorkspaceCommandResult {
+        if (!bypassSlotLimit) acquireChannelSlot()
         try {
-            val deadline = System.nanoTime() + timeoutMillis * 1_000_000
-            while (!channel.isClosed && System.nanoTime() < deadline) {
-                Thread.sleep(EXEC_POLL_INTERVAL_MS)
+            val (channel, streams) = openChannelWithRetry {
+                val execChannel = openChannel { session.openChannel("exec") as ChannelExec }
+                execChannel.setCommand(command)
+                // 输入流必须在 connect 之前取, 否则开头的输出会丢
+                val stdoutStream = execChannel.inputStream
+                val stderrStream = execChannel.extInputStream
+                try {
+                    execChannel.connectExec()
+                } catch (e: Exception) {
+                    if (!e.isInterruption()) runCatching { execChannel.disconnect() }
+                    throw e
+                }
+                execChannel to (stdoutStream to stderrStream)
             }
-            val finished = channel.isClosed
-            if (!finished) {
+            val (stdoutStream, stderrStream) = streams
+            val stdout = StreamCollector(stdoutStream)
+            val stderr = StreamCollector(stderrStream)
+            // 没有 stdin 时立即发送 EOF, 避免按 isatty 判断的工具一直等待输入
+            val stdinWriter = if (stdin != null) {
+                StreamWriter(channel.outputStream, stdin)
+            } else {
+                runCatching { channel.outputStream.close() }
+                null
+            }
+            try {
+                val deadline = System.nanoTime() + timeoutMillis * 1_000_000
+                while (!channel.isClosed && System.nanoTime() < deadline) {
+                    Thread.sleep(EXEC_POLL_INTERVAL_MS)
+                }
+                val finished = channel.isClosed
+                if (!finished) {
+                    channel.kill()
+                }
+                stdinWriter?.join(1_000)
+                stdout.join(1_000)
+                stderr.join(1_000)
+                return WorkspaceCommandResult(
+                    exitCode = if (finished) channel.exitStatus else -1,
+                    stdout = stdout.text(),
+                    stderr = stderr.text(),
+                    timedOut = !finished,
+                    truncated = stdout.truncated || stderr.truncated,
+                )
+            } catch (e: InterruptedException) {
+                // 协程取消时 runInterruptible 会中断这里的等待, 关掉 channel 避免命令继续执行
                 channel.kill()
+                stdinWriter?.join(1_000)
+                stdout.join(1_000)
+                stderr.join(1_000)
+                throw e
+            } finally {
+                channel.disconnect()
             }
-            stdinWriter?.join(1_000)
-            stdout.join(1_000)
-            stderr.join(1_000)
-            return WorkspaceCommandResult(
-                exitCode = if (finished) channel.exitStatus else -1,
-                stdout = stdout.text(),
-                stderr = stderr.text(),
-                timedOut = !finished,
-                truncated = stdout.truncated || stderr.truncated,
-            )
-        } catch (e: InterruptedException) {
-            // 协程取消时 runInterruptible 会中断这里的等待, 关掉 channel 避免命令继续执行
-            channel.kill()
-            stdinWriter?.join(1_000)
-            stdout.join(1_000)
-            stderr.join(1_000)
-            throw e
         } finally {
-            channel.disconnect()
+            if (!bypassSlotLimit) channelSlots.release()
         }
     }
 
     /** 在带 PTY 的 exec channel 里运行 [command], [onClose] 在 shell 关闭时调用 */
     fun openShell(command: String, columns: Int, rows: Int, onClose: () -> Unit): SshShell {
-        val channel = openChannel { session.openChannel("exec") as ChannelExec }
-        channel.setCommand(command)
-        channel.setPty(true)
-        channel.setPtyType(TERMINAL_TYPE, columns, rows, 0, 0)
-        channel.setTerminalMode(TERMINAL_MODES)
-        // 输入流必须在 connect 之前取, 否则开头的输出会丢
-        val input = channel.inputStream
-        val output = channel.outputStream
-        // 连接失败时 JSch 自己会清理; 被取消时后台可能还在打开, 不能提前断开, 交给 connectExec 的放弃处理
-        channel.connectExec()
-        return SshShell(channel, input, output, this, onClose)
+        acquireChannelSlot()
+        val slotReleased = AtomicBoolean(false)
+        fun releaseSlot() {
+            if (slotReleased.compareAndSet(false, true)) channelSlots.release()
+        }
+        try {
+            val (channel, streams) = openChannelWithRetry {
+                val execChannel = openChannel { session.openChannel("exec") as ChannelExec }
+                execChannel.setCommand(command)
+                execChannel.setPty(true)
+                execChannel.setPtyType(TERMINAL_TYPE, columns, rows, 0, 0)
+                execChannel.setTerminalMode(TERMINAL_MODES)
+                // 输入流必须在 connect 之前取, 否则开头的输出会丢
+                val input = execChannel.inputStream
+                val output = execChannel.outputStream
+                // 连接失败时 JSch 自己会清理; 被取消时后台可能还在打开, 不能提前断开, 交给 connectExec 的放弃处理
+                try {
+                    execChannel.connectExec()
+                } catch (e: Exception) {
+                    if (!e.isInterruption()) runCatching { execChannel.disconnect() }
+                    throw e
+                }
+                execChannel to (input to output)
+            }
+            val (input, output) = streams
+            return SshShell(channel, input, output, this) {
+                try {
+                    onClose()
+                } finally {
+                    releaseSlot()
+                }
+            }
+        } catch (e: Throwable) {
+            releaseSlot()
+            throw e
+        }
     }
 
     /** 在无 PTY 的 exec channel 里启动流式进程（支持双向 stdin/stdout/stderr），关闭时释放连接租约 */
@@ -169,50 +230,73 @@ internal class SshConnection private constructor(
         onClose: () -> Unit,
         onTerminate: (() -> Unit)? = null,
     ): WorkspaceProcess {
-        val channel = openChannel { session.openChannel("exec") as ChannelExec }
-        channel.setCommand(command)
-        // 流必须在 connect 之前取, 否则开头的输出会丢
-        val stdoutStream = channel.inputStream
-        val stderrStream = channel.extInputStream
-        val stdinStream = channel.outputStream
-        channel.connectExec()
-        val closed = AtomicBoolean(false)
-        val terminated = AtomicBoolean(false)
-        return object : WorkspaceProcess {
-            override val stdin: OutputStream = stdinStream
-            override val stdout: InputStream = stdoutStream
-            override val stderr: InputStream = stderrStream
-
-            override fun waitFor(timeoutMillis: Long): Int? {
-                val deadline = System.nanoTime() + timeoutMillis.coerceAtLeast(0L) * 1_000_000L
-                while (!channel.isClosed && System.nanoTime() < deadline) {
-                    Thread.sleep(EXEC_POLL_INTERVAL_MS)
+        acquireChannelSlot()
+        val slotReleased = AtomicBoolean(false)
+        fun releaseSlot() {
+            if (slotReleased.compareAndSet(false, true)) channelSlots.release()
+        }
+        try {
+            val (channel, streams) = openChannelWithRetry {
+                val execChannel = openChannel { session.openChannel("exec") as ChannelExec }
+                execChannel.setCommand(command)
+                // 流必须在 connect 之前取, 否则开头的输出会丢
+                val stdoutStream = execChannel.inputStream
+                val stderrStream = execChannel.extInputStream
+                val stdinStream = execChannel.outputStream
+                try {
+                    execChannel.connectExec()
+                } catch (e: Exception) {
+                    if (!e.isInterruption()) runCatching { execChannel.disconnect() }
+                    throw e
                 }
-                return if (channel.isClosed) channel.exitStatus else null
+                execChannel to Triple(stdoutStream, stderrStream, stdinStream)
             }
+            val (stdoutStream, stderrStream, stdinStream) = streams
+            val closed = AtomicBoolean(false)
+            val terminated = AtomicBoolean(false)
+            return object : WorkspaceProcess {
+                override val stdin: OutputStream = stdinStream
+                override val stdout: InputStream = stdoutStream
+                override val stderr: InputStream = stderrStream
 
-            override fun terminate() {
-                if (!terminated.compareAndSet(false, true)) return
-                // 先关闭 stdin 传递 EOF，再在父 shell 尚未退出（子进程未被过继给 PID 1）前递归杀掉整棵进程树，最后断开 channel
-                runCatching { stdinStream.close() }
-                if (onTerminate != null && session.isConnected) {
-                    runCatching { onTerminate() }
+                override fun waitFor(timeoutMillis: Long): Int? {
+                    val deadline = System.nanoTime() + timeoutMillis.coerceAtLeast(0L) * 1_000_000L
+                    while (!channel.isClosed && System.nanoTime() < deadline) {
+                        Thread.sleep(EXEC_POLL_INTERVAL_MS)
+                    }
+                    return if (channel.isClosed) channel.exitStatus else null
                 }
-                channel.kill()
-            }
 
-            override fun close() {
-                if (!closed.compareAndSet(false, true)) return
-                if (!channel.isClosed) {
-                    terminate()
-                } else {
-                    runCatching { channel.disconnect() }
+                override fun terminate() {
+                    if (!terminated.compareAndSet(false, true)) return
+                    // 先关闭 stdin 传递 EOF，再在父 shell 尚未退出（子进程未被过继给 PID 1）前递归杀掉整棵进程树，最后断开 channel
+                    runCatching { stdinStream.close() }
+                    if (onTerminate != null && session.isConnected) {
+                        runCatching { onTerminate() }
+                    }
+                    channel.kill()
                 }
-                runCatching { stdinStream.close() }
-                runCatching { stdoutStream.close() }
-                runCatching { stderrStream.close() }
-                onClose()
+
+                override fun close() {
+                    if (!closed.compareAndSet(false, true)) return
+                    try {
+                        if (!channel.isClosed) {
+                            terminate()
+                        } else {
+                            runCatching { channel.disconnect() }
+                        }
+                        runCatching { stdinStream.close() }
+                        runCatching { stdoutStream.close() }
+                        runCatching { stderrStream.close() }
+                        onClose()
+                    } finally {
+                        releaseSlot()
+                    }
+                }
             }
+        } catch (e: Throwable) {
+            releaseSlot()
+            throw e
         }
     }
 
@@ -221,15 +305,49 @@ internal class SshConnection private constructor(
         session.disconnect()
     }
 
+    private fun acquireChannelSlot() {
+        if (!channelSlots.tryAcquire(channelTimeoutMillis.toLong(), TimeUnit.MILLISECONDS)) {
+            throw IOException("Too many concurrent SSH channels active on ${config.address}")
+        }
+    }
+
+    /**
+     * 在连接仍存活时遇到服务端快速拒绝打开 channel (常见于 MaxSessions 满返回 SSH_MSG_CHANNEL_OPEN_FAILURE),
+     * 先在同一条 session 上带抖动短退避重试, 避免轻易踢断整条连接连坐杀死正在运行的终端和命令。
+     * 若单次等待已接近 channel 超时 (大概率是半开僵死连接), 则不重试, 直接交给连接池处理。
+     */
+    private fun <T> openChannelWithRetry(createAndConnect: () -> T): T {
+        var attempt = 0
+        while (true) {
+            val startedAt = System.nanoTime()
+            try {
+                return createAndConnect()
+            } catch (e: SshChannelOpenException) {
+                val elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+                val quickChannelRefusal = e.sessionAlive &&
+                    session.isConnected &&
+                    e.cause?.message == CHANNEL_NOT_OPENED_MESSAGE &&
+                    elapsedMillis < channelTimeoutMillis / 2L
+                if (!quickChannelRefusal || attempt >= CHANNEL_OPEN_MAX_RETRIES) {
+                    throw SshChannelOpenException(e.cause ?: e, sessionAlive = session.isConnected)
+                }
+                val delayMillis = CHANNEL_OPEN_RETRY_BASE_DELAY_MS * (attempt + 1) * (attempt + 1) +
+                    ThreadLocalRandom.current().nextLong(0L, RETRY_JITTER_MAX_MS)
+                Thread.sleep(delayMillis)
+                attempt++
+            }
+        }
+    }
+
     private inline fun <T> openChannel(block: () -> T): T = try {
         block()
     } catch (e: JSchException) {
-        throw SshChannelOpenException(e)
+        throw SshChannelOpenException(e, sessionAlive = session.isConnected && e.message != SESSION_DOWN_MESSAGE)
     }
 
     /**
      * 连接 exec channel。JSch 的 connect 先打开 channel, 再发送 exec 请求并等待服务器回应:
-     * 只有打开阶段的失败能确定命令还没发出去, 按 [SshChannelOpenException] 允许重连重试;
+     * 只有打开阶段的失败能确定命令还没发出去, 按 [SshChannelOpenException] 允许重试或重连重试;
      * 等待回应超时等其余失败时命令可能已经在执行, 原样抛出, 不可重复的命令不会再执行一遍。
      *
      * 后一种情况下 JSch 不会给服务器发 channel close, 远端的 channel 和进程会一直留到连接断开,
@@ -244,7 +362,12 @@ internal class SshConnection private constructor(
                     connect(channelTimeoutMillis)
                 } catch (e: JSchException) {
                     // JSch 没有区分这两个阶段的接口, 只能按打开阶段的异常信息判断
-                    if (e.message in CHANNEL_OPEN_FAILURE_MESSAGES) throw SshChannelOpenException(e)
+                    if (e.message in CHANNEL_OPEN_FAILURE_MESSAGES) {
+                        throw SshChannelOpenException(
+                            e,
+                            sessionAlive = session.isConnected && e.message != SESSION_DOWN_MESSAGE,
+                        )
+                    }
                     this@SshConnection.close()
                     throw e
                 }
@@ -269,8 +392,15 @@ internal class SshConnection private constructor(
     companion object {
         private const val CONNECT_TIMEOUT_MS = 15_000
         const val DEFAULT_CHANNEL_TIMEOUT_MS = 15_000
+        const val DEFAULT_MAX_CONCURRENT_CHANNELS = 6
         private const val KEEPALIVE_INTERVAL_MS = 15_000
-        private const val KEEPALIVE_COUNT_MAX = 3
+        // 15s * 6 = 90s 容错窗口: 保持高频探测防止 NAT/防火墙回收, 同时扛住瞬时丢包和短暂后台切回
+        private const val KEEPALIVE_COUNT_MAX = 6
+        private const val CONNECT_MAX_RETRIES = 2
+        private const val CONNECT_RETRY_BASE_DELAY_MS = 250L
+        private const val CHANNEL_OPEN_MAX_RETRIES = 2
+        private const val CHANNEL_OPEN_RETRY_BASE_DELAY_MS = 200L
+        private const val RETRY_JITTER_MAX_MS = 150L
         private const val EXEC_POLL_INTERVAL_MS = 20L
         private const val SHELL_DETECT_TIMEOUT_MS = 15_000L
         private const val TERMINAL_TYPE = "xterm-256color"
@@ -278,10 +408,17 @@ internal class SshConnection private constructor(
         // RFC 4254 的 PTY 模式编码: 开启 IUTF8 (RFC 8160 opcode 42), 让行编辑按 UTF-8 字符退格; 以 TTY_OP_END 结尾
         private val TERMINAL_MODES = byteArrayOf(42, 0, 0, 0, 1, 0)
 
-        // Channel.sendChannelOpen 失败时的异常信息, 此时 exec 请求还没发出
-        private val CHANNEL_OPEN_FAILURE_MESSAGES = setOf("session is down", "channel is not opened.")
+        private const val SESSION_DOWN_MESSAGE = "session is down"
+        private const val CHANNEL_NOT_OPENED_MESSAGE = "channel is not opened."
 
-        fun open(config: SshConnectionConfig, channelTimeoutMillis: Int = DEFAULT_CHANNEL_TIMEOUT_MS): SshConnection {
+        // Channel.sendChannelOpen 失败时的异常信息, 此时 exec 请求还没发出
+        private val CHANNEL_OPEN_FAILURE_MESSAGES = setOf(SESSION_DOWN_MESSAGE, CHANNEL_NOT_OPENED_MESSAGE)
+
+        fun open(
+            config: SshConnectionConfig,
+            channelTimeoutMillis: Int = DEFAULT_CHANNEL_TIMEOUT_MS,
+            maxConcurrentChannels: Int = DEFAULT_MAX_CONCURRENT_CHANNELS,
+        ): SshConnection {
             val target = SshEndpoint(
                 host = config.host,
                 port = config.port,
@@ -309,18 +446,39 @@ internal class SshConnection private constructor(
             // 两边的凭据都先检查, 配置有误时不必先连上跳板机
             val targetJsch = target.newJSch()
             val jumpJsch = jump?.let { it to it.newJSch() }
-            // 隧道的读超时同时充当握手超时 (直连时是 CONNECT_TIMEOUT_MS) 和 keepalive 间隔, 两者一致
-            val proxy = jumpJsch?.let { (endpoint, jsch) ->
-                JumpHostProxy(connectSession(endpoint, jsch, proxy = null).session, KEEPALIVE_INTERVAL_MS.toLong())
+            val startedAt = System.nanoTime()
+            var attempt = 0
+            while (true) {
+                var proxy: JumpHostProxy? = null
+                try {
+                    // 隧道的读超时同时充当握手超时 (直连时是 CONNECT_TIMEOUT_MS) 和 keepalive 间隔, 两者一致
+                    proxy = jumpJsch?.let { (endpoint, jsch) ->
+                        JumpHostProxy(connectSession(endpoint, jsch, proxy = null).session, KEEPALIVE_INTERVAL_MS.toLong())
+                    }
+                    val connected = connectSession(target, targetJsch, proxy)
+                    return SshConnection(
+                        config = config,
+                        session = connected.session,
+                        hostKey = connected.hostKey,
+                        channelTimeoutMillis = channelTimeoutMillis,
+                        maxConcurrentChannels = maxConcurrentChannels,
+                    )
+                } catch (e: Exception) {
+                    // 目标主机连接失败时 JSch 会关掉 proxy, 这里兜底, 保证跳板机的连接不会遗留
+                    proxy?.close()
+                    val elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startedAt)
+                    if (attempt >= CONNECT_MAX_RETRIES ||
+                        elapsedMillis >= CONNECT_TIMEOUT_MS ||
+                        !e.isRetryableConnectFailure()
+                    ) {
+                        throw e
+                    }
+                    val delayMillis = CONNECT_RETRY_BASE_DELAY_MS * (attempt + 1) * (attempt + 1) +
+                        ThreadLocalRandom.current().nextLong(0L, RETRY_JITTER_MAX_MS)
+                    Thread.sleep(delayMillis)
+                    attempt++
+                }
             }
-            val connected = try {
-                connectSession(target, targetJsch, proxy)
-            } catch (e: Exception) {
-                // 目标主机连接失败时 JSch 会关掉 proxy, 这里兜底, 保证跳板机的连接不会遗留
-                proxy?.close()
-                throw e
-            }
-            return SshConnection(config, connected.session, connected.hostKey, channelTimeoutMillis)
         }
 
         private fun SshEndpoint.newJSch(): JSch {
@@ -365,7 +523,11 @@ internal class SshConnection private constructor(
                 }
                 setServerAliveInterval(KEEPALIVE_INTERVAL_MS)
                 serverAliveCountMax = KEEPALIVE_COUNT_MAX
-                if (proxy != null) setProxy(proxy)
+                if (proxy != null) {
+                    setProxy(proxy)
+                } else {
+                    setSocketFactory(KeepAliveSocketFactory(CONNECT_TIMEOUT_MS))
+                }
             }
             try {
                 session.connect(CONNECT_TIMEOUT_MS)
@@ -542,8 +704,56 @@ private class TunnelInputStream(private val readTimeoutMillis: Long) : InputStre
     }
 }
 
-/** 打开 channel 失败, 请求还没有发到服务器, 重连后重试是安全的 */
-internal class SshChannelOpenException(cause: Throwable) : IOException(cause.message, cause)
+/** 打开 channel 失败, 请求还没有发到服务器, 重试或重连后重试是安全的 */
+internal class SshChannelOpenException(
+    cause: Throwable,
+    /** 打开失败时底层 SSH session 是否仍处于连接状态 */
+    val sessionAlive: Boolean = false,
+) : IOException(cause.message, cause)
+
+/** 为直连 TCP socket 开启 SO_KEEPALIVE, 同时保留明确的 TCP 建连超时 */
+private class KeepAliveSocketFactory(private val connectTimeoutMillis: Int) : SocketFactory {
+    override fun createSocket(host: String, port: Int): Socket {
+        val socket = Socket()
+        try {
+            socket.keepAlive = true
+            socket.connect(InetSocketAddress(host, port), connectTimeoutMillis)
+            return socket
+        } catch (e: Exception) {
+            runCatching { socket.close() }
+            throw e
+        }
+    }
+
+    override fun getInputStream(socket: Socket): InputStream = socket.inputStream
+
+    override fun getOutputStream(socket: Socket): OutputStream = socket.outputStream
+}
+
+/**
+ * 判断建连异常是否属于可短退避重试的瞬态故障 (例如服务端 MaxStartups 满随机丢包/断连)。
+ * 排除主机密钥拒绝、认证失败、用户取消以及跳板机明确拒绝转发等确定性错误。
+ */
+private fun Throwable.isRetryableConnectFailure(): Boolean {
+    if (this is SshUnknownHostKeyException || this is SshHostKeyChangedException) return false
+    if (isInterruption()) return false
+    val messages = generateSequence(this) { it.cause }
+        .mapNotNull { it.message?.lowercase() }
+        .toList()
+    if (messages.any { msg ->
+            "auth fail" in msg ||
+                "auth cancel" in msg ||
+                "userauth fail" in msg ||
+                "administratively prohibited" in msg ||
+                "open failed" in msg ||
+                "unknownhost" in msg ||
+                "nodename nor servname" in msg
+        }
+    ) {
+        return false
+    }
+    return true
+}
 
 // JSch 等服务器回应时会吞掉线程中断, 这类步骤放到这里的线程上执行, 见 awaitInterruptibly
 private val blockingSteps: ExecutorService = Executors.newCachedThreadPool { runnable ->

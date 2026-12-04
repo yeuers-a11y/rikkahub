@@ -351,6 +351,22 @@ systemd 的日志走 journald，没有外接卷的坑。
 - **不需要 proot**：proot 只用于手机本地的工作区，SSH 工作区是直接在远端系统上跑的。
 - **用跳板机时，跳板机的 sshd 必须允许 TCP 转发**（`AllowTcpForwarding yes`，默认是 yes），
   否则隧道开不起来，报错是 `jump host could not open a tunnel to host:port`。
+- **多人共用一台机器时，务必调大 sshd 并发上限并开启服务端保活**。OpenSSH 默认的
+  `MaxStartups 10:30:100` 和 `MaxSessions 10` 偏小，多客户端并发建连或同时开终端/跑命令时
+  容易触发服务端随机丢弃握手或拒绝新 channel；建议在 `/etc/ssh/sshd_config`（或
+  `/etc/ssh/sshd_config.d/99-rikkahub.conf`）中按在线人数调优并重载 `sshd`：
+
+```sshdconfig
+# 并发未认证连接上限与单连接并发通道上限（按实际人数调整）
+MaxStartups 50:30:200
+MaxSessions 50
+
+# 服务端保活：每 30 秒探测一次，连续 6 次（180 秒）无回应再清理死连接
+TCPKeepAlive yes
+ClientAliveInterval 30
+ClientAliveCountMax 6
+```
+
 - **工作根目录**。下面用 `/srv/rikkahub`：
 
 ```bash
@@ -586,6 +602,7 @@ API Key 或 MCP Token 泄漏了：在管理页换一份 → 保存并下发 → 
 | 管理页打不开但服务在跑 | Basic 认证弹框被拦 | 密码在 `.local/config/admin-password.txt` |
 | 换了一个用户，所有人一起被限流 | 代理没配 `TRUSTED_PROXIES`，所有人算同一个 IP | 填上代理地址 |
 | 远程工作区连上就报 `Path does not exist` | 远端机器上没建这个用户的子目录 | 按 8.2 建目录 |
+| 远程工作区偶发断联、握手超时或打开命令失败 | 多人共用机器撞到 sshd 默认 `MaxStartups` / `MaxSessions` 上限，或中间网络缺少保活 | 按 8.1 调大 `MaxStartups`、`MaxSessions` 并配置 `ClientAliveInterval` / `ClientAliveCountMax` 后重载 `sshd` |
 | 远程工作区提示主机密钥不匹配 | 下发的 `hostKey` 和实际服务器对不上 | 重新 `ssh-keyscan` 填 |
 | 代码模式在远端报 `python3 is not installed` | 远端没装解释器 | 远端装 `python3` 或 `node` |
 | 手改 JSON 写坏了 | 下发接口会退回上一份可用配置并记日志 | 用 `POST /api/config/bump` 校验，服务端会拒绝坏配置而不是推出去 |

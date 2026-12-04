@@ -3,10 +3,18 @@ package me.rerere.workspace.ssh
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.KeyPair
 import me.rerere.workspace.WorkspaceStorageArea
+import org.apache.sshd.client.future.DefaultOpenFuture
+import org.apache.sshd.client.future.OpenFuture
+import org.apache.sshd.common.SshConstants
+import org.apache.sshd.common.channel.Channel
+import org.apache.sshd.common.session.Session
+import org.apache.sshd.common.util.buffer.Buffer
+import org.apache.sshd.core.CoreModuleProperties
 import org.apache.sshd.server.SshServer
 import org.apache.sshd.server.auth.password.PasswordAuthenticator
 import org.apache.sshd.server.auth.pubkey.PublickeyAuthenticator
 import org.apache.sshd.server.channel.ChannelSession
+import org.apache.sshd.server.channel.ChannelSessionFactory
 import org.apache.sshd.server.command.Command
 import org.apache.sshd.server.command.CommandFactory
 import org.apache.sshd.server.keyprovider.SimpleGeneratorHostKeyProvider
@@ -27,7 +35,11 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
 import java.util.Base64
+import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -63,6 +75,9 @@ class SshWorkspaceBackendTest {
     private val stalledSftpOpenEntered = CountDownLatch(1)
     private val stalledSftpOpenRelease = CountDownLatch(1)
 
+    // 模拟服务端 MaxSessions 满返回 SSH_MSG_CHANNEL_OPEN_FAILURE 的次数
+    private val rejectChannelOpensRemaining = AtomicInteger()
+
     @Before
     fun setUp() {
         remoteDir = tempFolder.newFolder("remote").canonicalFile
@@ -85,6 +100,35 @@ class SshWorkspaceBackendTest {
                 (username == USER || username == SLOW_USER) && password == PASSWORD
             }
             publickeyAuthenticator = PublickeyAuthenticator { username, _, _ -> username == KEY_USER }
+            channelFactories = listOf(
+                object : ChannelSessionFactory() {
+                    override fun createChannel(session: Session): Channel =
+                        object : ChannelSession() {
+                            override fun open(
+                                recipient: Long,
+                                rwSize: Long,
+                                packetSize: Long,
+                                buffer: Buffer,
+                            ): OpenFuture {
+                                val remaining = rejectChannelOpensRemaining.getAndUpdate {
+                                    if (it > 0) it - 1 else 0
+                                }
+                                if (remaining > 0) {
+                                    return DefaultOpenFuture(this, futureLock).apply {
+                                        setException(
+                                            org.apache.sshd.common.channel.exception.SshChannelOpenException(
+                                                channelId,
+                                                SshConstants.SSH_OPEN_RESOURCE_SHORTAGE,
+                                                "MaxSessions exceeded",
+                                            ),
+                                        )
+                                    }
+                                }
+                                return super.open(recipient, rwSize, packetSize, buffer)
+                            }
+                        }
+                },
+            )
             subsystemFactories = listOf(
                 object : SftpSubsystemFactory() {
                     // SSHD 在创建 subsystem 之后才回应请求, 在这里等待就能推迟回应
@@ -610,6 +654,139 @@ class SshWorkspaceBackendTest {
         assertEquals(null, exitCode.get())
         assertTrue(shell.connectionLost)
         shell.close()
+    }
+
+    @Test
+    fun concurrentCommandsQueueWithinChannelLimit() {
+        CoreModuleProperties.MAX_CONCURRENT_CHANNELS.set(server, 3)
+        SshConnectionPool(maxConcurrentChannels = 2).use { limitedPool ->
+            val backend = backend(pool = limitedPool)
+            val results = Collections.synchronizedList(mutableListOf<Result<String>>())
+            val workers = (1..4).map { idx ->
+                thread {
+                    results += runCatching {
+                        backend.executeCommand(
+                            command = "sleep 0.2; echo ok-$idx",
+                            cwd = "",
+                            timeoutMillis = 10_000,
+                            stdin = null,
+                        ).stdout.trim()
+                    }
+                }
+            }
+            workers.forEach { it.join(15_000) }
+            assertEquals(4, results.size)
+            assertEquals(
+                setOf("ok-1", "ok-2", "ok-3", "ok-4"),
+                results.map { it.getOrThrow() }.toSet(),
+            )
+            assertEquals(1, server.activeSessions.size)
+        }
+    }
+
+    @Test
+    fun channelOpenRefusalRetriesAndDoesNotDropActiveShell() {
+        val backend = backend()
+        val shell = backend.openShell(columns = 80, rows = 24)
+        try {
+            // 1) 瞬时拒绝 2 次 SSH_MSG_CHANNEL_OPEN_FAILURE: 客户端在同一条 session 上退避重试后成功
+            rejectChannelOpensRemaining.set(2)
+            assertEquals(
+                "retried-ok",
+                backend.executeCommand(
+                    command = "echo retried-ok",
+                    cwd = "",
+                    timeoutMillis = 5_000,
+                    stdin = null,
+                ).stdout.trim(),
+            )
+            assertEquals(1, server.activeSessions.size)
+            assertFalse(shell.connectionLost)
+
+            // 2) 持续拒绝超过重试次数: 抛出异常, 但不连坐踢断正在运行的终端和连接
+            rejectChannelOpensRemaining.set(10)
+            assertThrows(Exception::class.java) {
+                backend.executeCommand("echo blocked", cwd = "", timeoutMillis = 5_000, stdin = null)
+            }
+            rejectChannelOpensRemaining.set(0)
+
+            assertTrue(pool.isConnected(WORKSPACE_ID))
+            assertFalse(shell.connectionLost)
+            val reader = shell.inputStream.bufferedReader()
+            shell.outputStream.write("echo still-alive\n".toByteArray())
+            shell.outputStream.flush()
+            assertEquals("still-alive", reader.readLine())
+
+            // 服务端恢复通道配额后, 原连接继续可用, 没有重连
+            assertEquals(
+                "after-release",
+                backend.executeCommand(
+                    command = "echo after-release",
+                    cwd = "",
+                    timeoutMillis = 5_000,
+                    stdin = null,
+                ).stdout.trim(),
+            )
+            assertEquals(1, server.activeSessions.size)
+        } finally {
+            rejectChannelOpensRemaining.set(0)
+            shell.close()
+        }
+    }
+
+    @Test
+    fun connectRetriesAfterTransientHandshakeDrop() {
+        val baseConfig = trustedConfig()
+        val attempts = AtomicInteger(0)
+        val sockets = Collections.synchronizedList(mutableListOf<Socket>())
+        ServerSocket(0, 8, InetAddress.getLoopbackAddress()).use { proxyServer ->
+            val acceptThread = thread(isDaemon = true) {
+                while (!proxyServer.isClosed) {
+                    val client = runCatching { proxyServer.accept() }.getOrNull() ?: break
+                    sockets += client
+                    val n = attempts.incrementAndGet()
+                    if (n == 1) {
+                        // 模拟服务端 MaxStartups 满时 accept 后直接断连丢包
+                        runCatching { client.close() }
+                        continue
+                    }
+                    thread(isDaemon = true) {
+                        val upstream = runCatching { Socket("127.0.0.1", server.port) }.getOrNull()
+                        if (upstream == null) {
+                            runCatching { client.close() }
+                            return@thread
+                        }
+                        sockets += upstream
+                        val t1 = thread(isDaemon = true) {
+                            runCatching { client.getInputStream().copyTo(upstream.getOutputStream()) }
+                            runCatching { upstream.shutdownOutput() }
+                        }
+                        val t2 = thread(isDaemon = true) {
+                            runCatching { upstream.getInputStream().copyTo(client.getOutputStream()) }
+                            runCatching { client.shutdownOutput() }
+                        }
+                        t1.join()
+                        t2.join()
+                        runCatching { client.close() }
+                        runCatching { upstream.close() }
+                    }
+                }
+            }
+            try {
+                SshConnectionPool().use { retryPool ->
+                    val proxyConfig = baseConfig.copy(port = proxyServer.localPort)
+                    val result = backend(config = proxyConfig, pool = retryPool)
+                        .executeCommand("echo recovered", cwd = "", timeoutMillis = 10_000, stdin = null)
+                    assertEquals(0, result.exitCode)
+                    assertEquals("recovered", result.stdout.trim())
+                    assertEquals(2, attempts.get())
+                }
+            } finally {
+                runCatching { proxyServer.close() }
+                sockets.forEach { runCatching { it.close() } }
+                acceptThread.join(2_000)
+            }
+        }
     }
 
     private fun sweeperThreads(): Set<Thread> =

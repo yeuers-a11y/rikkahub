@@ -206,7 +206,7 @@ class SshWorkspaceBackend(
                 command = remoteCommand,
                 onClose = onClose,
                 onTerminate = {
-                    connection.exec(killCommand, REMOTE_KILL_TIMEOUT_MS)
+                    connection.exec(killCommand, REMOTE_KILL_TIMEOUT_MS, bypassSlotLimit = true)
                 },
             )
         }
