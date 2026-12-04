@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.datastore
 
 import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.asr.ASRProviderSetting
 import me.rerere.rikkahub.data.model.Assistant
@@ -72,6 +73,20 @@ fun Settings.getSelectedASRProvider(): ASRProviderSetting? {
     return selectedASRProviderId?.let { id ->
         asrProviders.find { it.id == id }
     } ?: asrProviders.firstOrNull()
+}
+
+/**
+ * 翻译使用的模型。
+ *
+ * 翻译页不再提供模型选择，优先用设置里的翻译模型；没配置或模型已删除时回退到聊天模型，
+ * 再不行就用第一个聊天模型。
+ */
+fun Settings.getTranslationModel(): Model? {
+    return findModelById(translateModeId)
+        ?: findModelById(chatModelId)
+        ?: providers.asSequence()
+            .flatMap { it.models.asSequence() }
+            .firstOrNull { it.type == ModelType.CHAT }
 }
 
 /**

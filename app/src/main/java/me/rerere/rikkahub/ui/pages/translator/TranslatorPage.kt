@@ -66,7 +66,6 @@ import androidx.paging.compose.collectAsLazyPagingItems
 import androidx.paging.compose.itemKey
 import me.rerere.ui.toast.ToastType
 import kotlinx.coroutines.launch
-import me.rerere.ai.provider.ModelType
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDataTransferVertical
 import me.rerere.hugeicons.stroke.ArrowDown01
@@ -78,8 +77,7 @@ import me.rerere.hugeicons.stroke.Share08
 import me.rerere.hugeicons.stroke.Stop
 import me.rerere.hugeicons.stroke.Translate
 import me.rerere.rikkahub.R
-import me.rerere.rikkahub.data.datastore.findModelById
-import me.rerere.rikkahub.ui.components.ai.ModelSelector
+import me.rerere.rikkahub.data.datastore.getTranslationModel
 import me.rerere.rikkahub.ui.components.ai.TranslationLanguages
 import me.rerere.rikkahub.ui.components.ai.translationLanguageName
 import me.rerere.rikkahub.ui.components.nav.BackButton
@@ -108,7 +106,7 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
     val errorText = stringResource(R.string.translator_page_error)
 
     // settings.init 为 true 时设置还没加载完，这时不提示没选模型
-    val modelMissing = !settings.init && settings.providers.findModelById(settings.translateModeId) == null
+    val modelMissing = !settings.init && settings.getTranslationModel() == null
 
     LaunchedEffect(Unit) {
         vm.errorFlow.collect { error ->
@@ -124,17 +122,6 @@ fun TranslatorPage(vm: TranslatorVM = koinViewModel()) {
                 },
                 navigationIcon = {
                     BackButton()
-                },
-                actions = {
-                    ModelSelector(
-                        modelId = settings.translateModeId,
-                        onSelect = {
-                            vm.updateSettings { latest -> latest.copy(translateModeId = it.id) }
-                        },
-                        providers = settings.providers,
-                        type = ModelType.CHAT,
-                        onlyIcon = true,
-                    )
                 }
             )
         },
