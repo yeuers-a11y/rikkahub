@@ -167,7 +167,7 @@ internal class RemoteEnvironmentCache(
     }
 
     private companion object {
-        const val DEFAULT_FAILURE_TTL_MS = 60_000L
+        const val DEFAULT_FAILURE_TTL_MS = 15_000L
     }
 }
 

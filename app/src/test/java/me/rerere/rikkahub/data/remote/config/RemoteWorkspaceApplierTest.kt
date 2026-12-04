@@ -57,10 +57,17 @@ class RemoteWorkspaceApplierTest {
         remoteDir = remoteDir,
     )
 
-    private fun applier(dao: WorkspaceDAO) = RemoteWorkspaceApplier(
+    private fun applier(
+        dao: WorkspaceDAO,
+        encrypt: (String) -> String = { it },
+        decrypt: (String) -> String = { it },
+        onConnectionInvalidated: (String) -> Unit = {},
+    ) = RemoteWorkspaceApplier(
         dao = dao,
         sshPool = null,
-        encrypt = { it },
+        encrypt = encrypt,
+        decrypt = decrypt,
+        onConnectionInvalidated = onConnectionInvalidated,
     )
 
     @Test
@@ -225,6 +232,90 @@ class RemoteWorkspaceApplierTest {
             val settings = dao.getById(id)!!.sshSettings()!!
             assertEquals("ssh-ed25519", settings.hostKey?.type)
             assertEquals("确认过的公钥", settings.hostKey?.key)
+        }
+    }
+
+    @Test
+    fun `连接参数未变化时重复同步不会断开连接池也不会改写密文`() {
+        runBlocking {
+            val dao = FakeWorkspaceDAO()
+            var nonce = 0
+            val invalidated = mutableListOf<String>()
+            val applier = applier(
+                dao = dao,
+                // 模拟 AES-GCM 随机 IV: 每次加密同一明文都会产出不同密文
+                encrypt = { plain -> "v${++nonce}:$plain" },
+                decrypt = { cipher -> cipher.substringAfter(':') },
+                onConnectionInvalidated = { invalidated += it },
+            )
+            val id = RemoteConfigIds.of("dev-box").toString()
+
+            val first = applier.apply(listOf(remoteWorkspace(locked = true)))
+            assertEquals(1, first.added)
+            val savedSshConfig = dao.getById(id)!!.sshConfig
+
+            val second = applier.apply(listOf(remoteWorkspace(locked = true)))
+            assertEquals(0, second.updated)
+            assertEquals(1, second.skipped)
+            assertTrue("dev-box" in second.managedKeys)
+            assertEquals(savedSshConfig, dao.getById(id)!!.sshConfig)
+            assertTrue(invalidated.isEmpty())
+        }
+    }
+
+    @Test
+    fun `仅名称或技能目录变化时更新元数据但不断开连接池`() {
+        runBlocking {
+            val dao = FakeWorkspaceDAO()
+            var nonce = 0
+            val invalidated = mutableListOf<String>()
+            val applier = applier(
+                dao = dao,
+                encrypt = { plain -> "v${++nonce}:$plain" },
+                decrypt = { cipher -> cipher.substringAfter(':') },
+                onConnectionInvalidated = { invalidated += it },
+            )
+            val id = RemoteConfigIds.of("dev-box").toString()
+
+            applier.apply(listOf(remoteWorkspace(locked = true)))
+            val originalEncryptedPassword = dao.getById(id)!!.sshSettings()!!.encryptedPassword
+
+            val updated = applier.apply(
+                listOf(
+                    remoteWorkspace(locked = true).copy(
+                        name = "新名称",
+                        remoteSkillsDir = "/srv/skills/published",
+                    )
+                )
+            )
+            assertEquals(1, updated.updated)
+            assertEquals("新名称", dao.getById(id)!!.name)
+            assertEquals("/srv/skills/published", dao.getById(id)!!.sshSettings()!!.remoteSkillsDir)
+            assertEquals(originalEncryptedPassword, dao.getById(id)!!.sshSettings()!!.encryptedPassword)
+            assertTrue(invalidated.isEmpty())
+        }
+    }
+
+    @Test
+    fun `连接参数变化时更新配置并断开旧连接`() {
+        runBlocking {
+            val dao = FakeWorkspaceDAO()
+            var nonce = 0
+            val invalidated = mutableListOf<String>()
+            val applier = applier(
+                dao = dao,
+                encrypt = { plain -> "v${++nonce}:$plain" },
+                decrypt = { cipher -> cipher.substringAfter(':') },
+                onConnectionInvalidated = { invalidated += it },
+            )
+            val id = RemoteConfigIds.of("dev-box").toString()
+
+            applier.apply(listOf(remoteWorkspace(locked = true)))
+            val result = applier.apply(listOf(remoteWorkspace(locked = true).copy(password = "new-secret")))
+
+            assertEquals(1, result.updated)
+            assertEquals(listOf(id), invalidated)
+            assertEquals("new-secret", dao.getById(id)!!.sshSettings()!!.encryptedPassword!!.substringAfter(':'))
         }
     }
 }
