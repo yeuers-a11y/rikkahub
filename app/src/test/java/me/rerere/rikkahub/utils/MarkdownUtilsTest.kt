@@ -59,4 +59,44 @@ class MarkdownUtilsTest {
     fun `skip code`() {
         assertEquals("运行 即可\n结束", "运行 `ls` 即可\n\n```kotlin\nval a = 1\n```\n\n结束".stripMarkdown())
     }
+
+    @Test
+    fun `escape tildes between digits`() {
+        assertEquals(
+            "单次查询白烧约 3\\~4k token，连查 3\\~5 次",
+            "单次查询白烧约 3~4k token，连查 3~5 次".escapeRangeTildes()
+        )
+        assertEquals("2024\\~2025 年", "2024~2025 年".escapeRangeTildes())
+        assertEquals("1\\~2~abc~3", "1~2~abc~3".escapeRangeTildes())
+    }
+
+    @Test
+    fun `keep strikethrough tildes`() {
+        assertEquals("~删除~ 和 ~~删除~~", "~删除~ 和 ~~删除~~".escapeRangeTildes())
+        assertEquals("版本 3~beta~ 正常", "版本 3~beta~ 正常".escapeRangeTildes())
+    }
+
+    @Test
+    fun `do not escape tildes that are already escaped`() {
+        assertEquals("3\\~4k", "3\\~4k".escapeRangeTildes())
+    }
+
+    @Test
+    fun `keep tildes in code and math`() {
+        assertEquals("`1~2`", "`1~2`".escapeRangeTildes())
+        assertEquals("```\n1~2\n```", "```\n1~2\n```".escapeRangeTildes())
+        assertEquals("  ```\n1~2\n  ```", "  ```\n1~2\n  ```".escapeRangeTildes())
+        assertEquals("~~~kotlin\n1~2\n~~~", "~~~kotlin\n1~2\n~~~".escapeRangeTildes())
+        assertEquals("\$1~2\$", "\$1~2\$".escapeRangeTildes())
+        assertEquals("\$\$1~2\$\$", "\$\$1~2\$\$".escapeRangeTildes())
+        assertEquals("\\(1~2\\)", "\\(1~2\\)".escapeRangeTildes())
+    }
+
+    @Test
+    fun `keep tildes in html attributes but escape content`() {
+        assertEquals(
+            "<a href=\"1~2\">3\\~4</a>",
+            "<a href=\"1~2\">3~4</a>".escapeRangeTildes()
+        )
+    }
 }
