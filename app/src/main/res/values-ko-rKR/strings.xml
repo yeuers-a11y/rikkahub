@@ -1319,7 +1319,6 @@ mDNS 주소: .local 호스트네임을 사용하며, IP를 몰라도 같은 네�
   <string name="error_fast_model_not_found">빠른 모델을 찾을 수 없습니다. 설정에서 하나를 선택해 주세요.</string>
   <string name="error_fast_model_provider_not_found">빠른 모델의 제공자를 찾을 수 없습니다</string>
   <string name="assistant_page_clone_with_memories">기억도 함께 복사</string>
-  <string name="shortcut_media_creation">미디어 제작</string>
   <string name="media_kind_image">이미지</string>
   <string name="media_provider_type_aliyun">Alibaba Cloud Model Studio</string>
   <string name="media_provider_type_volcengine">Volcengine Ark</string>
@@ -1516,7 +1515,7 @@ mDNS 주소: .local 호스트네임을 사용하며, IP를 몰라도 같은 네�
   <string name="setting_provider_page_context_length_custom">사용자 지정</string>
   <string name="setting_media_page_asset_storage">에셋 저장소</string>
   <string name="translator_page_error">번역 실패</string>
-  <string name="translator_page_model_missing">번역 모델이 선택되지 않았습니다. 오른쪽 상단을 눌러 선택하세요.</string>
+  <string name="translator_page_model_missing">사용 가능한 번역 모델이 없습니다. 설정에서 모델을 추가하세요.</string>
   <string name="translator_page_char_count">%1$d자</string>
   <string name="translator_page_clear_input">입력 지우기</string>
   <string name="translator_page_paste">붙여넣기</string>

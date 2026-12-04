@@ -7,6 +7,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.FileProvider
+import me.rerere.rikkahub.ACTION_CAMERA_SHORTCUT
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.RouteActivity
 import java.io.File
@@ -14,19 +15,20 @@ import java.io.File
 class ShortcutHandlerActivity : ComponentActivity() {
     private var photoURI: Uri? = null
 
-    private val requestPermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
-        if (isGranted) {
-            launchCamera()
-        } else {
-            finish()
+    private val requestPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
+            if (isGranted) {
+                launchCamera()
+            } else {
+                finish()
+            }
         }
-    }
 
     private val takePictureLauncher = registerForActivityResult(ActivityResultContracts.TakePicture()) { success ->
         if (success) {
             photoURI?.let {
                 val intent = Intent(this, RouteActivity::class.java).apply {
-                    action = Intent.ACTION_SEND
+                    action = ACTION_CAMERA_SHORTCUT
                     putExtra(Intent.EXTRA_STREAM, it.toString())
                 }
                 startActivity(intent)

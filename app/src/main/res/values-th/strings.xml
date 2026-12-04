@@ -1331,7 +1331,6 @@
   <string name="error_fast_model_not_found">ไม่พบโมเดลแบบเร็ว โปรดเลือกโมเดลในการตั้งค่า</string>
   <string name="error_fast_model_provider_not_found">ไม่พบผู้ให้บริการของโมเดลแบบเร็ว</string>
   <string name="assistant_page_clone_with_memories">คัดลอกความจำด้วย</string>
-  <string name="shortcut_media_creation">การสร้างมีเดีย</string>
   <string name="media_provider_type_volcengine">Volcengine Ark</string>
   <string name="media_creation_page_summary_auto_duration">ระยะเวลาอัตโนมัติ</string>
   <string name="media_creation_page_summary_seconds">%1$d วินาที</string>
@@ -1495,7 +1494,7 @@
   <string name="setting_provider_page_context_length_custom">กำหนดเอง</string>
   <string name="setting_media_page_asset_storage">พื้นที่จัดเก็บแอสเซ็ต</string>
   <string name="translator_page_error">การแปลล้มเหลว</string>
-  <string name="translator_page_model_missing">ยังไม่ได้เลือกโมเดลสำหรับการแปล แตะที่มุมขวาบนเพื่อเลือก</string>
+  <string name="translator_page_model_missing">ไม่มีโมเดลสำหรับการแปล โปรดเพิ่มโมเดลในการตั้งค่า</string>
   <string name="translator_page_char_count">%1$d ตัวอักษร</string>
   <string name="translator_page_clear_input">ล้างข้อมูลที่ป้อน</string>
   <string name="translator_page_paste">วาง</string>

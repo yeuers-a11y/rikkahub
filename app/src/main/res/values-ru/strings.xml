@@ -1319,7 +1319,6 @@
   <string name="error_fast_model_not_found">Быстрая модель не найдена. Пожалуйста, выберите её в настройках.</string>
   <string name="error_fast_model_provider_not_found">Провайдер быстрой модели не найден</string>
   <string name="assistant_page_clone_with_memories">Также копировать память</string>
-  <string name="shortcut_media_creation">Создание медиа</string>
   <string name="media_creation_status_preparing">Загрузка ресурсов</string>
   <string name="media_creation_status_queued">В очереди</string>
   <string name="media_creation_status_running">Генерация</string>
@@ -1516,7 +1515,7 @@
   <string name="setting_provider_page_context_length_custom">Пользовательский</string>
   <string name="setting_media_page_asset_storage">Хранилище ресурсов</string>
   <string name="translator_page_error">Ошибка перевода</string>
-  <string name="translator_page_model_missing">Модель перевода не выбрана. Нажмите в правом верхнем углу, чтобы выбрать её.</string>
+  <string name="translator_page_model_missing">Нет доступной модели перевода. Добавьте модель в настройках.</string>
   <string name="translator_page_char_count">%1$d символов</string>
   <string name="translator_page_clear_input">Очистить ввод</string>
   <string name="translator_page_paste">Вставить</string>

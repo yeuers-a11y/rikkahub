@@ -1251,7 +1251,6 @@
   <string name="imggen_page_delete_images_message">Die ausgewählten Bilder (%1$d) löschen? Dies kann nicht rückgängig gemacht werden.</string>
   <string name="imggen_page_delete_images_success">Bilder gelöscht: %1$d</string>
   <string name="assistant_page_clone_with_memories">Erinnerungen ebenfalls kopieren</string>
-  <string name="shortcut_media_creation">Medienerstellung</string>
   <string name="media_creation_title">Medienerstellung</string>
   <string name="media_creation_notification_running">%1$d Aufgaben werden generiert</string>
   <string name="media_creation_notification_image_succeeded">Bildgenerierung abgeschlossen</string>
@@ -1475,7 +1474,7 @@
   <string name="setting_provider_page_context_length_custom">Benutzerdefiniert</string>
   <string name="setting_media_page_asset_storage">Asset-Speicher</string>
   <string name="translator_page_error">Übersetzung fehlgeschlagen</string>
-  <string name="translator_page_model_missing">Kein Übersetzungsmodell ausgewählt. Tippe oben rechts, um eines auszuwählen.</string>
+  <string name="translator_page_model_missing">Kein Übersetzungsmodell verfügbar. Füge in den Einstellungen ein Modell hinzu.</string>
   <string name="translator_page_char_count">%1$d Zeichen</string>
   <string name="translator_page_clear_input">Eingabe löschen</string>
   <string name="translator_page_paste">Einfügen</string>

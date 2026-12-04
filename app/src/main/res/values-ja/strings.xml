@@ -1319,7 +1319,6 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="error_fast_model_not_found">高速モデルが見つかりません。設定で選択してください。</string>
   <string name="error_fast_model_provider_not_found">高速モデルのプロバイダーが見つかりません</string>
   <string name="assistant_page_clone_with_memories">記憶もコピー</string>
-  <string name="shortcut_media_creation">メディア作成</string>
   <string name="media_creation_page_params_reset">すべてデフォルトにリセット</string>
   <string name="media_creation_page_param_aspect_ratio">アスペクト比</string>
   <string name="media_creation_page_param_aspect_ratio_hint">例: 16:9</string>
@@ -1516,7 +1515,7 @@ mDNSアドレス: .localホスト名を使用し、IPを知らなくても同じ
   <string name="setting_provider_page_context_length_custom">カスタム</string>
   <string name="setting_media_page_asset_storage">アセットストレージ</string>
   <string name="translator_page_error">翻訳に失敗しました</string>
-  <string name="translator_page_model_missing">翻訳モデルが選択されていません。右上隅をタップして選択してください。</string>
+  <string name="translator_page_model_missing">利用可能な翻訳モデルがありません。設定でモデルを追加してください。</string>
   <string name="translator_page_char_count">%1$d文字</string>
   <string name="translator_page_clear_input">入力をクリア</string>
   <string name="translator_page_paste">貼り付け</string>

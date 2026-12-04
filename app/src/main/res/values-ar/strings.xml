@@ -1317,7 +1317,6 @@
   <string name="error_fast_model_not_found">لم يتم العثور على النموذج السريع. يرجى اختيار واحد في الإعدادات.</string>
   <string name="error_fast_model_provider_not_found">لم يتم العثور على مزوّد النموذج السريع</string>
   <string name="assistant_page_clone_with_memories">نسخ الذاكرة أيضًا</string>
-  <string name="shortcut_media_creation">إنشاء الوسائط</string>
   <string name="media_creation_status_preparing">جارٍ رفع الأصول</string>
   <string name="media_creation_status_queued">في قائمة الانتظار</string>
   <string name="media_creation_status_running">جارٍ التوليد</string>
@@ -1514,7 +1513,7 @@
   <string name="setting_provider_page_context_length_custom">مخصص</string>
   <string name="setting_media_page_asset_storage">تخزين الأصول</string>
   <string name="translator_page_error">فشلت الترجمة</string>
-  <string name="translator_page_model_missing">لم يتم اختيار نموذج ترجمة. اضغط على الزاوية العلوية اليمنى لاختيار واحد.</string>
+  <string name="translator_page_model_missing">لا يوجد نموذج ترجمة متاح. أضف نموذجًا في الإعدادات.</string>
   <string name="translator_page_char_count">%1$d أحرف</string>
   <string name="translator_page_clear_input">مسح الإدخال</string>
   <string name="translator_page_paste">لصق</string>
