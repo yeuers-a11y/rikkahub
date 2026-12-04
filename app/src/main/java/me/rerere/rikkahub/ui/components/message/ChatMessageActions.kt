@@ -114,7 +114,7 @@ fun ColumnScope.ChatMessageActionButtons(
 
         if (settings.displaySetting.showDateTimeInMessage) {
             Text(
-                text = message.createdAt.toJavaLocalDateTime().toMessageTimeString(),
+                text = message.displayTime.toJavaLocalDateTime().toMessageTimeString(),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
                 maxLines = 1,

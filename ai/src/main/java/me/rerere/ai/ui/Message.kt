@@ -99,6 +99,15 @@ data class UIMessage(
     fun contextTokens(): Int? = lastRequestUsage()?.let { it.promptTokens + it.completionTokens }
 
     /**
+     * 消息在时间线上代表的时间点。
+     *
+     * 用户消息取发送时间；助手消息取最后一段内容生成完成的时间（[finishedAt]），
+     * 这样相邻两条消息的时间差就是这一轮的实际等待耗时，而不是首字延迟。
+     */
+    val displayTime: LocalDateTime
+        get() = if (role == MessageRole.ASSISTANT) finishedAt ?: createdAt else createdAt
+
+    /**
      * 用快照还原出一个只用于展示名称和图标的 [Model]
      *
      * 仅在按 [modelId] 查不到模型时使用；其余字段都是默认值，不能拿它发起请求。
