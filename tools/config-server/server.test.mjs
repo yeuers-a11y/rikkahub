@@ -19,6 +19,8 @@ import {
   maskSensitiveConfig,
   MAX_GLOBAL_FAILS_PER_HOUR,
   chargeInvalidAttempt,
+  normalizeMcpUrl,
+  normalizeMcpServers,
   resolveRemoteDir,
   sanitize,
   slugify,
@@ -417,6 +419,34 @@ test("toolHarness 默认开启，支持自定义下发并拦截非法阈值", ()
   const badBoolErrors = validate(sanitize(badBool));
   assert.ok(badBoolErrors.some((error) => error.includes("onDemandTools")));
   assert.ok(badBoolErrors.some((error) => error.includes("codeMode")));
+});
+
+// 地址里混进空白是复制粘贴时最常见的脏数据：空白会被编码成 %20 发出去，
+// ?key=xxx 这类参数直接失效，服务端表现为「连接正常，但一个工具都没有」
+test("MCP 地址里的空白字符会被去掉", () => {
+  assert.equal(
+    normalizeMcpUrl("https://mcp.amap.com/mcp?key= 189d03b5d89c14948ed35025b29214f2"),
+    "https://mcp.amap.com/mcp?key=189d03b5d89c14948ed35025b29214f2",
+  );
+  assert.equal(normalizeMcpUrl("  https://example.com/mcp \n"), "https://example.com/mcp");
+  assert.equal(normalizeMcpUrl(undefined), "");
+});
+
+test("sanitize 会顺手清掉 MCP 地址里的空白", () => {
+  const config = baseConfig();
+  config.mcpServers[0].url = "https://mcp.example.com/mcp?key= abc";
+  const cleaned = sanitize(config);
+  assert.equal(cleaned.mcpServers[0].url, "https://mcp.example.com/mcp?key=abc");
+});
+
+test("normalizeMcpServers 只动 url 字段", () => {
+  const servers = normalizeMcpServers([
+    { key: "a", url: "https://a.example.com/mcp?k= 1", name: "A" },
+    { key: "b" },
+  ]);
+  assert.equal(servers[0].url, "https://a.example.com/mcp?k=1");
+  assert.equal(servers[0].name, "A");
+  assert.deepEqual(servers[1], { key: "b" });
 });
 
 // 放在最后：会把全局失败预算打满

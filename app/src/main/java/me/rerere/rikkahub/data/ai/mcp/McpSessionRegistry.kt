@@ -450,13 +450,13 @@ internal class McpSessionRegistry(
 
     private fun createTransport(config: McpServerConfig): AbstractTransport = when (config) {
         is McpServerConfig.SseTransportServer -> SseClientTransport(
-            urlString = config.url,
+            urlString = config.url.sanitizeMcpUrl(),
             client = httpClient,
             requestBuilder = { appendResolvedHeaders(config) },
         )
 
         is McpServerConfig.StreamableHTTPServer -> StreamableHttpClientTransport(
-            url = config.url,
+            url = config.url.sanitizeMcpUrl(),
             client = httpClient,
             requestBuilder = { appendResolvedHeaders(config) },
         )

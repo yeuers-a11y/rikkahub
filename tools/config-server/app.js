@@ -2840,6 +2840,12 @@
     else if (t.tagName === "SELECT") val = t.value === "" ? null : t.value;
     else val = t.value;
 
+    // MCP 地址常是从聊天窗口粘来的，会带上空格：这些空白会被编码成 %20 发出去，
+    // key 之类的参数直接失效（服务端表现为「连接正常但一个工具都没有」）
+    if (t.dataset.path.startsWith("mcpServers.") && t.dataset.path.endsWith(".url")) {
+      val = String(val ?? "").replace(/\s+/g, "");
+    }
+
     if (t.dataset.ref) {
       const raw = t.value;
       const slash = raw.indexOf("/");

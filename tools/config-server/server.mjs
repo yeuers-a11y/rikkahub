@@ -374,6 +374,8 @@ async function readConfig() {
     lastGoodConfig.skills = Array.isArray(lastGoodConfig.skills)
       ? lastGoodConfig.skills
       : [];
+    // 地址里的空白字符是脏数据，顺手清掉再往外用（见 normalizeMcpUrl）
+    lastGoodConfig.mcpServers = normalizeMcpServers(lastGoodConfig.mcpServers);
     return lastGoodConfig;
   } catch (error) {
     if (error.code === "ENOENT") return emptyConfig();
@@ -604,6 +606,28 @@ async function writeConfig(config) {
 }
 
 /**
+ * 去掉 URL 里的空白字符。
+ *
+ * MCP 地址通常是从聊天窗口里复制粘贴的，粘贴时常会带上空格和换行
+ * （例如把 `?key=abc` 粘成 `?key= abc`）。这些空白会被编码成 %20 发出去，
+ * 服务端收到的是一个错的 key，表现是「连接正常，但一个工具都没有」——
+ * 高德地图就是这样：key 后面多一个空格，tools/list 返回空列表。
+ */
+function normalizeMcpUrl(url) {
+  return String(url ?? "").replace(/\s+/g, "");
+}
+
+/** 把一组 MCP 条目里的地址都规范化，脏数据只改 url 字段本身 */
+function normalizeMcpServers(servers) {
+  if (!Array.isArray(servers)) return servers;
+  return servers.map((mcp) => {
+    if (!mcp || typeof mcp !== "object" || typeof mcp.url !== "string") return mcp;
+    const url = normalizeMcpUrl(mcp.url);
+    return url === mcp.url ? mcp : { ...mcp, url };
+  });
+}
+
+/**
  * 按协议白名单裁剪字段。
  *
  * 后台可能存着协议升级前的旧字段（比如助手以前有 temperature），
@@ -665,6 +689,8 @@ function sanitize(config) {
     mcpServers: list(config.mcpServers).map((mcp) => {
       const item = {
         ...pick(mcp, ["key", "locked", "type", "name", "enabled", "url"]),
+        // 地址里的空白字符会被编码成 %20 发出去，key 之类的东西就废了
+        url: normalizeMcpUrl(mcp?.url),
         headers: headers(mcp.headers),
       };
       // enabledTools 存在（数组）时表示白名单模式，仅启用列表里的工具；缺省/null 表示启用全部工具
@@ -1012,14 +1038,16 @@ function validateHostKey(at, hostKey) {
 async function probeMcp({ type, url, headers }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 12000);
+  // 去掉粘贴带进来的空白：否则 key 之类的参数会被编码成 %20，服务端认不出来
+  const target = normalizeMcpUrl(url);
   const headerMap = { Accept: "application/json, text/event-stream" };
   for (const header of headers ?? []) {
     if (header?.name) headerMap[header.name] = header.value ?? "";
   }
   try {
-    if (!url) return { ok: false, error: "没有填写地址" };
+    if (!target) return { ok: false, error: "没有填写地址" };
     if (type === "sse") {
-      const response = await fetch(url, { headers: headerMap, signal: controller.signal });
+      const response = await fetch(target, { headers: headerMap, signal: controller.signal });
       const contentType = response.headers.get("content-type") ?? "";
       // 只校验响应头，立即释放 SSE 长连接避免连接泄漏
       response.body?.cancel().catch(() => {});
@@ -1032,7 +1060,7 @@ async function probeMcp({ type, url, headers }) {
       return { ok: true, status: response.status, detail: "SSE 连接已建立" };
     }
 
-    const response = await fetch(url, {
+    const response = await fetch(target, {
       method: "POST",
       headers: { ...headerMap, "Content-Type": "application/json" },
       signal: controller.signal,
@@ -1112,18 +1140,20 @@ function parseMcpRpcPayload(text, expectedId = null) {
 async function fetchMcpTools({ type, url, headers }) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
+  // 去掉粘贴带进来的空白：否则 key 之类的参数会被编码成 %20，服务端认不出来
+  const target = normalizeMcpUrl(url);
   const headerMap = { Accept: "application/json, text/event-stream" };
   for (const header of headers ?? []) {
     if (header?.name) headerMap[header.name] = header.value ?? "";
   }
   try {
-    if (!url) return { ok: false, error: "没有填写地址" };
+    if (!target) return { ok: false, error: "没有填写地址" };
     if (type === "sse") {
-      return await fetchMcpToolsViaSse(url, headerMap, controller.signal);
+      return await fetchMcpToolsViaSse(target, headerMap, controller.signal);
     }
 
     const postRpc = async (body) => {
-      const response = await fetch(url, {
+      const response = await fetch(target, {
         method: "POST",
         headers: { ...headerMap, "Content-Type": "application/json" },
         signal: controller.signal,
@@ -1194,6 +1224,15 @@ async function fetchMcpTools({ type, url, headers }) {
       if (!cursor) break;
     }
 
+    if (allTools.length === 0) {
+      // 有些服务端地址填错（比如 key 里混进空格）时会返回 200 但一个工具都没有，
+      // 不当成成功，否则管理页只会显示「已拉取 0 个工具」，看不出是哪里错了
+      return {
+        ok: false,
+        error:
+          "服务端返回了 0 个工具：地址、鉴权头或密钥可能不对（地址里的空格会被编码成 %20，密钥常因此失效）",
+      };
+    }
     return { ok: true, tools: allTools };
   } catch (error) {
     return {
@@ -2431,6 +2470,8 @@ export {
   generateUserCode,
   chargeInvalidAttempt,
   maskSensitiveConfig,
+  normalizeMcpUrl,
+  normalizeMcpServers,
   rateLimitSnapshot,
   resolveRemoteDir,
   sanitize,

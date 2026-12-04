@@ -130,6 +130,14 @@ sealed class McpServerConfig {
 /** MCP Server 的连接地址（作为 OAuth 的 canonical resource 标识）。 */
 val McpServerConfig.serverUrl: String
     get() = when (this) {
-        is McpServerConfig.SseTransportServer -> url
-        is McpServerConfig.StreamableHTTPServer -> url
+        is McpServerConfig.SseTransportServer -> url.sanitizeMcpUrl()
+        is McpServerConfig.StreamableHTTPServer -> url.sanitizeMcpUrl()
     }
+
+/**
+ * 去掉地址里的空白字符。
+ *
+ * 地址通常是从聊天窗口复制粘贴的，会带上空格和换行；这些空白会被编码成 %20 发出去，
+ * `?key=xxx` 这类参数直接失效，服务端表现为「连接正常但一个工具都没有」。
+ */
+internal fun String.sanitizeMcpUrl(): String = replace(Regex("\\s+"), "")

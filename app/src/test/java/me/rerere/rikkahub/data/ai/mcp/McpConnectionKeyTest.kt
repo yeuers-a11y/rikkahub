@@ -52,6 +52,27 @@ class McpConnectionKeyTest {
     }
 
     @Test
+    fun `url keeps only meaningful characters and drops pasted whitespace`() {
+        // 从聊天窗口粘贴的地址常带空格和换行，这些空白会被编码成 %20，
+        // ?key=xxx 这类参数直接失效（服务端表现为「连接正常但一个工具都没有」）
+        assertEquals(
+            "https://mcp.amap.com/mcp?key=189d03b5",
+            "https://mcp.amap.com/mcp?key= 189d03b5".sanitizeMcpUrl(),
+        )
+        assertEquals(
+            "https://example.com/mcp",
+            "  https://example.com/mcp \n".sanitizeMcpUrl(),
+        )
+        assertEquals(
+            "https://mcp.amap.com/mcp?key=189d03b5",
+            McpServerConfig.StreamableHTTPServer(
+                commonOptions = McpCommonOptions(name = "amap"),
+                url = "https://mcp.amap.com/mcp?key= 189d03b5",
+            ).serverUrl,
+        )
+    }
+
+    @Test
     fun `oauth token affects connection key unless manual authorization header wins`() {
         val oauth = McpOAuthState(enabled = true, accessToken = "oauth-token")
         val withOAuth = base.copy(commonOptions = base.commonOptions.copy(oauth = oauth))

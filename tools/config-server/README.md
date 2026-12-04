@@ -216,6 +216,10 @@ App 里的下发地址写死在 `REMOTE_CONFIG_ENDPOINT`，当前是 `https://se
 - `key` 不能为空、同一类目下不能重复，且只能包含字母、数字、下划线和连字符（前端用 `.` 拼表单路径，key 里不能有分隔符）
 - 提供商类型只能是 `openai` / `google` / `claude`，MCP 类型只能是 `sse` / `streamable_http`
 - MCP 的 `url` 必须以 `http://` 或 `https://` 开头
+- MCP 的 `url` 里的空白字符会被自动去掉：地址常是从聊天窗口粘贴的，会带上空格和换行，
+  这些空白会被编码成 `%20` 发出去，`?key=xxx` 这类参数直接失效，
+  表现是「连接正常，但一个工具都没有」。拉取工具时服务端返回 0 个工具也会直接报错，
+  而不是当成成功
 - 助手的 `providerKey` / `modelKey` / `mcpServerKeys` 必须指向真实存在的条目
 - 工作区的 `host` / `username` / `remoteRoot` 不能为空，`remoteRoot` 必须是绝对路径，
   端口要在 1-65535，认证方式只能是 `password` / `private_key`（选私钥时必须给私钥）
