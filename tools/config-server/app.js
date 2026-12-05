@@ -897,10 +897,10 @@
         return `<div class="panel">
           <div class="panel-head">
             <div class="panel-title">${icon(slot.icon)} ${slot.title}</div>
-            ${matched ? `<span class="badge mono">${esc(matched.model.modelId)}</span>` : ""}
+            ${matched ? `<span class="badge mono" title="${esc(matched.model.modelId)}">${esc(matched.model.modelId)}</span>` : ""}
           </div>
           <div class="panel-body">
-            <p style="margin:0 0 12px;font-size:12.5px;color:var(--muted)">${slot.desc}</p>
+            <p class="slot-desc">${slot.desc}</p>
             <div class="field">${selectHtml}</div>
             <div class="entity-tags" style="margin-top:11px">${caps}</div>
           </div>
@@ -922,7 +922,7 @@
         <p style="margin:0 0 14px;font-size:12.5px;color:var(--muted)">控制客户端的按需加载工具与工作区代码模式；客户端不暴露独立配置页，由此处统一下发管理。</p>
         <div class="grid-2">
           <div class="field">
-            <label class="toggle" style="margin-bottom:8px">
+            <label class="switch ok" style="margin-bottom:8px">
               <input type="checkbox" data-path="toolHarness.onDemandTools"${th.onDemandTools ? " checked" : ""} />
               <span>启用按需加载 MCP 工具</span>
             </label>
@@ -935,7 +935,7 @@
             }
           </div>
           <div class="field">
-            <label class="toggle" style="margin-bottom:8px">
+            <label class="switch ok" style="margin-bottom:8px">
               <input type="checkbox" data-path="toolHarness.codeMode"${th.codeMode ? " checked" : ""} />
               <span>启用工作区代码模式（code_execute）</span>
             </label>

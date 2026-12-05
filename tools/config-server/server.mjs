@@ -155,6 +155,11 @@ const MAX_FAILURE_ENTRIES = 5000;
 /** 全局失败计数：{ count, since } */
 let globalFailures = { count: 0, since: Date.now() };
 
+/** 管理页 Basic Auth 按 IP 限流，防止管理密码被暴力枚举 */
+const adminAuthFailures = new Map();
+const MAX_ADMIN_FAILS_PER_WINDOW = 10;
+const ADMIN_FAIL_WINDOW_MS = 15 * 60 * 1000;
+
 /**
  * 识别码有效期。
  *
@@ -209,6 +214,7 @@ async function loadAdminPassword() {
 
 /** 管理页和后台接口用 HTTP Basic 认证 */
 function isAuthorized(req) {
+  if (!adminPassword) return false;
   const header = req.headers.authorization ?? "";
   if (!header.startsWith("Basic ")) return false;
   const decoded = Buffer.from(header.slice(6), "base64").toString("utf8");
@@ -217,6 +223,56 @@ function isAuthorized(req) {
   const given = Buffer.from(password);
   const expected = Buffer.from(adminPassword);
   return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+
+function adminFailureState(ip, now = Date.now()) {
+  const state = adminAuthFailures.get(ip);
+  if (!state) return null;
+  if (
+    (state.until && state.until <= now) ||
+    (!state.until && now - state.since > ADMIN_FAIL_WINDOW_MS)
+  ) {
+    adminAuthFailures.delete(ip);
+    return null;
+  }
+  return state;
+}
+
+function isAdminRateLimited(ip, now = Date.now()) {
+  const state = adminFailureState(ip, now);
+  return Boolean(state && state.until && state.until > now);
+}
+
+/** 记一次管理密码试错，返回是否仍在限额内（false 表示已被临时封禁） */
+function chargeAdminAuthFailure(ip, now = Date.now()) {
+  const state = adminFailureState(ip, now) ?? { count: 0, since: now, until: 0 };
+  if (state.until && state.until > now) {
+    adminAuthFailures.set(ip, state);
+    return false;
+  }
+  state.count += 1;
+  if (state.count >= MAX_ADMIN_FAILS_PER_WINDOW) {
+    state.until = now + ADMIN_FAIL_WINDOW_MS;
+  }
+  if (adminAuthFailures.size >= MAX_FAILURE_ENTRIES && !adminAuthFailures.has(ip)) {
+    for (const [key, value] of adminAuthFailures) {
+      if (
+        (value.until && value.until <= now) ||
+        (!value.until && now - value.since > ADMIN_FAIL_WINDOW_MS)
+      ) {
+        adminAuthFailures.delete(key);
+      }
+    }
+    if (adminAuthFailures.size >= MAX_FAILURE_ENTRIES) {
+      adminAuthFailures.delete(adminAuthFailures.keys().next().value);
+    }
+  }
+  adminAuthFailures.set(ip, state);
+  return state.until === 0;
+}
+
+function clearAdminAuthFailure(ip) {
+  adminAuthFailures.delete(ip);
 }
 
 /**
@@ -376,13 +432,37 @@ async function readConfig() {
       : [];
     // 地址里的空白字符是脏数据，顺手清掉再往外用（见 normalizeMcpUrl）
     lastGoodConfig.mcpServers = normalizeMcpServers(lastGoodConfig.mcpServers);
-    return lastGoodConfig;
+    // 深拷贝返回，避免调用方就地修改污染内存兜底副本
+    return JSON.parse(JSON.stringify(lastGoodConfig));
   } catch (error) {
     if (error.code === "ENOENT") return emptyConfig();
     log({ level: "error", message: `配置文件读取失败，已退回上一份可用配置：${error.message}` });
     // 深拷贝，避免调用方（bump 等）就地修改把兜底副本也改掉
     return lastGoodConfig ? JSON.parse(JSON.stringify(lastGoodConfig)) : emptyConfig();
   }
+}
+
+/**
+ * 串行写配置文件：先读磁盘、再改、再写，并同步 published/ 技能目录，
+ * 避免并发保存、版本号递增或技能更新互相覆盖，也防止写盘失败污染 lastGoodConfig。
+ * mutator 返回 false 表示无需落盘；返回对象时用该对象覆盖写入；否则写入就地修改后的 current。
+ */
+let configWriteChain = Promise.resolve();
+function updateConfigSerialized(mutator) {
+  const run = configWriteChain.then(async () => {
+    const current = await readConfig();
+    const outcome = await mutator(current);
+    if (outcome === false) return null;
+    const next = outcome && typeof outcome === "object" ? outcome : current;
+    await writeConfig(next);
+    lastGoodConfig = JSON.parse(JSON.stringify(next));
+    await syncPublishedSkillsForConfig(next);
+    return next;
+  });
+  configWriteChain = run.catch((error) => {
+    log({ level: "error", message: `配置文件写入失败：${error.message}` });
+  });
+  return run;
 }
 
 /** 最近一次成功读到的用户表，磁盘文件坏掉时用它兜底（否则所有人都拉不到配置） */
@@ -393,7 +473,8 @@ async function readUsers() {
     const text = await fs.readFile(USERS_PATH, "utf8");
     const parsed = JSON.parse(text);
     lastGoodUsers = parsed && typeof parsed === "object" ? parsed : {};
-    return lastGoodUsers;
+    // 深拷贝返回，避免校验失败回滚时已就地修改污染内存兜底副本
+    return JSON.parse(JSON.stringify(lastGoodUsers));
   } catch (error) {
     if (error.code === "ENOENT") {
       // 文件整个不见了（比如被误删）：继续用上一份，别让所有人瞬间拿到 401
@@ -424,7 +505,7 @@ function updateUsersSerialized(mutator) {
       await writeRevokedCodes([...revoked, ...outcome.revoked]);
     }
     await writeUsers(users);
-    lastGoodUsers = users;
+    lastGoodUsers = JSON.parse(JSON.stringify(users));
   });
   // 链本身要能继续跑，但这次失败必须交给调用方：
   // 默默吞掉的话，保存失败也会回一句「保存成功」，用户还以为改好了
@@ -1257,6 +1338,8 @@ async function fetchMcpToolsViaSse(sseUrl, headerMap, signal) {
   let dataLines = [];
   let messageEndpoint = null;
   let initDone = false;
+  let currentListReqId = 2;
+  let pageCount = 0;
   const tools = [];
 
   const postToEndpoint = async (body) => {
@@ -1306,13 +1389,37 @@ async function fetchMcpToolsViaSse(sseUrl, headerMap, signal) {
               if (rpc.error) return { ok: false, error: rpc.error.message ?? "initialize 失败" };
               initDone = true;
               await postToEndpoint({ jsonrpc: "2.0", method: "notifications/initialized" }).catch(() => {});
-              await postToEndpoint({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
-            } else if (rpc?.id === 2) {
+              await postToEndpoint({
+                jsonrpc: "2.0",
+                id: currentListReqId,
+                method: "tools/list",
+                params: {},
+              });
+            } else if (initDone && rpc?.id === currentListReqId) {
               if (rpc.error) return { ok: false, error: rpc.error.message ?? "tools/list 失败" };
               for (const tool of rpc?.result?.tools ?? []) {
                 if (tool?.name) {
                   tools.push({ name: String(tool.name), description: String(tool.description ?? "") });
                 }
+              }
+              pageCount += 1;
+              const nextCursor = rpc?.result?.nextCursor;
+              if (nextCursor && pageCount < 10) {
+                currentListReqId += 1;
+                await postToEndpoint({
+                  jsonrpc: "2.0",
+                  id: currentListReqId,
+                  method: "tools/list",
+                  params: { cursor: nextCursor },
+                });
+                continue;
+              }
+              if (tools.length === 0) {
+                return {
+                  ok: false,
+                  error:
+                    "服务端返回了 0 个工具：地址、鉴权头或密钥可能不对（地址里的空格会被编码成 %20，密钥常因此失效）",
+                };
               }
               return { ok: true, tools };
             }
@@ -1347,7 +1454,9 @@ function readBody(req, maxBytes = 4 * 1024 * 1024) {
     req.on("data", (chunk) => {
       size += chunk.length;
       if (size > maxBytes) {
-        reject(new Error("请求体太大"));
+        const error = new Error("请求体太大");
+        error.status = 413;
+        reject(error);
         req.destroy();
         return;
       }
@@ -1497,28 +1606,28 @@ async function findFallbackMcpHeaders(mcpKey) {
 async function syncUpdatedSkillsToConfig(updatedEntries) {
   if (!updatedEntries || updatedEntries.length === 0) return null;
   const byName = new Map(updatedEntries.map((entry) => [entry.name, entry]));
-  const current = await readConfig();
-  let changed = false;
-  const nextSkills = (current.skills ?? []).map((item) => {
-    const entry = byName.get(item.name);
-    if (!entry) return item;
-    if (item.sha256 !== entry.sha256 || item.size !== entry.size) {
-      changed = true;
-      return {
-        ...item,
-        sha256: entry.sha256,
-        size: entry.size,
-        downloadPath: `/skills/${encodeURIComponent(entry.name)}.zip`,
-      };
-    }
-    return item;
+  const saved = await updateConfigSerialized((current) => {
+    let changed = false;
+    const nextSkills = (current.skills ?? []).map((item) => {
+      const entry = byName.get(item.name);
+      if (!entry) return item;
+      if (item.sha256 !== entry.sha256 || item.size !== entry.size) {
+        changed = true;
+        return {
+          ...item,
+          sha256: entry.sha256,
+          size: entry.size,
+          downloadPath: `/skills/${encodeURIComponent(entry.name)}.zip`,
+        };
+      }
+      return item;
+    });
+    if (!changed) return false;
+    current.skills = nextSkills;
+    current.version += 1;
+    return true;
   });
-  if (!changed) return null;
-  current.skills = nextSkills;
-  current.version += 1;
-  await writeConfig(current);
-  await syncPublishedSkillsForConfig(current);
-  return current.version;
+  return saved ? saved.version : null;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -1542,14 +1651,28 @@ const server = http.createServer(async (req, res) => {
       const rawCode = (url.searchParams.get("user") ?? "").trim();
       if (USER_CODE_PATTERN.test(rawCode)) logUserCode = rawCode;
     }
-    if (!isPublicAsset && !isClientEndpoint && !isAuthorized(req)) {
-      status = 401;
-      res.writeHead(401, {
-        "WWW-Authenticate": 'Basic realm="RikkaHub Config", charset="UTF-8"',
-        "Content-Type": "text/plain; charset=utf-8",
-      });
-      res.end("需要登录");
-      return;
+    if (!isPublicAsset && !isClientEndpoint) {
+      if (isAdminRateLimited(ip)) {
+        status = 429;
+        sendJson(res, 429, { error: "管理密码试错次数过多，请稍后再试" });
+        return;
+      }
+      if (!isAuthorized(req)) {
+        // 仅在客户端实际提交了凭据时计入试错次数，避免浏览器首次弹出登录框被误算
+        if (req.headers.authorization && !chargeAdminAuthFailure(ip)) {
+          status = 429;
+          sendJson(res, 429, { error: "管理密码试错次数过多，请稍后再试" });
+          return;
+        }
+        status = 401;
+        res.writeHead(401, {
+          "WWW-Authenticate": 'Basic realm="RikkaHub Config", charset="UTF-8"',
+          "Content-Type": "text/plain; charset=utf-8",
+        });
+        res.end("需要登录");
+        return;
+      }
+      clearAdminAuthFailure(ip);
     }
 
     if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
@@ -1784,7 +1907,7 @@ const server = http.createServer(async (req, res) => {
         baseVersion: base.version,
         revokedCodes,
         users: Object.entries(users).map(([code, user]) => {
-          const state = codeState(user);
+          const state = codeState(user, now);
           return {
             code,
             name: user.name ?? "",
@@ -1992,9 +2115,16 @@ const server = http.createServer(async (req, res) => {
       url.pathname.startsWith("/api/users/") &&
       url.pathname.endsWith("/preview")
     ) {
-      const code = decodeURIComponent(
-        url.pathname.slice("/api/users/".length, -"/preview".length),
-      ).trim();
+      let code;
+      try {
+        code = decodeURIComponent(
+          url.pathname.slice("/api/users/".length, -"/preview".length),
+        ).trim();
+      } catch {
+        status = 400;
+        sendJson(res, 400, { error: `识别码必须是 ${USER_CODE_LENGTH} 位数字` });
+        return;
+      }
       if (!USER_CODE_PATTERN.test(code)) {
         status = 400;
         sendJson(res, 400, { error: `识别码必须是 ${USER_CODE_LENGTH} 位数字` });
@@ -2021,7 +2151,14 @@ const server = http.createServer(async (req, res) => {
       // 删掉用户，并把它的码作废。
       // 作废是必须的：这个码不能再被生成出来发给另一个人，
       // 否则手上还留着旧码的人就能拉到新同事的配置（含对方的 MCP 密钥）
-      const code = decodeURIComponent(url.pathname.slice("/api/users/".length)).trim();
+      let code;
+      try {
+        code = decodeURIComponent(url.pathname.slice("/api/users/".length)).trim();
+      } catch {
+        status = 400;
+        sendJson(res, 400, { error: `识别码必须是 ${USER_CODE_LENGTH} 位数字` });
+        return;
+      }
       if (!USER_CODE_PATTERN.test(code)) {
         status = 400;
         sendJson(res, 400, { error: `识别码必须是 ${USER_CODE_LENGTH} 位数字` });
@@ -2328,16 +2465,17 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       // 如果这个技能原本在勾选下发的清单里，一并移除并推高版本，让客户端自动删除并禁用
-      const current = await readConfig();
-      const before = (current.skills ?? []).length;
-      current.skills = (current.skills ?? []).filter((item) => item.name !== skillName);
-      let configVersion = null;
-      if (current.skills.length !== before) {
+      const updated = await updateConfigSerialized((current) => {
+        const before = (current.skills ?? []).length;
+        current.skills = (current.skills ?? []).filter((item) => item.name !== skillName);
+        if (current.skills.length === before) return false;
         current.version += 1;
-        await writeConfig(current);
-        configVersion = current.version;
+        return true;
+      });
+      const configVersion = updated ? updated.version : null;
+      if (!updated) {
+        await syncPublishedSkillsForConfig(await readConfig());
       }
-      await syncPublishedSkillsForConfig(current);
       sendJson(res, 200, {
         deleted: true,
         name: skillName,
@@ -2354,53 +2492,61 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       const candidate = sanitize({ ...emptyConfig(), ...parsed });
-      const errors = validate(candidate);
-      const skillIndex = await skillStore.readIndex();
-      const enrichedSkills = enrichConfigSkills(candidate.skills, skillIndex, {
-        requireInstalled: true,
+      let errors = [];
+      const saved = await updateConfigSerialized(async (current) => {
+        errors = validate(candidate);
+        const skillIndex = await skillStore.readIndex();
+        const enrichedSkills = enrichConfigSkills(candidate.skills, skillIndex, {
+          requireInstalled: true,
+        });
+        errors.push(...enrichedSkills.errors);
+        if (errors.length > 0) return false;
+        candidate.skills = enrichedSkills.skills;
+        // 保存即发布：版本号单调递增，客户端只在版本变大时才应用
+        candidate.version = Math.max(current.version + 1, Number(candidate.version) || 0);
+        return candidate;
       });
-      errors.push(...enrichedSkills.errors);
       if (errors.length > 0) {
         status = 400;
         failure = errors.join("; ");
         sendJson(res, 400, { error: "配置校验未通过", errors });
         return;
       }
-      candidate.skills = enrichedSkills.skills;
-      const current = await readConfig();
-      // 保存即发布：版本号单调递增，客户端只在版本变大时才应用
-      candidate.version = Math.max(current.version + 1, Number(candidate.version) || 0);
-      await writeConfig(candidate);
-      await syncPublishedSkillsForConfig(candidate);
-      sendJson(res, 200, { saved: true, version: candidate.version });
+      sendJson(res, 200, { saved: true, version: saved.version });
     } else if (req.method === "POST" && url.pathname === "/api/config/bump") {
       // 手动改过 JSON 文件后调这个接口发布：必须走和 PUT /api/config 同一套
       // sanitize + validate，否则手改坏的配置会被原样推给所有手机
-      const current = sanitize(await readConfig());
-      const errors = validate(current);
-      const skillIndex = await skillStore.readIndex();
-      const enrichedSkills = enrichConfigSkills(current.skills, skillIndex, {
-        requireInstalled: true,
+      let errors = [];
+      const saved = await updateConfigSerialized(async (rawCurrent) => {
+        const current = sanitize(rawCurrent);
+        errors = validate(current);
+        const skillIndex = await skillStore.readIndex();
+        const enrichedSkills = enrichConfigSkills(current.skills, skillIndex, {
+          requireInstalled: true,
+        });
+        errors.push(...enrichedSkills.errors);
+        if (errors.length > 0) return false;
+        current.skills = enrichedSkills.skills;
+        current.version += 1;
+        return current;
       });
-      errors.push(...enrichedSkills.errors);
       if (errors.length > 0) {
         status = 400;
         failure = errors.join("; ");
         sendJson(res, 400, { error: "配置校验未通过，版本号未改动", errors });
         return;
       }
-      current.skills = enrichedSkills.skills;
-      current.version += 1;
-      await writeConfig(current);
-      await syncPublishedSkillsForConfig(current);
-      sendJson(res, 200, { version: current.version });
+      sendJson(res, 200, { version: saved.version });
     } else {
       status = 404;
       sendJson(res, 404, { error: "没有这个接口" });
     }
   } catch (error) {
-    status = 500;
-    sendJson(res, 500, { error: error.message });
+    status =
+      Number.isInteger(error?.status) && error.status >= 400 && error.status < 600
+        ? error.status
+        : 500;
+    sendJson(res, status, { error: error.message });
   } finally {
     log({
       kind: logKind,
@@ -2463,12 +2609,15 @@ export {
   applyUserOverrides,
   assignWorkspaceDirs,
   buildEffectiveUserConfig,
+  chargeAdminAuthFailure,
+  clearAdminAuthFailure,
   clientIp,
   enrichConfigSkills,
   forwardedIp,
   codeState,
   generateUserCode,
   chargeInvalidAttempt,
+  isAdminRateLimited,
   maskSensitiveConfig,
   normalizeMcpUrl,
   normalizeMcpServers,
@@ -2480,6 +2629,7 @@ export {
   touchUser,
   validate,
   KEY_PATTERN,
+  MAX_ADMIN_FAILS_PER_WINDOW,
   MAX_GLOBAL_FAILS_PER_HOUR,
   USER_CODE_PATTERN,
   CODE_TTL_DAYS,

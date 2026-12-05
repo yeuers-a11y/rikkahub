@@ -885,6 +885,7 @@ textarea.mono {
   gap: 12px;
   padding: 13px 16px;
   border-bottom: 1px solid var(--border-subtle);
+  min-height: 48px;
 }
 
 .panel-title {
@@ -894,6 +895,14 @@ textarea.mono {
   font-size: 13.5px;
   font-weight: 600;
   letter-spacing: -0.01em;
+  min-width: 0;
+}
+
+.panel-head > .badge {
+  max-width: 50%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: none;
 }
 
 .panel-sub {
@@ -909,12 +918,40 @@ textarea.mono {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
+  align-items: stretch;
 }
 
 .grid-3 {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 14px;
+  align-items: stretch;
+}
+
+.grid-2 > .panel + .panel,
+.grid-3 > .panel + .panel {
+  margin-top: 0;
+}
+
+.grid-2 > .panel,
+.grid-3 > .panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+
+.grid-2 > .panel > .panel-body,
+.grid-3 > .panel > .panel-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.slot-desc {
+  margin: 0 0 12px;
+  font-size: 12.5px;
+  color: var(--muted);
+  flex: 1;
 }
 
 .form-grid {
@@ -1017,6 +1054,7 @@ textarea.mono {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  height: 100%;
   padding: 14px 15px;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -1225,11 +1263,13 @@ textarea.mono {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+  align-items: stretch;
 }
 
 .entity-card {
   display: flex;
   flex-direction: column;
+  height: 100%;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius-md);
@@ -1257,6 +1297,7 @@ textarea.mono {
 
 .entity-title-wrap {
   min-width: 0;
+  flex: 1;
 }
 
 .entity-title-row {
@@ -1309,6 +1350,7 @@ textarea.mono {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 10px 14px;
   border-top: 1px solid var(--border-subtle);
@@ -1322,6 +1364,13 @@ textarea.mono {
   font-size: 12px;
   color: var(--muted);
   min-width: 0;
+  overflow: hidden;
+}
+
+.entity-foot-left > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .entity-foot-actions {
