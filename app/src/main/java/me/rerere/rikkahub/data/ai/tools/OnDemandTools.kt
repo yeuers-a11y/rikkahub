@@ -1408,26 +1408,36 @@ private fun resolveEntry(
     byName: Map<String, CatalogToolEntry>,
     catalog: List<CatalogToolEntry>,
 ): CatalogToolEntry? {
-    byName[rawName]?.let { return it }
+    val trimmed = rawName.trim()
+    if (trimmed.isEmpty()) return null
+    byName[trimmed]?.let { return it }
 
     val sep = when {
-        '/' in rawName -> '/'
-        '.' in rawName -> '.'
+        '/' in trimmed -> '/'
+        '.' in trimmed -> '.'
         else -> null
     }
     if (sep != null) {
-        val server = rawName.substringBefore(sep)
-        val short = rawName.substringAfter(sep)
+        val server = trimmed.substringBefore(sep)
+        val short = trimmed.substringAfter(sep)
         byName["mcp__${server}__$short"]?.let { return it }
-        catalog.firstOrNull {
+        val byServerShortIgnoreCase = catalog.filter {
             it.server != null &&
                 it.server.equals(server, ignoreCase = true) &&
                 it.shortName.equals(short, ignoreCase = true)
-        }?.let { return it }
+        }
+        if (byServerShortIgnoreCase.size == 1) return byServerShortIgnoreCase.single()
     }
 
-    val byShort = catalog.filter { it.shortName == rawName }
+    val byFullNameIgnoreCase = catalog.filter { it.tool.name.equals(trimmed, ignoreCase = true) }
+    if (byFullNameIgnoreCase.size == 1) return byFullNameIgnoreCase.single()
+
+    val byShort = catalog.filter { it.shortName == trimmed }
     if (byShort.size == 1) return byShort.single()
+    if (byShort.size > 1) return null
+
+    val byShortIgnoreCase = catalog.filter { it.shortName.equals(trimmed, ignoreCase = true) }
+    if (byShortIgnoreCase.size == 1) return byShortIgnoreCase.single()
 
     return null
 }

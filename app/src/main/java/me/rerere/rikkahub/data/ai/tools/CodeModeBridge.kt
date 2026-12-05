@@ -511,19 +511,53 @@ internal object CodeModeBridge {
         }
     }
 
-    private fun resolveAllowedTool(rawName: String, allowedTools: Map<String, Tool>): Tool? {
-        allowedTools[rawName]?.let { return it }
+    internal fun resolveAllowedTool(rawName: String, allowedTools: Map<String, Tool>): Tool? {
+        val trimmed = rawName.trim()
+        if (trimmed.isEmpty()) return null
+        allowedTools[trimmed]?.let { return it }
+
         val sep = when {
-            '/' in rawName -> '/'
-            '.' in rawName -> '.'
+            '/' in trimmed -> '/'
+            '.' in trimmed -> '.'
             else -> null
         }
         if (sep != null) {
-            val server = rawName.substringBefore(sep)
-            val short = rawName.substringAfter(sep)
-            allowedTools["mcp__${server}__$short"]?.let { return it }
+            val server = trimmed.substringBefore(sep)
+            val short = trimmed.substringAfter(sep)
+            val candidate = "mcp__${server}__$short"
+            allowedTools[candidate]?.let { return it }
+            val byServerShortIgnoreCase = allowedTools.entries.filter { (key, _) ->
+                key.equals(candidate, ignoreCase = true)
+            }
+            if (byServerShortIgnoreCase.size == 1) return byServerShortIgnoreCase.single().value
         }
+
+        // 精确全名大小写容错（如 mcp.finance.get_book -> mcp__finance__get_book 匹配 mcp__Finance__get_book）
+        val byFullNameIgnoreCase = allowedTools.entries.filter { (key, _) ->
+            key.equals(trimmed, ignoreCase = true)
+        }
+        if (byFullNameIgnoreCase.size == 1) return byFullNameIgnoreCase.single().value
+
+        // 唯一短名回退（先精确、后大小写不敏感）；多台 server 同名冲突时返回 null 不盲猜
+        val exactShortMatches = allowedTools.entries.filter { (key, _) ->
+            shortNameOf(key) == trimmed
+        }
+        if (exactShortMatches.size == 1) return exactShortMatches.single().value
+        if (exactShortMatches.size > 1) return null
+
+        val ignoreCaseShortMatches = allowedTools.entries.filter { (key, _) ->
+            shortNameOf(key).equals(trimmed, ignoreCase = true)
+        }
+        if (ignoreCaseShortMatches.size == 1) return ignoreCaseShortMatches.single().value
+
         return null
+    }
+
+    private fun shortNameOf(toolName: String): String {
+        if (!toolName.startsWith("mcp__")) return toolName
+        val rest = toolName.removePrefix("mcp__")
+        val sep = rest.indexOf("__")
+        return if (sep > 0) rest.substring(sep + 2) else toolName
     }
 
     private fun tryParseStructuredJson(raw: String): JsonElement? {

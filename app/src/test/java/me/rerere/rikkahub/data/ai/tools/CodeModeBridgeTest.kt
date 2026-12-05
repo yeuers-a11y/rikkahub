@@ -1028,4 +1028,28 @@ class CodeModeBridgeTest {
                 server.stop(0)
             }
         }
+
+    @Test
+    fun `resolveAllowedTool supports case-insensitive names, server separators, and unambiguous short names`() {
+        val getBook = Tool(name = "mcp__Finance__get_book", description = "Get book", execute = { emptyList() })
+        val financeSearch = Tool(name = "mcp__Finance__search", description = "Finance search", execute = { emptyList() })
+        val ocrSearch = Tool(name = "mcp__OCR__search", description = "OCR search", execute = { emptyList() })
+        val timeInfo = Tool(name = "get_time_info", description = "Time", execute = { emptyList() })
+        val allowed = listOf(getBook, financeSearch, ocrSearch, timeInfo).associateBy { it.name }
+
+        assertEquals(getBook, CodeModeBridge.resolveAllowedTool("mcp__Finance__get_book", allowed))
+        assertEquals(getBook, CodeModeBridge.resolveAllowedTool("mcp__finance__get_book", allowed))
+        assertEquals(getBook, CodeModeBridge.resolveAllowedTool("Finance/get_book", allowed))
+        assertEquals(getBook, CodeModeBridge.resolveAllowedTool("finance.get_book", allowed))
+        assertEquals(getBook, CodeModeBridge.resolveAllowedTool("get_book", allowed))
+        assertEquals(getBook, CodeModeBridge.resolveAllowedTool("GET_BOOK", allowed))
+        assertEquals(timeInfo, CodeModeBridge.resolveAllowedTool("GET_TIME_INFO", allowed))
+
+        // 多台 server 存在同名短名 `search` 时不盲猜，必须指定 server
+        assertNull(CodeModeBridge.resolveAllowedTool("search", allowed))
+        assertNull(CodeModeBridge.resolveAllowedTool("SEARCH", allowed))
+        assertEquals(financeSearch, CodeModeBridge.resolveAllowedTool("finance/search", allowed))
+        assertEquals(ocrSearch, CodeModeBridge.resolveAllowedTool("ocr.search", allowed))
+        assertNull(CodeModeBridge.resolveAllowedTool("   ", allowed))
+    }
 }
