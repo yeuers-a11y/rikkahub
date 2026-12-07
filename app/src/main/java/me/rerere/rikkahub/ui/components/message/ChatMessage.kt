@@ -463,12 +463,12 @@ private fun MessagePartsBlock(
                                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         paragraphs.fastForEachIndexed { index, paragraph ->
                                             key(index) {
+                                                val isParagraphStreaming = smoothState.isAnimating && index == paragraphs.lastIndex
                                                 ChatMessageBubble(
                                                     role = role,
                                                     color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
-                                                    modifier = Modifier.smoothContentSize(),
+                                                    modifier = if (isParagraphStreaming) Modifier else Modifier.smoothContentSize(),
                                                 ) {
-                                                    val isParagraphStreaming = smoothState.isAnimating && index == paragraphs.lastIndex
                                                     MarkdownBlock(
                                                         content = paragraph,
                                                         streaming = isParagraphStreaming,
@@ -484,9 +484,7 @@ private fun MessagePartsBlock(
                                         content = smoothState.text,
                                         streaming = smoothState.isAnimating,
                                         onClickCitation = handleClickCitation,
-                                        modifier = Modifier
-                                            .smoothContentSize()
-                                            .streamingBottomFade(active = smoothState.isAnimating),
+                                        modifier = Modifier.streamingBottomFade(active = smoothState.isAnimating),
                                     )
                                 }
                             }

@@ -58,13 +58,13 @@ private const val MAX_OFFSCREEN_FADE_HEIGHT_PX = 3600f
 
 /**
  * 仅在流式生成期间作用于正文底部的柔和透明度渐隐遮罩：
- * 让新浮现的文字在底部呈现朦胧渐入的过渡，自然衔接下方的单行状态提示；
- * 生成结束后遮罩在 360ms 内柔和散去，恢复 100% 清晰，归零后关闭离屏合成（零额外开销）。
+ * - 最低透明度保留在 0.38，避免把末行文字下半截抹成空白造成「半截字」观感；
+ * - 让正在生成的末行整体呈现轻盈朦胧的半透浮现感，生成结束后在 360ms 内柔和恢复 100% 清晰。
  */
 @Composable
 fun Modifier.streamingBottomFade(
     active: Boolean,
-    fadeHeight: Dp = 38.dp,
+    fadeHeight: Dp = 28.dp,
 ): Modifier {
     val progress by animateFloatAsState(
         targetValue = if (active) 1f else 0f,
@@ -90,16 +90,15 @@ fun Modifier.streamingBottomFade(
         .drawWithContent {
             drawContent()
             if (size.height <= 1f) return@drawWithContent
-            val effectiveFade = min(fadeHeight.toPx(), size.height * 0.42f)
+            val effectiveFade = min(fadeHeight.toPx(), size.height * 0.45f)
             if (effectiveFade <= 1f) return@drawWithContent
             val startY = size.height - effectiveFade
 
             if (size.height <= MAX_OFFSCREEN_FADE_HEIGHT_PX) {
                 val brush = Brush.verticalGradient(
                     0.0f to Color.Black,
-                    0.42f to Color.Black.copy(alpha = 1f - 0.28f * progress),
-                    0.78f to Color.Black.copy(alpha = 1f - 0.74f * progress),
-                    1.0f to Color.Black.copy(alpha = 1f - 0.96f * progress),
+                    0.50f to Color.Black.copy(alpha = 1f - 0.25f * progress),
+                    1.0f to Color.Black.copy(alpha = 1f - 0.62f * progress),
                     startY = startY,
                     endY = size.height,
                 )
@@ -112,8 +111,8 @@ fun Modifier.streamingBottomFade(
             } else {
                 val veil = Brush.verticalGradient(
                     0.0f to Color.Transparent,
-                    0.5f to fallbackBg.copy(alpha = 0.45f * progress),
-                    1.0f to fallbackBg.copy(alpha = 0.92f * progress),
+                    0.50f to fallbackBg.copy(alpha = 0.25f * progress),
+                    1.0f to fallbackBg.copy(alpha = 0.58f * progress),
                     startY = startY,
                     endY = size.height,
                 )
