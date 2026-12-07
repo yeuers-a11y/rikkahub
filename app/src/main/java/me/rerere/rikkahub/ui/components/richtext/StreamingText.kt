@@ -1,8 +1,12 @@
 package me.rerere.rikkahub.ui.components.richtext
 
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -12,7 +16,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.channels.Channel
 import kotlin.math.max
 import kotlin.math.min
@@ -39,6 +53,78 @@ fun Modifier.smoothContentSize(): Modifier = animateContentSize(
         visibilityThreshold = IntSize(1, 1),
     ),
 )
+
+private const val MAX_OFFSCREEN_FADE_HEIGHT_PX = 3600f
+
+/**
+ * 仅在流式生成期间作用于正文底部的柔和透明度渐隐遮罩：
+ * 让新浮现的文字在底部呈现朦胧渐入的过渡，自然衔接下方的单行状态提示；
+ * 生成结束后遮罩在 360ms 内柔和散去，恢复 100% 清晰，归零后关闭离屏合成（零额外开销）。
+ */
+@Composable
+fun Modifier.streamingBottomFade(
+    active: Boolean,
+    fadeHeight: Dp = 38.dp,
+): Modifier {
+    val progress by animateFloatAsState(
+        targetValue = if (active) 1f else 0f,
+        animationSpec = if (active) {
+            tween(durationMillis = 220, easing = FastOutSlowInEasing)
+        } else {
+            tween(durationMillis = 360, easing = FastOutSlowInEasing)
+        },
+        label = "StreamingBottomFadeProgress",
+    )
+    if (progress <= 0.001f) return this
+
+    val fallbackBg = MaterialTheme.colorScheme.background
+    return this
+        .graphicsLayer {
+            // 合理高度内启用离屏合成做真透明渐隐（适配任意背景图与渐变）；超长消息自动退回背景色柔化避免超出 GPU 纹理上限
+            compositingStrategy = if (size.height <= MAX_OFFSCREEN_FADE_HEIGHT_PX) {
+                CompositingStrategy.Offscreen
+            } else {
+                CompositingStrategy.Auto
+            }
+        }
+        .drawWithContent {
+            drawContent()
+            if (size.height <= 1f) return@drawWithContent
+            val effectiveFade = min(fadeHeight.toPx(), size.height * 0.42f)
+            if (effectiveFade <= 1f) return@drawWithContent
+            val startY = size.height - effectiveFade
+
+            if (size.height <= MAX_OFFSCREEN_FADE_HEIGHT_PX) {
+                val brush = Brush.verticalGradient(
+                    0.0f to Color.Black,
+                    0.42f to Color.Black.copy(alpha = 1f - 0.28f * progress),
+                    0.78f to Color.Black.copy(alpha = 1f - 0.74f * progress),
+                    1.0f to Color.Black.copy(alpha = 1f - 0.96f * progress),
+                    startY = startY,
+                    endY = size.height,
+                )
+                drawRect(
+                    brush = brush,
+                    topLeft = Offset(0f, startY),
+                    size = Size(size.width, effectiveFade),
+                    blendMode = BlendMode.DstIn,
+                )
+            } else {
+                val veil = Brush.verticalGradient(
+                    0.0f to Color.Transparent,
+                    0.5f to fallbackBg.copy(alpha = 0.45f * progress),
+                    1.0f to fallbackBg.copy(alpha = 0.92f * progress),
+                    startY = startY,
+                    endY = size.height,
+                )
+                drawRect(
+                    brush = veil,
+                    topLeft = Offset(0f, startY),
+                    size = Size(size.width, effectiveFade),
+                )
+            }
+        }
+}
 
 /**
  * 自适应平滑吐字调度器（仿 Claude 的「逐行、从左到右、从容不迫且不显拖沓」节奏）。

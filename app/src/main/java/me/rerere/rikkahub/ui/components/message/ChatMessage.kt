@@ -90,6 +90,7 @@ import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkahub.ui.components.richtext.buildMarkdownPreviewHtml
 import me.rerere.rikkahub.ui.components.richtext.rememberSmoothStreamingText
 import me.rerere.rikkahub.ui.components.richtext.smoothContentSize
+import me.rerere.rikkahub.ui.components.richtext.streamingBottomFade
 import me.rerere.rikkahub.ui.components.ui.ChainOfThought
 import me.rerere.rikkahub.ui.components.ui.Favicon
 import me.rerere.rikkahub.ui.components.ui.FaviconRow
@@ -467,10 +468,12 @@ private fun MessagePartsBlock(
                                                     color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
                                                     modifier = Modifier.smoothContentSize(),
                                                 ) {
+                                                    val isParagraphStreaming = smoothState.isAnimating && index == paragraphs.lastIndex
                                                     MarkdownBlock(
                                                         content = paragraph,
-                                                        streaming = smoothState.isAnimating && index == paragraphs.lastIndex,
+                                                        streaming = isParagraphStreaming,
                                                         onClickCitation = handleClickCitation,
+                                                        modifier = Modifier.streamingBottomFade(active = isParagraphStreaming),
                                                     )
                                                 }
                                             }
@@ -481,7 +484,9 @@ private fun MessagePartsBlock(
                                         content = smoothState.text,
                                         streaming = smoothState.isAnimating,
                                         onClickCitation = handleClickCitation,
-                                        modifier = Modifier.smoothContentSize(),
+                                        modifier = Modifier
+                                            .smoothContentSize()
+                                            .streamingBottomFade(active = smoothState.isAnimating),
                                     )
                                 }
                             }
