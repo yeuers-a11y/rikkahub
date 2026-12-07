@@ -1,9 +1,13 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,6 +39,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -79,7 +84,6 @@ import me.rerere.rikkahub.ui.theme.ChatFontProvider
 import me.rerere.ui.components.ListSelectableItem
 
 private const val TAG = "ChatList"
-private const val LoadingIndicatorKey = "LoadingIndicator"
 private const val ScrollBottomKey = "ScrollBottomKey"
 
 @Composable
@@ -280,11 +284,18 @@ private fun ChatListNormal(
     val bottomFollowThresholdPx = with(density) { 56.dp.roundToPx() }
     var followBottomSticky by remember { mutableStateOf(true) }
     var isLastMessageAnimating by remember { mutableStateOf(false) }
-    val activeFollowState by rememberUpdatedState(loading || isLastMessageAnimating)
+    val showBottomStatus = loading || isLastMessageAnimating
+    val activeFollowState by rememberUpdatedState(showBottomStatus)
+    val listBottomGap by animateDpAsState(
+        targetValue = if (showBottomStatus) 40.dp else 7.dp,
+        animationSpec = tween(durationMillis = 220, easing = FastOutSlowInEasing),
+        label = "ChatListBottomGap",
+    )
+    val currentListBottomGap by rememberUpdatedState(listBottomGap)
 
     fun List<LazyListItemInfo>.bottomOverflowPx(): Int? {
         val bottomItem = lastOrNull { it.key == ScrollBottomKey } ?: return null
-        val bottomPaddingPx = with(density) { (7.dp + innerPadding.calculateBottomPadding()).toPx() }
+        val bottomPaddingPx = with(density) { (currentListBottomGap + innerPadding.calculateBottomPadding()).toPx() }
         val lastPos = bottomItem.offset + bottomItem.size
         val inputPos = state.layoutInfo.viewportEndOffset - bottomPaddingPx.roundToInt()
         return lastPos - inputPos
@@ -351,14 +362,20 @@ private fun ChatListNormal(
             }
         }
 
-        // 停在底部时平滑按像素跟随流式输出与收尾吐字（有置顶用户消息时回复在下方展开，不跟随）
-        LaunchedEffect(state) {
-            snapshotFlow { state.layoutInfo.visibleItemsInfo }.collect { visibleItemsInfo ->
-                if (!state.isScrollInProgress && activeFollowState && scrollAnchor.nodeId == null && followBottomSticky) {
-                    val overflow = visibleItemsInfo.bottomOverflowPx()
-                    when {
-                        overflow == null -> state.requestScrollToItem(conversationUpdated.messageNodes.lastIndex + 10)
-                        overflow > 0 -> state.scrollBy(overflow.toFloat())
+        // 停在底部时采用逐帧阻尼平滑跟随，消除单帧硬跳 24px 导致的上下抽搐
+        LaunchedEffect(state, showBottomStatus, scrollAnchor.nodeId, followBottomSticky) {
+            if (!showBottomStatus || scrollAnchor.nodeId != null || !followBottomSticky) return@LaunchedEffect
+            while (activeFollowState && scrollAnchor.nodeId == null && followBottomSticky) {
+                withFrameNanos { }
+                if (state.isScrollInProgress) continue
+                val overflow = state.layoutInfo.visibleItemsInfo.bottomOverflowPx()
+                when {
+                    overflow == null -> {
+                        state.requestScrollToItem(conversationUpdated.messageNodes.lastIndex + 10)
+                    }
+                    overflow > 1 -> {
+                        val step = (overflow * 0.24f).coerceAtLeast(1.5f).coerceAtMost(overflow.toFloat())
+                        state.scrollBy(step)
                     }
                 }
             }
@@ -380,12 +397,12 @@ private fun ChatListNormal(
             LazyColumn(
                 state = state,
                 // 顶部留白放进 contentPadding，让消息可以滚动到透明标题栏下面；
-                // 底部留白 7.dp + ScrollBottomKey 1.dp = 8.dp，与助手回复到操作栏的 8.dp 间距保持对称
+                // 生成期留出 40.dp 给底部固定状态栏，生成结束后平滑收回 7.dp + 1.dp = 8.dp，与操作栏上方间距对称
                 contentPadding = PaddingValues(
                     start = 16.dp,
                     end = 16.dp,
                     top = 16.dp + innerPadding.calculateTopPadding(),
-                    bottom = 7.dp + innerPadding.calculateBottomPadding(),
+                    bottom = listBottomGap + innerPadding.calculateBottomPadding(),
                 ),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Top,
@@ -464,22 +481,6 @@ private fun ChatListNormal(
                             conversationId = conversation.id,
                         )
                     }
-                    // 加载行放在最后一条消息的 item 里，置顶补的空白才会在它下面，而不是把它挤到输入框上面；
-                    // 持续显示到平滑吐字收尾完毕，与操作栏无缝衔接，避免中间闪现/闪退
-                    if ((loading || isLastMessageAnimating) && index == lastMessageIndex) {
-                        val loadingActivity = remember(node.currentMessage, compressing, processingStatus, codeModeLiveState) {
-                            deriveChatLoadingActivity(
-                                message = node.currentMessage,
-                                compressing = compressing,
-                                processingStatus = processingStatus,
-                                codeModeLiveState = codeModeLiveState,
-                            )
-                        }
-                        ChatLoadingIndicator(
-                            activity = loadingActivity,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
                 }
             }
 
@@ -491,23 +492,6 @@ private fun ChatListNormal(
                             onSystemPromptChange = onConversationSystemPromptChange,
                         )
                     }
-                }
-            }
-
-            // 还没有消息时没有地方放加载行，单独占一项
-            if (loading && conversation.messageNodes.isEmpty()) {
-                item(LoadingIndicatorKey) {
-                    val loadingActivity = remember(compressing, processingStatus) {
-                        deriveChatLoadingActivity(
-                            message = null,
-                            compressing = compressing,
-                            processingStatus = processingStatus,
-                        )
-                    }
-                    ChatLoadingIndicator(
-                        activity = loadingActivity,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                 }
             }
 
@@ -527,6 +511,44 @@ private fun ChatListNormal(
                 .fillMaxSize()
                 .padding(innerPadding),
         ) {
+            // 底部固定状态栏 + 柔和渐隐底衬：脱离消息列表高度变化，彻底消除折行与排版波动引起的上下抽搐
+            val dockBg = MaterialTheme.colorScheme.background
+            AnimatedVisibility(
+                visible = showBottomStatus && errors.isEmpty() && !selectionState.selecting,
+                enter = fadeIn(tween(durationMillis = 180, easing = FastOutSlowInEasing)),
+                exit = fadeOut(tween(durationMillis = 220, easing = FastOutSlowInEasing)),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .zIndex(3f),
+            ) {
+                val lastMessage = conversation.messageNodes.lastOrNull()?.currentMessage
+                val loadingActivity = remember(lastMessage, compressing, processingStatus, codeModeLiveState) {
+                    deriveChatLoadingActivity(
+                        message = lastMessage,
+                        compressing = compressing,
+                        processingStatus = processingStatus,
+                        codeModeLiveState = codeModeLiveState,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            Brush.verticalGradient(
+                                0.0f to Color.Transparent,
+                                0.42f to dockBg.copy(alpha = 0.84f),
+                                1.0f to dockBg,
+                            ),
+                        )
+                        .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 6.dp),
+                ) {
+                    ChatLoadingIndicator(
+                        activity = loadingActivity,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
             // 新会话空状态欢迎页
             AnimatedVisibility(
                 visible = conversation.messageNodes.isEmpty() && !loading && errors.isEmpty(),
