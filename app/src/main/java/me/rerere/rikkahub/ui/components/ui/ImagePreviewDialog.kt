@@ -27,6 +27,7 @@ import com.jvziyaoyao.scale.zoomable.pager.rememberZoomablePagerState
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Download01
+import me.rerere.hugeicons.stroke.Share08
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.ui.context.LocalToaster
@@ -93,6 +94,24 @@ fun ImagePreviewDialog(
                     }
                 ) {
                     Icon(HugeIcons.Download01, null, tint = Color.White)
+                }
+                IconButton(
+                    onClick = {
+                        lifecycleOwner.lifecycleScope.launch {
+                            runCatching {
+                                val imgUrl = images[state.currentPage]
+                                filesManager.shareMessageImage(context, imgUrl)
+                            }.onFailure {
+                                it.printStackTrace()
+                                toaster.show(
+                                    message = it.message ?: it.toString(),
+                                    type = ToastType.Error,
+                                )
+                            }
+                        }
+                    }
+                ) {
+                    Icon(HugeIcons.Share08, resources.getString(R.string.common_share), tint = Color.White)
                 }
                 actions(state.currentPage)
             }

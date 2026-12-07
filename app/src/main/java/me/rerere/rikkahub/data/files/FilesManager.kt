@@ -1,9 +1,11 @@
 package me.rerere.rikkahub.data.files
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Log
+import androidx.core.content.FileProvider
 import androidx.core.net.toFile
 import androidx.core.net.toUri
 import java.io.File
@@ -353,6 +355,90 @@ class FilesManager(
 
             else -> error("Invalid image format")
         }
+    }
+
+    @OptIn(ExperimentalEncodingApi::class)
+    suspend fun shareMessageImage(activityContext: Context, image: String) {
+        val (stagedFile, mimeType) = withContext(Dispatchers.IO) {
+            val dir = File(activityContext.cacheDir, "shared_images").apply { mkdirs() }
+            val key = image.hashCode().toUInt().toString(16)
+            when {
+                image.startsWith("data:image") -> {
+                    val mime = image.substringAfter("data:").substringBefore(";").ifBlank { "image/png" }
+                    val ext = mime.substringAfter("/", "png").substringBefore("+").ifBlank { "png" }
+                    val bytes = Base64.decode(image.substringAfter("base64,").toByteArray())
+                    val target = File(dir, "share_$key.$ext")
+                    target.writeBytes(bytes)
+                    target to mime
+                }
+
+                image.startsWith("file:") -> {
+                    val source = image.toUri().toFile()
+                    val ext = source.extension.lowercase().ifBlank { "png" }
+                    val target = File(dir, "share_$key.$ext")
+                    source.copyTo(target, overwrite = true)
+                    target to imageMimeForExt(ext)
+                }
+
+                image.startsWith("/") -> {
+                    val source = File(image)
+                    val ext = source.extension.lowercase().ifBlank { "png" }
+                    val target = File(dir, "share_$key.$ext")
+                    source.copyTo(target, overwrite = true)
+                    target to imageMimeForExt(ext)
+                }
+
+                image.startsWith("content:") -> {
+                    val uri = image.toUri()
+                    val mime = activityContext.contentResolver.getType(uri)?.takeIf { it.startsWith("image/") } ?: "image/png"
+                    val ext = mime.substringAfter("/", "png").substringBefore("+").ifBlank { "png" }
+                    val target = File(dir, "share_$key.$ext")
+                    val input = activityContext.contentResolver.openInputStream(uri) ?: error("无法读取图片")
+                    input.use { src -> target.outputStream().use { dst -> src.copyTo(dst) } }
+                    target to mime
+                }
+
+                image.startsWith("http") -> {
+                    val connection = URL(image).openConnection() as HttpURLConnection
+                    connection.connect()
+                    if (connection.responseCode != HttpURLConnection.HTTP_OK) {
+                        error("图片下载失败 (${connection.responseCode})")
+                    }
+                    val mime = connection.contentType?.substringBefore(";")?.trim()
+                        ?.takeIf { it.startsWith("image/") } ?: "image/png"
+                    val ext = mime.substringAfter("/", "png").substringBefore("+").ifBlank { "png" }
+                    val target = File(dir, "share_$key.$ext")
+                    connection.inputStream.use { src -> target.outputStream().use { dst -> src.copyTo(dst) } }
+                    target to mime
+                }
+
+                else -> error("Invalid image format")
+            }
+        }
+        withContext(Dispatchers.Main) {
+            val uri = FileProvider.getUriForFile(
+                activityContext,
+                "${activityContext.packageName}.fileprovider",
+                stagedFile,
+            )
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mimeType
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            activityContext.startActivity(Intent.createChooser(intent, null))
+        }
+    }
+
+    private fun imageMimeForExt(ext: String): String = when (ext.lowercase()) {
+        "jpg", "jpeg" -> "image/jpeg"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
+        "bmp" -> "image/bmp"
+        "heic" -> "image/heic"
+        "heif" -> "image/heif"
+        "avif" -> "image/avif"
+        else -> "image/png"
     }
 
     suspend fun syncFolder(folder: String = FileFolders.UPLOAD): SyncResult = withContext(Dispatchers.IO) {
