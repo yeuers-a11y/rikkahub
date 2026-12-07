@@ -735,6 +735,19 @@ internal class StreamingTextPacer(
                         cursor = nl + 1
                     }
                     if (readyEnd == -1 && !isStreaming) readyEnd = text.length
+                    // Mermaid 由组件自身接入 MessageRevealCoordinator 完成至少 1 秒串行加载与原位淡入，
+                    // 避免先在铺垫槽创建临时 WebView、合入正文后又销毁重建导致二次白屏闪烁
+                    if (lang == "mermaid") {
+                        return if (readyEnd == -1) {
+                            pendingRichBlock = PendingRichBlockType.DIAGRAM
+                            pendingRichBlockReadyText = null
+                            richBlockRevealProgress = 0f
+                            start
+                        } else {
+                            clearPendingRichBlock()
+                            readyEnd
+                        }
+                    }
                     return holdOrRevealRichBlock(text, start, readyEnd, PendingRichBlockType.DIAGRAM)
                 }
             }

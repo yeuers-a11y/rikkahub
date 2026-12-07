@@ -115,6 +115,20 @@ fun HighlightCodeBlock(
     val navController = LocalNavController.current
     val context = LocalContext.current
     val normalizedLanguage = remember(language) { language.lowercase() }
+    val isMermaid = completeCodeBlock && normalizedLanguage == "mermaid"
+    val mermaidRevealKey = remember(code, isMermaid) { if (isMermaid) "mermaid:${code.hashCode()}" else "" }
+    val revealCoordinator = if (isMermaid) LocalMessageRevealCoordinator.current else null
+    if (isMermaid && revealCoordinator != null && revealCoordinator.isLiveSession) {
+        remember(revealCoordinator, mermaidRevealKey) {
+            revealCoordinator.register(mermaidRevealKey)
+            Unit
+        }
+        if (!revealCoordinator.isVisible(mermaidRevealKey)) {
+            return
+        }
+    }
+    var mermaidPreviewAction by remember(code) { mutableStateOf<(() -> Unit)?>(null) }
+    var mermaidExportAction by remember(code) { mutableStateOf<(() -> Unit)?>(null) }
     val canInlinePreview = completeCodeBlock && normalizedLanguage in PREVIEWABLE_LANGUAGES
     var previewMode by remember(canInlinePreview, code, normalizedLanguage) {
         mutableStateOf(false)
@@ -166,8 +180,22 @@ fun HighlightCodeBlock(
                 onTogglePreviewMode = {
                     previewMode = !previewMode
                 },
+                isMermaid = isMermaid,
+                onMermaidPreview = { mermaidPreviewAction?.invoke() },
+                onMermaidExport = { mermaidExportAction?.invoke() },
             )
         }
+        if (isMermaid) {
+            Mermaid(
+                code = code,
+                revealKey = mermaidRevealKey,
+                onRegisterActions = { preview, export ->
+                    mermaidPreviewAction = preview
+                    mermaidExportAction = export
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+        } else {
         Column(
             modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 8.dp)
         ) {
@@ -179,12 +207,6 @@ fun HighlightCodeBlock(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(200.dp),
-                    )
-                }
-                completeCodeBlock && normalizedLanguage == "mermaid" -> {
-                    Mermaid(
-                        code = code,
-                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
                 else -> {
@@ -256,6 +278,7 @@ fun HighlightCodeBlock(
                     }
                 }
             }
+        }
         }
     }
 }
@@ -372,6 +395,9 @@ private fun HighlightCodeActions(
     previewMode: Boolean = false,
     canInlinePreview: Boolean = false,
     onTogglePreviewMode: () -> Unit = {},
+    isMermaid: Boolean = false,
+    onMermaidPreview: () -> Unit = {},
+    onMermaidExport: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val hapticFeedback = LocalHapticFeedback.current
@@ -402,13 +428,34 @@ private fun HighlightCodeActions(
             val iconSize = 16.dp
             val iconTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.62f)
 
+            if (isMermaid) {
+                Icon(
+                    imageVector = HugeIcons.View,
+                    contentDescription = stringResource(id = R.string.code_block_preview),
+                    tint = iconTint,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .onClick(onMermaidPreview)
+                        .padding(4.dp)
+                        .size(iconSize)
+                )
+            }
+
             Icon(
                 imageVector = HugeIcons.Download04,
-                contentDescription = stringResource(id = R.string.chat_page_save),
+                contentDescription = if (isMermaid) {
+                    stringResource(id = R.string.mermaid_export)
+                } else {
+                    stringResource(id = R.string.chat_page_save)
+                },
                 tint = iconTint,
                 modifier = Modifier
                     .clip(RoundedCornerShape(4.dp))
                     .onClick {
+                        if (isMermaid) {
+                            onMermaidExport()
+                            return@onClick
+                        }
                         val extension = when (language.lowercase()) {
                             "kotlin" -> "kt"
                             "java" -> "java"

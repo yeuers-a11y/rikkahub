@@ -1,45 +1,54 @@
 package me.rerere.rikkahub.ui.components.richtext
 
 import android.graphics.BitmapFactory
+import android.os.SystemClock
 import android.util.Base64
 import android.webkit.JavascriptInterface
 import androidx.activity.compose.LocalActivity
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
-import me.rerere.ui.toast.ToastType
-import me.rerere.hugeicons.HugeIcons
-import me.rerere.hugeicons.stroke.Download01
-import me.rerere.hugeicons.stroke.View
+import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.ui.modifier.shimmer
 import me.rerere.rikkahub.ui.theme.LocalDarkMode
 import me.rerere.rikkahub.utils.escapeHtml
 import me.rerere.rikkahub.utils.exportImage
 import me.rerere.rikkahub.utils.toCssHex
+import me.rerere.ui.toast.ToastType
 import me.rerere.ui.webview.WEB_VIEW_ASSET_URL
 import me.rerere.ui.webview.WEB_VIEW_BASE_URL
 import me.rerere.ui.webview.WebView
@@ -48,11 +57,15 @@ import me.rerere.ui.webview.rememberWebViewState
 
 private val MERMAID_MIN_HEIGHT = 200.dp
 private val MERMAID_MAX_HEIGHT = 420.dp
+private const val MERMAID_MIN_LOADING_MS = 1000L
+private const val MERMAID_FALLBACK_REVEAL_MS = 2500L
 
 @Composable
 fun Mermaid(
     code: String,
     modifier: Modifier = Modifier,
+    revealKey: String = "mermaid:${code.hashCode()}",
+    onRegisterActions: ((onPreview: () -> Unit, onExportPng: () -> Unit) -> Unit)? = null,
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val darkMode = LocalDarkMode.current
@@ -61,7 +74,28 @@ fun Mermaid(
     val toaster = LocalToaster.current
     val navController = LocalNavController.current
     val scope = rememberCoroutineScope()
+
+    val coordinator = LocalMessageRevealCoordinator.current
+    val isLive = coordinator != null && coordinator.isLiveSession
+    val isRevealed = if (isLive) coordinator.isRevealed(revealKey) else true
+
     var contentHeightDp by remember(code) { mutableStateOf(MERMAID_MIN_HEIGHT) }
+    var mermaidRendered by remember(code) { mutableStateOf(false) }
+    val startedAtMs = remember(revealKey) { SystemClock.elapsedRealtime() }
+
+    LaunchedEffect(revealKey, mermaidRendered, isRevealed, isLive) {
+        if (isLive && !isRevealed) {
+            if (mermaidRendered) {
+                val remaining = MERMAID_MIN_LOADING_MS - (SystemClock.elapsedRealtime() - startedAtMs)
+                if (remaining > 0L) delay(remaining)
+                coordinator.markRevealed(revealKey)
+            } else {
+                // 兜底：若 Mermaid 语法错误导致 JS 未回调，超时后仍放行，避免队列卡死
+                delay(MERMAID_FALLBACK_REVEAL_MS)
+                coordinator.markRevealed(revealKey)
+            }
+        }
+    }
 
     val jsInterface = remember(code) {
         MermaidInterface(
@@ -94,9 +128,11 @@ fun Mermaid(
                 }
             },
             onContentHeight = { cssHeightPx ->
-                if (cssHeightPx > 0f) {
-                    val target = cssHeightPx.dp.coerceIn(MERMAID_MIN_HEIGHT, MERMAID_MAX_HEIGHT)
-                    scope.launch { contentHeightDp = target }
+                scope.launch {
+                    if (cssHeightPx > 0f) {
+                        contentHeightDp = cssHeightPx.dp.coerceIn(MERMAID_MIN_HEIGHT, MERMAID_MAX_HEIGHT)
+                    }
+                    mermaidRendered = true
                 }
             },
         )
@@ -125,49 +161,87 @@ fun Mermaid(
         }
     )
 
-    Column(
-        modifier = modifier.fillMaxWidth()
+    SideEffect {
+        onRegisterActions?.invoke(
+            {
+                val contentId = WebViewContentCache.store(context.cacheDir, html)
+                navController.navigate(Screen.WebView(contentId = contentId))
+            },
+            {
+                webViewState.webView?.evaluateJavascript("exportSvgToPng();", null)
+            },
+        )
+    }
+
+    val contentAlpha by animateFloatAsState(
+        targetValue = if (isRevealed) 1f else 0f,
+        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+        label = "MermaidContentAlpha",
+    )
+    val skeletonAlpha by animateFloatAsState(
+        targetValue = if (isRevealed) 0f else 1f,
+        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        label = "MermaidSkeletonAlpha",
+    )
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .animateContentSize(
+                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+            )
+            .height(contentHeightDp),
     ) {
         WebView(
             state = webViewState,
             modifier = Modifier
-                .fillMaxWidth()
-                .height(contentHeightDp)
-                .clip(RoundedCornerShape(8.dp)),
+                .fillMaxSize()
+                .graphicsLayer { alpha = contentAlpha },
         )
 
-        if (activity != null) {
-            Row(
+        if (skeletonAlpha > 0.005f) {
+            MermaidLoadingBody(
                 modifier = Modifier
-                    .align(Alignment.End)
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    .matchParentSize()
+                    .graphicsLayer { alpha = skeletonAlpha },
+            )
+        }
+    }
+}
+
+@Composable
+private fun MermaidLoadingBody(
+    modifier: Modifier = Modifier,
+) {
+    val barColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.14f)
+    Box(
+        modifier = modifier
+            .background(MaterialTheme.colorScheme.surfaceContainer),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 16.dp)
+                .shimmer(isLoading = true),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(Modifier.fillMaxWidth(0.42f).height(22.dp).clip(RoundedCornerShape(8.dp)).background(barColor))
+            Row(
+                modifier = Modifier.fillMaxWidth(0.78f),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                IconButton(
-                    onClick = {
-                        val contentId = WebViewContentCache.store(context.cacheDir, html)
-                        navController.navigate(Screen.WebView(contentId = contentId))
-                    },
-                ) {
-                    Icon(
-                        HugeIcons.View,
-                        contentDescription = "Preview"
-                    )
-                }
-                IconButton(
-                    onClick = {
-                        webViewState.webView?.evaluateJavascript(
-                            "exportSvgToPng();",
-                            null
-                        )
-                    },
-                ) {
-                    Icon(
-                        HugeIcons.Download01,
-                        contentDescription = stringResource(R.string.mermaid_export)
-                    )
-                }
+                Box(Modifier.weight(1f).height(26.dp).clip(RoundedCornerShape(8.dp)).background(barColor))
+                Box(Modifier.weight(1f).height(26.dp).clip(RoundedCornerShape(8.dp)).background(barColor))
             }
+            Box(Modifier.fillMaxWidth(0.52f).height(20.dp).clip(RoundedCornerShape(8.dp)).background(barColor))
+            Text(
+                text = "正在绘制图示...",
+                fontSize = 11.sp,
+                lineHeight = 13.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+            )
         }
     }
 }
@@ -297,7 +371,12 @@ private fun buildMermaidHtml(
 
               function fitMermaidSvg() {
                 const svg = document.querySelector('.mermaid svg');
-                if (!svg) return;
+                if (!svg) {
+                    if (window.AndroidInterface && AndroidInterface.reportContentHeight) {
+                        AndroidInterface.reportContentHeight(0);
+                    }
+                    return;
+                }
                 let vb = svg.viewBox && svg.viewBox.baseVal;
                 if (!vb || vb.width <= 0 || vb.height <= 0) {
                     const rect = svg.getBoundingClientRect();
@@ -313,17 +392,22 @@ private fun buildMermaidHtml(
                 svg.style.maxWidth = '100%';
                 svg.style.height = 'auto';
 
+                let scaledHeight = 0;
                 if (vb && vb.width > 0 && vb.height > 0) {
                     const containerWidth = Math.max(document.documentElement.clientWidth - 24, 1);
-                    const scaledHeight = (vb.height / vb.width) * containerWidth + 24;
-                    if (window.AndroidInterface && AndroidInterface.reportContentHeight) {
-                        AndroidInterface.reportContentHeight(scaledHeight);
-                    }
+                    scaledHeight = (vb.height / vb.width) * containerWidth + 24;
+                }
+                if (window.AndroidInterface && AndroidInterface.reportContentHeight) {
+                    AndroidInterface.reportContentHeight(scaledHeight);
                 }
               }
 
               mermaid.run({ querySelector: '.mermaid' }).then(function() {
                 requestAnimationFrame(fitMermaidSvg);
+              }).catch(function() {
+                if (window.AndroidInterface && AndroidInterface.reportContentHeight) {
+                    AndroidInterface.reportContentHeight(0);
+                }
               });
 
               window.exportSvgToPng = function() {
@@ -334,36 +418,64 @@ private fun buildMermaidHtml(
                         return;
                     }
 
+                    // 使用 SVG 原始 viewBox 尺寸导出，避免受内联预览容器 max-height 限制导致竖向长图被压扁
+                    let vb = svgElement.viewBox && svgElement.viewBox.baseVal;
+                    let vbX = 0, vbY = 0, vbWidth = 0, vbHeight = 0;
+                    if (vb && vb.width > 0 && vb.height > 0) {
+                        vbX = vb.x;
+                        vbY = vb.y;
+                        vbWidth = vb.width;
+                        vbHeight = vb.height;
+                    } else {
+                        const rect = svgElement.getBoundingClientRect();
+                        vbWidth = rect.width;
+                        vbHeight = rect.height;
+                    }
+                    if (vbWidth <= 0 || vbHeight <= 0) {
+                        AndroidInterface.exportImage('');
+                        return;
+                    }
+
+                    const cloned = svgElement.cloneNode(true);
+                    cloned.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+                    cloned.setAttribute('viewBox', vbX + ' ' + vbY + ' ' + vbWidth + ' ' + vbHeight);
+                    cloned.setAttribute('width', String(vbWidth));
+                    cloned.setAttribute('height', String(vbHeight));
+                    cloned.style.width = vbWidth + 'px';
+                    cloned.style.height = vbHeight + 'px';
+                    cloned.style.maxWidth = 'none';
+                    cloned.style.maxHeight = 'none';
+
+                    const pad = 24;
+                    const maxDim = Math.max(vbWidth + pad * 2, vbHeight + pad * 2, 1);
+                    const scaleFactor = Math.min(Math.max((window.devicePixelRatio || 2) * 2, 2), 4096 / maxDim);
+
                     const canvas = document.createElement('canvas');
                     const ctx = canvas.getContext('2d');
+                    canvas.width = Math.round((vbWidth + pad * 2) * scaleFactor);
+                    canvas.height = Math.round((vbHeight + pad * 2) * scaleFactor);
 
-                    const svgRect = svgElement.getBoundingClientRect();
-                    const width = svgRect.width;
-                    const height = svgRect.height;
-
-                    const scaleFactor = window.devicePixelRatio * 2;
-                    canvas.width = width * scaleFactor;
-                    canvas.height = height * scaleFactor;
-
-                    const svgXml = new XMLSerializer().serializeToString(svgElement);
+                    const svgXml = new XMLSerializer().serializeToString(cloned);
                     const svgBase64 = btoa(unescape(encodeURIComponent(svgXml)));
 
                     const img = new Image();
                     img.onload = function() {
                         ctx.fillStyle = '${background}';
                         ctx.fillRect(0, 0, canvas.width, canvas.height);
-                        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-
-                        ctx.font = '14px Arial';
-                        ctx.fillStyle = '${onBackground}';
-                        ctx.fillText('rikka-ai.com', 20, canvas.height - 10);
+                        ctx.drawImage(
+                            img,
+                            pad * scaleFactor,
+                            pad * scaleFactor,
+                            vbWidth * scaleFactor,
+                            vbHeight * scaleFactor
+                        );
 
                         const pngBase64 = canvas.toDataURL('image/png').split(',')[1];
                         AndroidInterface.exportImage(pngBase64);
                     };
-                    img.onerror = function(e) {
+                    img.onerror = function() {
                         AndroidInterface.exportImage('');
-                    }
+                    };
                     img.src = 'data:image/svg+xml;base64,' + svgBase64;
                 } catch (e) {
                     AndroidInterface.exportImage('');
