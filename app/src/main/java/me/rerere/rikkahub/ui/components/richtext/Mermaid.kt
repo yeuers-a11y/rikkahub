@@ -7,6 +7,7 @@ import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -15,7 +16,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -40,6 +46,9 @@ import me.rerere.ui.webview.WebView
 import me.rerere.ui.webview.WebViewContentCache
 import me.rerere.ui.webview.rememberWebViewState
 
+private val MERMAID_MIN_HEIGHT = 200.dp
+private val MERMAID_MAX_HEIGHT = 420.dp
+
 @Composable
 fun Mermaid(
     code: String,
@@ -51,8 +60,10 @@ fun Mermaid(
     val activity = LocalActivity.current
     val toaster = LocalToaster.current
     val navController = LocalNavController.current
+    val scope = rememberCoroutineScope()
+    var contentHeightDp by remember(code) { mutableStateOf(MERMAID_MIN_HEIGHT) }
 
-    val jsInterface = remember {
+    val jsInterface = remember(code) {
         MermaidInterface(
             onExportImage = { base64Image ->
                 runCatching {
@@ -81,7 +92,13 @@ fun Mermaid(
                         type = ToastType.Error
                     )
                 }
-            }
+            },
+            onContentHeight = { cssHeightPx ->
+                if (cssHeightPx > 0f) {
+                    val target = cssHeightPx.dp.coerceIn(MERMAID_MIN_HEIGHT, MERMAID_MAX_HEIGHT)
+                    scope.launch { contentHeightDp = target }
+                }
+            },
         )
     }
 
@@ -109,13 +126,14 @@ fun Mermaid(
     )
 
     Column(
-        modifier = modifier
+        modifier = modifier.fillMaxWidth()
     ) {
         WebView(
             state = webViewState,
             modifier = Modifier
-                .clip(RoundedCornerShape(4.dp))
-                .height(200.dp),
+                .fillMaxWidth()
+                .height(contentHeightDp)
+                .clip(RoundedCornerShape(8.dp)),
         )
 
         if (activity != null) {
@@ -155,11 +173,17 @@ fun Mermaid(
 }
 
 private class MermaidInterface(
-    private val onExportImage: (String) -> Unit
+    private val onExportImage: (String) -> Unit,
+    private val onContentHeight: (Float) -> Unit,
 ) {
     @JavascriptInterface
     fun exportImage(base64Image: String) {
         onExportImage(base64Image)
+    }
+
+    @JavascriptInterface
+    fun reportContentHeight(heightCssPx: Float) {
+        onContentHeight(heightCssPx)
     }
 }
 
@@ -170,7 +194,7 @@ private fun buildMermaidHtml(
     val primaryColor = colorScheme.primaryContainer.toCssHex()
     val secondaryColor = colorScheme.secondaryContainer.toCssHex()
     val tertiaryColor = colorScheme.tertiaryContainer.toCssHex()
-    val background = colorScheme.background.toCssHex()
+    val background = colorScheme.surfaceContainer.toCssHex()
     val surface = colorScheme.surface.toCssHex()
     val onPrimary = colorScheme.onPrimaryContainer.toCssHex()
     val onSecondary = colorScheme.onSecondaryContainer.toCssHex()
@@ -184,22 +208,40 @@ private fun buildMermaidHtml(
         <html>
         <head>
             <meta charset="UTF-8">
-            <meta name="viewport" content="width=1024">
+            <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, user-scalable=yes">
             <script src="${WEB_VIEW_ASSET_URL}/html/mermaid.min.js"></script>
             <style>
-                body {
+                html, body {
                     margin: 0;
                     padding: 0;
+                    width: 100%;
+                    height: 100%;
+                    min-height: 100vh;
+                    box-sizing: border-box;
                     display: flex;
                     justify-content: center;
+                    align-items: center;
                     background-color: ${background};
+                    overflow: hidden;
                 }
                 .mermaid {
-                    padding: 8px;
-                    width: fit-content;
-                    min-width: 100%;
+                    margin: 0;
+                    padding: 12px;
+                    width: 100%;
+                    height: 100%;
+                    min-height: 100vh;
+                    box-sizing: border-box;
+                    display: flex;
+                    justify-content: center;
+                    align-items: center;
                 }
                 .mermaid svg {
+                    display: block;
+                    width: 100% !important;
+                    max-width: 100% !important;
+                    height: auto !important;
+                    max-height: calc(100vh - 24px);
+                    margin: auto;
                     background: transparent !important;
                 }
             </style>
@@ -210,7 +252,7 @@ private fun buildMermaidHtml(
             </pre>
             <script>
               mermaid.initialize({
-                    startOnLoad: true,
+                    startOnLoad: false,
                     theme: 'base',
                     themeVariables: {
                         primaryColor: '${primaryColor}',
@@ -251,6 +293,37 @@ private fun buildMermaidHtml(
                         errorBkgColor: '${errorColor}',
                         errorTextColor: '${onErrorColor}'
                     }
+              });
+
+              function fitMermaidSvg() {
+                const svg = document.querySelector('.mermaid svg');
+                if (!svg) return;
+                let vb = svg.viewBox && svg.viewBox.baseVal;
+                if (!vb || vb.width <= 0 || vb.height <= 0) {
+                    const rect = svg.getBoundingClientRect();
+                    if (rect.width > 0 && rect.height > 0) {
+                        svg.setAttribute('viewBox', '0 0 ' + rect.width + ' ' + rect.height);
+                        vb = svg.viewBox.baseVal;
+                    }
+                }
+                svg.removeAttribute('height');
+                svg.setAttribute('width', '100%');
+                svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+                svg.style.width = '100%';
+                svg.style.maxWidth = '100%';
+                svg.style.height = 'auto';
+
+                if (vb && vb.width > 0 && vb.height > 0) {
+                    const containerWidth = Math.max(document.documentElement.clientWidth - 24, 1);
+                    const scaledHeight = (vb.height / vb.width) * containerWidth + 24;
+                    if (window.AndroidInterface && AndroidInterface.reportContentHeight) {
+                        AndroidInterface.reportContentHeight(scaledHeight);
+                    }
+                }
+              }
+
+              mermaid.run({ querySelector: '.mermaid' }).then(function() {
+                requestAnimationFrame(fitMermaidSvg);
               });
 
               window.exportSvgToPng = function() {
