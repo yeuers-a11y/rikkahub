@@ -244,23 +244,23 @@ internal class StreamingTextPacer(
     companion object {
         private const val INITIAL_REPLAY_LIMIT = 160
         private const val MAX_FRAME_DELTA_SEC = 0.05f
-        // 单帧最多推进 3 个字，即使高吞吐小模型（150-250 tok/s）或偶发掉帧也保持逐字从左向右浮现
-        private const val MAX_BUDGET_PER_FRAME = 3.5f
+        // 单帧最多推进 2 个字，确保高吞吐小模型也保持清晰的逐字从左向右浮现
+        private const val MAX_BUDGET_PER_FRAME = 2.5f
 
-        // 从容的阅读流速：基础 ~36 字/秒，随积压温和提速但严格封顶在 105 字/秒（约每帧 1~2 字）
-        private const val BASE_CHARS_PER_SEC = 36f
-        private const val STREAM_CATCHUP_FACTOR = 0.42f
-        private const val MAX_STREAMING_CHARS_PER_SEC = 105f
+        // 更从容的阅读流速（整体再下调 ~25%）：基础 ~27 字/秒，严格封顶在 78 字/秒
+        private const val BASE_CHARS_PER_SEC = 27f
+        private const val STREAM_CATCHUP_FACTOR = 0.30f
+        private const val MAX_STREAMING_CHARS_PER_SEC = 78f
 
-        // 生成结束后适度加快但不倾泻，封顶在 125 字/秒内从容落定
-        private const val FINISH_MIN_CHARS_PER_SEC = 68f
-        private const val FINISH_CATCHUP_FACTOR = 0.55f
-        private const val FINISH_MAX_CHARS_PER_SEC = 125f
+        // 生成结束后保持从容收尾，封顶在 92 字/秒
+        private const val FINISH_MIN_CHARS_PER_SEC = 50f
+        private const val FINISH_CATCHUP_FACTOR = 0.40f
+        private const val FINISH_MAX_CHARS_PER_SEC = 92f
 
-        // 低中积压时的轻节奏呼吸：跨行 30ms、句末 16ms，积压 >= 80 字时归零
+        // 低中积压时的轻节奏呼吸：跨行 38ms、句末 20ms，积压 >= 80 字时归零
         private const val CADENCE_BACKLOG_CUTOFF = 80
-        private const val NEWLINE_PAUSE_SEC = 0.030f
-        private const val PUNCTUATION_PAUSE_SEC = 0.016f
+        private const val NEWLINE_PAUSE_SEC = 0.038f
+        private const val PUNCTUATION_PAUSE_SEC = 0.020f
 
         private val SENTENCE_END_PUNCTUATION = setOf('。', '！', '？', '.', '!', '?')
     }

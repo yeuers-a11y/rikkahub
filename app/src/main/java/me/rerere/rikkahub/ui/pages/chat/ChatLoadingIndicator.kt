@@ -473,22 +473,15 @@ private fun phrasesFor(kind: WorkingKind): List<String> = when (kind) {
 private const val PHRASE_ROTATE_INTERVAL_MS = 3200L
 
 /**
- * 仿 Claude 的极简克制状态提示：
- * - 正文已开始流式吐字（`WRITING` 且无系统覆盖状态）时不渲染任何底部占位组件，
- *   彻底避免 Markdown 排版变化导致底部指示器上下抽动；
- * - 仅在首包等待、思考、调用工具或系统预处理阶段，以单行柔和闪烁文案 + 极轻微呼吸小点提示状态，
- *   去除旋转状态光球与多段进度点，保持阅读界面干净克制。
+ * 极简克制的单行状态提示：
+ * - 从发起请求到整条回复完全落定前持续稳定显示，避免在思考 / 工具 / 正文切换时一闪一闪；
+ * - 统一以 6dp 轻呼吸小点 + 单行柔和闪烁文案呈现，无旋转光球与多段进度点。
  */
 @Composable
 internal fun ChatLoadingIndicator(
     activity: ChatLoadingActivity,
     modifier: Modifier = Modifier,
 ) {
-    // 正文流式吐字期间完全隐藏底部指示器，文字本身即是最自然的实时反馈
-    if (activity.stage == LoadingStage.WRITING && activity.overrideStatus == null) {
-        return
-    }
-
     val motionScheme = MaterialTheme.motionScheme
     val phrases = remember(activity.kind) { phrasesFor(activity.kind).shuffled() }
     var phraseIndex by remember(activity.kind) { mutableIntStateOf(0) }
@@ -506,6 +499,7 @@ internal fun ChatLoadingIndicator(
     val statusText = when {
         activity.overrideStatus != null -> baseHeadline
         activity.kind == WorkingKind.WAITING_USER -> "$baseHeadline · 请先处理上方卡片"
+        activity.stage == LoadingStage.WRITING -> baseHeadline
         activity.completedSteps > 0 -> "$baseHeadline · 已推进 ${activity.completedSteps} 步"
         else -> baseHeadline
     }

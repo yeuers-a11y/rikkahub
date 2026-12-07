@@ -41,6 +41,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastForEachIndexed
 import kotlinx.coroutines.delay
 import kotlinx.datetime.toJavaLocalDateTime
@@ -65,7 +66,9 @@ import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.utils.copyMessageToClipboard
 import me.rerere.rikkahub.utils.toLocalString
 import me.rerere.rikkahub.utils.toMessageTimeString
+import java.time.Duration
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun ColumnScope.ChatMessageActionButtons(
@@ -137,11 +140,29 @@ fun ColumnScope.ChatMessageActionButtons(
             onUpdate = onUpdate,
         )
 
-        if (settings.displaySetting.showDateTimeInMessage) {
+        val durationLabel = remember(message.role, message.createdAt, message.finishedAt, message.generationTimeMs) {
+            if (message.role != MessageRole.ASSISTANT) return@remember null
+            val finishedAt = message.finishedAt ?: return@remember null
+            val durationMs = (message.generationTimeMs ?: Duration.between(
+                message.createdAt.toJavaLocalDateTime(),
+                finishedAt.toJavaLocalDateTime(),
+            ).toMillis()).takeIf { it > 0L } ?: return@remember null
+            formatReplyDuration(durationMs)
+        }
+        val metaText = buildList {
+            if (settings.displaySetting.showDateTimeInMessage) {
+                add(message.displayTime.toJavaLocalDateTime().toMessageTimeString())
+            }
+            if (durationLabel != null) {
+                add(durationLabel)
+            }
+        }.joinToString(" · ")
+
+        if (metaText.isNotEmpty()) {
             Text(
-                text = message.displayTime.toJavaLocalDateTime().toMessageTimeString(),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                text = metaText,
+                style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.68f),
                 maxLines = 1,
                 modifier = Modifier.padding(horizontal = 4.dp),
             )
@@ -317,5 +338,14 @@ fun ChatMessageActionsSheet(
                 }
             }
         }
+    }
+}
+
+private fun formatReplyDuration(durationMs: Long): String {
+    val seconds = durationMs / 1000.0
+    return if (seconds < 10.0) {
+        "耗时 ${String.format(Locale.US, "%.1f", seconds)} 秒"
+    } else {
+        "耗时 ${seconds.roundToInt()} 秒"
     }
 }

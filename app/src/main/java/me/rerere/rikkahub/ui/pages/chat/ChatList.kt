@@ -76,7 +76,6 @@ import me.rerere.rikkahub.ui.components.ui.Greeting
 import me.rerere.rikkahub.ui.components.ui.UIAvatar
 import me.rerere.rikkahub.ui.hooks.ImeLazyListAutoScroller
 import me.rerere.rikkahub.ui.theme.ChatFontProvider
-import me.rerere.rikkahub.utils.plus
 import me.rerere.ui.components.ListSelectableItem
 
 private const val TAG = "ChatList"
@@ -285,9 +284,9 @@ private fun ChatListNormal(
 
     fun List<LazyListItemInfo>.bottomOverflowPx(): Int? {
         val bottomItem = lastOrNull { it.key == ScrollBottomKey } ?: return null
-        val inputBarHeight = with(density) { innerPadding.calculateBottomPadding().toPx() }
+        val bottomPaddingPx = with(density) { (7.dp + innerPadding.calculateBottomPadding()).toPx() }
         val lastPos = bottomItem.offset + bottomItem.size
-        val inputPos = state.layoutInfo.viewportEndOffset - inputBarHeight.roundToInt()
+        val inputPos = state.layoutInfo.viewportEndOffset - bottomPaddingPx.roundToInt()
         return lastPos - inputPos
     }
 
@@ -380,13 +379,16 @@ private fun ChatListNormal(
         ChatFontProvider(displaySetting = settings.displaySetting) {
             LazyColumn(
                 state = state,
-                // 顶部留白放进 contentPadding，让消息可以滚动到透明标题栏下面
-                contentPadding = PaddingValues(16.dp) + PaddingValues(
-                    top = innerPadding.calculateTopPadding(),
-                    bottom = 32.dp + innerPadding.calculateBottomPadding(),
+                // 顶部留白放进 contentPadding，让消息可以滚动到透明标题栏下面；
+                // 底部留白 7.dp + ScrollBottomKey 1.dp = 8.dp，与助手回复到操作栏的 8.dp 间距保持对称
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 16.dp + innerPadding.calculateTopPadding(),
+                    bottom = 7.dp + innerPadding.calculateBottomPadding(),
                 ),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(20.dp),
+                verticalArrangement = Arrangement.Top,
                 modifier = Modifier
                     .fillMaxSize()
                     .topFadingEdge(innerPadding.calculateTopPadding() + 24.dp)
@@ -397,7 +399,11 @@ private fun ChatListNormal(
                 key = { index, item -> item.id },
             ) { index, node ->
                 Column(
-                    modifier = if (index == lastMessageIndex) Modifier.chatAnchorMinHeight(lastNodeMinHeight) else Modifier,
+                    modifier = if (index == lastMessageIndex) {
+                        Modifier.chatAnchorMinHeight(lastNodeMinHeight)
+                    } else {
+                        Modifier.padding(bottom = 20.dp)
+                    },
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     ListSelectableItem(
@@ -458,8 +464,9 @@ private fun ChatListNormal(
                             conversationId = conversation.id,
                         )
                     }
-                    // 加载行放在最后一条消息的 item 里，置顶补的空白才会在它下面，而不是把它挤到输入框上面
-                    if (loading && index == lastMessageIndex) {
+                    // 加载行放在最后一条消息的 item 里，置顶补的空白才会在它下面，而不是把它挤到输入框上面；
+                    // 持续显示到平滑吐字收尾完毕，与操作栏无缝衔接，避免中间闪现/闪退
+                    if ((loading || isLastMessageAnimating) && index == lastMessageIndex) {
                         val loadingActivity = remember(node.currentMessage, compressing, processingStatus, codeModeLiveState) {
                             deriveChatLoadingActivity(
                                 message = node.currentMessage,
@@ -478,10 +485,12 @@ private fun ChatListNormal(
 
             if (!loading && assistant?.allowConversationSystemPrompt == true && onConversationSystemPromptChange != null) {
                 item(key = "ConversationSystemPrompt") {
-                    ConversationSystemPromptButton(
-                        customSystemPrompt = conversation.customSystemPrompt,
-                        onSystemPromptChange = onConversationSystemPromptChange,
-                    )
+                    Box(modifier = Modifier.padding(top = 12.dp)) {
+                        ConversationSystemPromptButton(
+                            customSystemPrompt = conversation.customSystemPrompt,
+                            onSystemPromptChange = onConversationSystemPromptChange,
+                        )
+                    }
                 }
             }
 
@@ -502,12 +511,12 @@ private fun ChatListNormal(
                 }
             }
 
-            // 为了能正确滚动到这
+            // 1.dp 底部哨兵 + 7.dp bottom contentPadding = 8.dp，与消息操作栏上方间距一致
             item(ScrollBottomKey) {
                 Spacer(
                     Modifier
                         .fillMaxWidth()
-                        .height(5.dp)
+                        .height(1.dp)
                 )
             }
             }
