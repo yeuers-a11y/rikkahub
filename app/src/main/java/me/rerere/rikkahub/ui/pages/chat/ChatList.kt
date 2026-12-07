@@ -3,6 +3,7 @@ package me.rerere.rikkahub.ui.pages.chat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -33,6 +34,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -50,6 +52,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -506,21 +509,70 @@ private fun ChatListNormal(
             }
         }
 
+        var overlayHeightPx by remember { mutableIntStateOf(0) }
+        var statusBarHeightPx by remember { mutableIntStateOf(0) }
+        val statusGapBelowMsgPx = with(density) { 8.dp.toPx() }
+        val emptyTopOffsetPx = with(density) { 16.dp.toPx() }
+        val isStatusDockedAtBottom by remember(state, lastMessageIndex) {
+            derivedStateOf {
+                if (overlayHeightPx <= 0 || statusBarHeightPx <= 0) return@derivedStateOf false
+                val maxTopY = (overlayHeightPx - statusBarHeightPx).toFloat().coerceAtLeast(0f)
+                val naturalTopY = if (lastMessageIndex < 0) {
+                    emptyTopOffsetPx
+                } else {
+                    val visible = state.layoutInfo.visibleItemsInfo
+                    val lastItem = visible.firstOrNull { it.index == lastMessageIndex }
+                    when {
+                        lastItem != null -> lastItem.offset + lastItem.size + statusGapBelowMsgPx
+                        visible.isEmpty() -> emptyTopOffsetPx
+                        lastMessageIndex > visible.last().index -> Float.POSITIVE_INFINITY
+                        else -> 0f
+                    }
+                }
+                naturalTopY >= maxTopY - 1f
+            }
+        }
+        val dockScrimAlpha by animateFloatAsState(
+            targetValue = if (isStatusDockedAtBottom) 1f else 0f,
+            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+            label = "DockScrimAlpha",
+        )
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
+                .padding(innerPadding)
+                .onSizeChanged { overlayHeightPx = it.height },
         ) {
-            // 底部固定状态栏 + 柔和渐隐底衬：脱离消息列表高度变化，彻底消除折行与排版波动引起的上下抽搐
+            // 触底吸底的状态提示栏：
+            // - 刚开始回复、内容还没铺满屏幕时，自然跟在最后一条消息下方；
+            // - 内容被推到视口底部后，平滑锁死在输入框上方并浮现柔和渐隐底衬，不再上下抽搐
             val dockBg = MaterialTheme.colorScheme.background
             AnimatedVisibility(
                 visible = showBottomStatus && errors.isEmpty() && !selectionState.selecting,
                 enter = fadeIn(tween(durationMillis = 180, easing = FastOutSlowInEasing)),
                 exit = fadeOut(tween(durationMillis = 220, easing = FastOutSlowInEasing)),
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
+                    .align(Alignment.TopStart)
                     .fillMaxWidth()
-                    .zIndex(3f),
+                    .zIndex(3f)
+                    .onSizeChanged { statusBarHeightPx = it.height }
+                    .graphicsLayer {
+                        val maxTopY = (overlayHeightPx - size.height).coerceAtLeast(0f)
+                        val naturalTopY = if (lastMessageIndex < 0) {
+                            emptyTopOffsetPx
+                        } else {
+                            val visible = state.layoutInfo.visibleItemsInfo
+                            val lastItem = visible.firstOrNull { it.index == lastMessageIndex }
+                            when {
+                                lastItem != null -> lastItem.offset + lastItem.size + statusGapBelowMsgPx
+                                visible.isEmpty() -> emptyTopOffsetPx
+                                lastMessageIndex > visible.last().index -> maxTopY
+                                else -> 0f
+                            }
+                        }
+                        translationY = naturalTopY.coerceIn(0f, maxTopY)
+                    },
             ) {
                 val lastMessage = conversation.messageNodes.lastOrNull()?.currentMessage
                 val loadingActivity = remember(lastMessage, compressing, processingStatus, codeModeLiveState) {
@@ -537,8 +589,8 @@ private fun ChatListNormal(
                         .background(
                             Brush.verticalGradient(
                                 0.0f to Color.Transparent,
-                                0.42f to dockBg.copy(alpha = 0.84f),
-                                1.0f to dockBg,
+                                0.42f to dockBg.copy(alpha = 0.84f * dockScrimAlpha),
+                                1.0f to dockBg.copy(alpha = dockScrimAlpha),
                             ),
                         )
                         .padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 6.dp),

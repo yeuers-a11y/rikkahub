@@ -88,6 +88,7 @@ import me.rerere.rikkahub.ui.components.message.tools.CodeModeDeliverablesSectio
 import me.rerere.rikkahub.ui.components.richtext.SelectableContent
 import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkahub.ui.components.richtext.buildMarkdownPreviewHtml
+import me.rerere.rikkahub.ui.components.richtext.StreamingMarkdownBlock
 import me.rerere.rikkahub.ui.components.richtext.rememberSmoothStreamingText
 import me.rerere.rikkahub.ui.components.richtext.smoothContentSize
 import me.rerere.rikkahub.ui.components.ui.ChainOfThought
@@ -478,9 +479,8 @@ private fun MessagePartsBlock(
                                         }
                                     }
                                 } else {
-                                    MarkdownBlock(
-                                        content = smoothState.text,
-                                        streaming = smoothState.isAnimating,
+                                    StreamingMarkdownBlock(
+                                        state = smoothState,
                                         onClickCitation = handleClickCitation,
                                     )
                                 }

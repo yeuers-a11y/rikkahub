@@ -3,6 +3,11 @@ package me.rerere.rikkahub.ui.components.richtext
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -12,21 +17,43 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.takeOrElse
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.channels.Channel
+import me.rerere.bettertext.text.BetterText
 import kotlin.math.max
 import kotlin.math.min
+
+/**
+ * 单个刚浮现字符区间的半透明渐显快照。
+ */
+@Immutable
+data class StreamingFadeSpan(
+    val start: Int,
+    val end: Int,
+    val alpha: Float,
+)
 
 /**
  * 流式输出平滑吐字状态。
  *
  * @param text 当前应当渲染到界面上的文本前缀
- * @param isAnimating 仍在流式生成，或缓冲队列里还有未吐完的字符
+ * @param isAnimating 仍在流式生成，或缓冲队列里还有未吐完/未渐显完的字符
+ * @param fadeSpans 末尾刚浮现字符的半透明渐显区间（从左到右逐字由透明淡入到清晰）
  */
 @Immutable
 data class SmoothStreamingState(
     val text: String,
     val isAnimating: Boolean,
+    val fadeSpans: List<StreamingFadeSpan> = emptyList(),
 )
 
 /**
@@ -40,15 +67,20 @@ fun Modifier.smoothContentSize(): Modifier = animateContentSize(
     ),
 )
 
+private data class CharRevealRecord(
+    val start: Int,
+    val end: Int,
+    val revealedAtSec: Float,
+)
+
 /**
- * 自适应平滑吐字调度器（仿 Claude 的「逐行、从左到右、从容不迫」节奏）。
+ * 自适应平滑吐字调度器（仿 Claude 的「逐行、从左到右、逐字渐显且从容不迫」节奏）。
  *
  * 设计要点：
  * - 历史消息（首次组合时 `initialStreaming == false`）直接 100% 展示，零动画延迟。
- * - 严格限速且单帧最多推进 1 个有效字符/原子语法单元，即使 150-250 tok/s 的高速小模型也能从容逐字浮现。
- * - 遇到行首 Markdown 标题（`## `）、列表项（`- ` / `1. `）、引用（`> `）、行内强调（`**` / `` ` ``）、
- *   链接目标 `](url)` 或代码围栏头时整段原子跨过并带上首个可见字符，彻底消除格式来回跳变导致的闪烁抽动。
- * - 跨换行与句末标点时在低中积压下加入柔和呼吸停顿，形成「一行一行」的自然阅读节奏。
+ * - 记录每个新浮现字符的精确出现时刻，在 260ms 内从半透明平滑淡入到 100% 清晰，形成从左到右的「从无到有」波纹。
+ * - 富文本块（Markdown 表格、独立公式块、Mermaid/SVG/HTML 图表块）完整加载后一次性展示，避免半截跳变。
+ * - 行首标题/列表/引用及行内强调符号原子跨过，避免格式来回切换引起闪烁。
  */
 internal class StreamingTextPacer(
     initialText: String,
@@ -66,6 +98,8 @@ internal class StreamingTextPacer(
 
     private var charBudget: Float = 0f
     private var pauseRemainingSec: Float = 0f
+    private var elapsedSec: Float = 0f
+    private val recentReveals = ArrayDeque<CharRevealRecord>()
 
     val displayedText: String
         get() = if (displayedLength >= targetText.length) {
@@ -74,11 +108,33 @@ internal class StreamingTextPacer(
             targetText.substring(0, displayedLength)
         }
 
-    val isAnimating: Boolean
-        get() = isStreaming || displayedLength < targetText.length
-
     val hasPendingChars: Boolean
         get() = displayedLength < targetText.length
+
+    val hasActiveFades: Boolean
+        get() = recentReveals.isNotEmpty()
+
+    val needsFrame: Boolean
+        get() = hasPendingChars || hasActiveFades
+
+    val isAnimating: Boolean
+        get() = isStreaming || hasPendingChars || hasActiveFades
+
+    fun currentFadeSpans(): List<StreamingFadeSpan> {
+        if (recentReveals.isEmpty()) return emptyList()
+        return buildList(recentReveals.size) {
+            for (record in recentReveals) {
+                val age = elapsedSec - record.revealedAtSec
+                val t = (age / CHAR_FADE_DURATION_SEC).coerceIn(0f, 1f)
+                // 二次缓出：起手柔和半透，快速顺滑落定到清晰
+                val eased = 1f - (1f - t) * (1f - t)
+                val alpha = MIN_CHAR_FADE_ALPHA + (1f - MIN_CHAR_FADE_ALPHA) * eased
+                if (alpha < 0.995f && record.end <= displayedLength) {
+                    add(StreamingFadeSpan(record.start, record.end, alpha))
+                }
+            }
+        }
+    }
 
     fun updateTarget(newText: String, streaming: Boolean) {
         val previousDisplayed = displayedText
@@ -86,7 +142,7 @@ internal class StreamingTextPacer(
         isStreaming = streaming
 
         // 非流式且从未处于动画追赶中，直接全量显示
-        if (!streaming && displayedLength == previousDisplayed.length && previousDisplayed == newText) {
+        if (!streaming && displayedLength == previousDisplayed.length && previousDisplayed == newText && recentReveals.isEmpty()) {
             displayedLength = newText.length
             charBudget = 0f
             pauseRemainingSec = 0f
@@ -97,21 +153,28 @@ internal class StreamingTextPacer(
             displayedLength = newText.length
             charBudget = 0f
             pauseRemainingSec = 0f
+            recentReveals.clear()
         } else if (displayedLength > 0 && !newText.startsWith(previousDisplayed)) {
             // 重试或生成结束后的正则后处理改写了已展示前缀：对齐到公共前缀，避免错位
             val common = commonPrefixLength(previousDisplayed, newText)
             displayedLength = if (streaming) common else newText.length
             charBudget = 0f
             pauseRemainingSec = 0f
+            recentReveals.clear()
         }
     }
 
     /**
-     * 推进一帧，返回当前应当展示的文本。
+     * 推进一帧，更新吐字游标与末尾字符的半透明渐显进度。
      */
     fun step(deltaSeconds: Float): String {
         val dt = deltaSeconds.coerceIn(0f, MAX_FRAME_DELTA_SEC)
-        if (displayedLength >= targetText.length || dt <= 0f) {
+        if (dt <= 0f) return displayedText
+
+        elapsedSec += dt
+        pruneExpiredReveals()
+
+        if (displayedLength >= targetText.length) {
             return displayedText
         }
 
@@ -140,13 +203,16 @@ internal class StreamingTextPacer(
             val prevIndex = displayedLength
             val nextIndex = advanceAtomically(targetText, prevIndex)
             // 返回 prevIndex 表示遇到了尚未加载完毕的富文本块（如表格、公式块、Mermaid 图表），
-            // 像 Claude 一样暂缓展示，等整个块完整到达后再一次性呈现，避免半截表格/公式反复跳动闪烁
+            // 像 Claude 一样暂缓展示，等整个块完整到达后再一次性呈现
             if (nextIndex == prevIndex) {
                 charBudget = 0f
                 break
             }
             displayedLength = nextIndex
-            // 每个原子单元按 1 步计，保证 Markdown 标记原子跳过后不会吞掉后续帧预算
+            // 普通逐字推进记录渐显时间；整块富文本（> 16 字符）直接整体呈现不逐字淡入
+            if (nextIndex - prevIndex <= 16) {
+                recentReveals.addLast(CharRevealRecord(prevIndex, nextIndex, elapsedSec))
+            }
             steps--
 
             val newRemaining = targetText.length - displayedLength
@@ -168,9 +234,14 @@ internal class StreamingTextPacer(
         return displayedText
     }
 
+    private fun pruneExpiredReveals() {
+        while (recentReveals.isNotEmpty() && elapsedSec - recentReveals.first().revealedAtSec >= CHAR_FADE_DURATION_SEC) {
+            recentReveals.removeFirst()
+        }
+    }
+
     private fun computeSpeed(remaining: Int, streaming: Boolean): Float {
         if (!streaming) {
-            // 生成结束后仍保持从容匀速落定，避免小模型提前结束时末尾突然加速
             return max(FINISH_MIN_CHARS_PER_SEC, BASE_CHARS_PER_SEC + remaining * FINISH_CATCHUP_FACTOR)
                 .coerceAtMost(FINISH_MAX_CHARS_PER_SEC)
         }
@@ -178,18 +249,12 @@ internal class StreamingTextPacer(
             .coerceAtMost(MAX_STREAMING_CHARS_PER_SEC)
     }
 
-    /**
-     * 按单个可见字符推进，同时：
-     * - 富文本块（Markdown 表格、独立公式块 `$$`/`\[`、Mermaid 图表块）在流式未闭合时返回 `index` 暂缓展示，
-     *   等完整加载后再一次性整块呈现（仿 Claude 处理方式）；
-     * - 普通 Markdown 语法前缀/闭合标记原子跨过，避免「半截语法 -> 完整语法」来回跳变。
-     */
     private fun advanceAtomically(text: String, index: Int): Int {
         if (index >= text.length) return text.length
         val ch = text[index]
         val atLineStart = index == 0 || text[index - 1] == '\n'
 
-        // 0. 富文本块整块缓冲：表格、独立公式块、Mermaid 图表块未完整到达前暂缓输出，完整后一次性展示
+        // 0. 富文本块整块缓冲：表格、独立公式块、Mermaid/SVG/HTML 块未完整到达前暂缓输出
         if (atLineStart) {
             val richBlockResult = tryConsumeRichBlock(text, index)
             if (richBlockResult != RICH_BLOCK_NOT_MATCHED) {
@@ -197,7 +262,7 @@ internal class StreamingTextPacer(
             }
         }
 
-        // 1. 跳过完整的 Markdown 链接目标 `](url)`，避免屏幕上闪现原始 URL
+        // 1. 跳过完整的 Markdown 链接目标 `](url)`
         if (ch == ']' && index + 1 < text.length && text[index + 1] == '(') {
             val closeParen = text.indexOf(')', startIndex = index + 2)
             val nextNewline = text.indexOf('\n', startIndex = index + 2)
@@ -218,8 +283,7 @@ internal class StreamingTextPacer(
             }
         }
 
-        // 3. 行首标题（`## `）、引用（`> `）、无序/有序列表标记（`- ` / `1. `）：连同首个正文字符一起跨过，
-        //    避免先以普通段落渲染 `#` 再突然跳成大号标题导致整行高度抽动
+        // 3. 行首标题（`## `）、引用（`> `）、列表标记（`- ` / `1. `）：连同首个正文字符一起跨过
         if (atLineStart) {
             val blockPrefixEnd = matchBlockPrefixEnd(text, index)
             if (blockPrefixEnd != -1 && blockPrefixEnd < text.length) {
@@ -241,12 +305,6 @@ internal class StreamingTextPacer(
         return advanceCodePoint(text, index)
     }
 
-    /**
-     * 检查 `start`（行首）是否是一个需要「完整加载后一次性展示」的富文本块：
-     * - 返回 `RICH_BLOCK_NOT_MATCHED`（-1）：不是富文本块，走普通逐字推进；
-     * - 返回 `start`：富文本块尚未接收完毕，暂缓推进等待后续 chunk；
-     * - 返回 `endIndex > start`：富文本块已完整，一次性展示到 `endIndex`。
-     */
     private fun tryConsumeRichBlock(text: String, start: Int): Int {
         var i = start
         while (i < text.length && text[i] == ' ' && i - start < 3) i++
@@ -260,11 +318,9 @@ internal class StreamingTextPacer(
                 val lineEnd = if (nl == -1) text.length else nl
                 val lineTrimmed = text.substring(cursor, lineEnd).trim()
                 if (!lineTrimmed.startsWith("|")) {
-                    // 已经遇到表格之后的非表格行 -> 整张表格完整，一次性展示
                     return cursor
                 }
                 if (nl == -1) {
-                    // 文本末尾仍在表格行内：流式进行中则等待，流式结束则完整展示
                     return if (isStreaming) start else text.length
                 }
                 cursor = nl + 1
@@ -291,7 +347,6 @@ internal class StreamingTextPacer(
             if (fenceLen >= 3) {
                 val firstNl = text.indexOf('\n', startIndex = i + fenceLen)
                 if (firstNl == -1) {
-                    // 围栏头还没传完，暂缓等待确认语言类型
                     return if (isStreaming) start else RICH_BLOCK_NOT_MATCHED
                 }
                 val lang = text.substring(i + fenceLen, firstNl).trim().lowercase()
@@ -318,7 +373,6 @@ internal class StreamingTextPacer(
 
     private fun matchBlockPrefixEnd(text: String, start: Int): Int {
         var i = start
-        // 允许最多 3 个缩进空格
         while (i < text.length && text[i] == ' ' && i - start < 3) i++
         if (i >= text.length) return -1
         return when (val c = text[i]) {
@@ -387,32 +441,34 @@ internal class StreamingTextPacer(
         private const val RICH_BLOCK_NOT_MATCHED = -1
         private const val INITIAL_REPLAY_LIMIT = 160
         private const val MAX_FRAME_DELTA_SEC = 0.05f
-        // 单帧最多推进 1 个字，保证肉眼清晰可见的逐字从左向右浮现
-        private const val MAX_BUDGET_PER_FRAME = 1.5f
+        private const val MAX_BUDGET_PER_FRAME = 2.0f
 
-        // 真正从容的阅读流速：基础 ~18 字/秒（约 1 秒一行），积压大时温和提速并严格封顶在 38 字/秒
-        private const val BASE_CHARS_PER_SEC = 18f
-        private const val STREAM_CATCHUP_FACTOR = 0.08f
-        private const val MAX_STREAMING_CHARS_PER_SEC = 38f
+        // 黄金从容档位：基础 25 字/秒，流式上限 52 字/秒，收尾 42~60 字/秒
+        private const val BASE_CHARS_PER_SEC = 25f
+        private const val STREAM_CATCHUP_FACTOR = 0.12f
+        private const val MAX_STREAMING_CHARS_PER_SEC = 52f
 
-        // 生成结束后同样保持从容不迫，封顶在 44 字/秒平稳收尾
-        private const val FINISH_MIN_CHARS_PER_SEC = 32f
-        private const val FINISH_CATCHUP_FACTOR = 0.08f
-        private const val FINISH_MAX_CHARS_PER_SEC = 44f
+        private const val FINISH_MIN_CHARS_PER_SEC = 42f
+        private const val FINISH_CATCHUP_FACTOR = 0.12f
+        private const val FINISH_MAX_CHARS_PER_SEC = 60f
+
+        // 新字符从半透明到完全清晰的渐显时长（260ms）
+        private const val CHAR_FADE_DURATION_SEC = 0.26f
+        private const val MIN_CHAR_FADE_ALPHA = 0.06f
 
         // 柔和的逐行与句末呼吸停顿
         private const val CADENCE_BACKLOG_CUTOFF = 120
-        private const val NEWLINE_PAUSE_SEC = 0.045f
-        private const val PUNCTUATION_PAUSE_SEC = 0.025f
+        private const val NEWLINE_PAUSE_SEC = 0.036f
+        private const val PUNCTUATION_PAUSE_SEC = 0.018f
 
         private val SENTENCE_END_PUNCTUATION = setOf('。', '！', '？', '.', '!', '?')
     }
 }
 
 /**
- * 将流式到达的原始文本平滑转换为按帧逐字浮现的展示状态。
+ * 将流式到达的原始文本平滑转换为按帧逐字浮现 + 逐字半透明渐显的展示状态。
  *
- * 非流式历史消息零开销直接返回原文；流式消息仅在存在待吐出字符时运行帧循环，追平后自动挂起。
+ * 非流式历史消息零开销直接返回原文；流式消息仅在存在待吐出或正在渐显的字符时运行帧循环。
  */
 @Composable
 fun rememberSmoothStreamingText(
@@ -422,29 +478,32 @@ fun rememberSmoothStreamingText(
     val pacer = remember { StreamingTextPacer(content, streaming) }
     val wakeChannel = remember { Channel<Unit>(Channel.CONFLATED) }
     var renderedText by remember { mutableStateOf(pacer.displayedText) }
+    var fadeSpans by remember { mutableStateOf<List<StreamingFadeSpan>>(emptyList()) }
     var isAnimating by remember { mutableStateOf(pacer.isAnimating) }
 
     // 同步最新目标文本与流式标记；历史消息零开销直接输出
     pacer.updateTarget(content, streaming)
-    if (pacer.hasPendingChars) {
+    if (pacer.needsFrame) {
         if (!isAnimating) isAnimating = true
         wakeChannel.trySend(Unit)
     } else {
         if (renderedText != pacer.displayedText) renderedText = pacer.displayedText
+        if (fadeSpans.isNotEmpty()) fadeSpans = emptyList()
         if (isAnimating != pacer.isAnimating) isAnimating = pacer.isAnimating
     }
 
     LaunchedEffect(pacer) {
         while (true) {
-            if (!pacer.hasPendingChars) {
+            if (!pacer.needsFrame) {
                 if (renderedText != pacer.displayedText) renderedText = pacer.displayedText
+                if (fadeSpans.isNotEmpty()) fadeSpans = emptyList()
                 if (isAnimating != pacer.isAnimating) isAnimating = pacer.isAnimating
                 wakeChannel.receive()
                 continue
             }
             isAnimating = true
             var lastFrameNanos = 0L
-            while (pacer.hasPendingChars) {
+            while (pacer.needsFrame) {
                 withFrameNanos { frameNanos ->
                     val deltaSec = if (lastFrameNanos == 0L) {
                         1f / 60f
@@ -456,9 +515,11 @@ fun rememberSmoothStreamingText(
                     if (next != renderedText) {
                         renderedText = next
                     }
+                    fadeSpans = pacer.currentFadeSpans()
                 }
             }
             renderedText = pacer.displayedText
+            fadeSpans = emptyList()
             isAnimating = pacer.isAnimating
         }
     }
@@ -466,5 +527,250 @@ fun rememberSmoothStreamingText(
     return SmoothStreamingState(
         text = renderedText,
         isAnimating = isAnimating,
+        fadeSpans = fadeSpans,
     )
+}
+
+/**
+ * 支持「从左到右逐字半透明渐显」的流式 Markdown 渲染器：
+ * - 已完成的上方段落交由 [MarkdownBlock] 零重排渲染；
+ * - 末尾正在流式吐字的普通正文段落（含 `**加粗**`）交由同引擎 [BetterText] 按字符绘制半透明渐显波纹，
+ *   字号、行高与基线与 [MarkdownBlock] 完全一致，段落结束或流式完成后无缝交回 [MarkdownBlock]；
+ * - 末尾为列表、标题、代码块、表格、链接、公式等复杂 Markdown 块时，直接由 [MarkdownBlock] 渲染。
+ */
+@Composable
+fun StreamingMarkdownBlock(
+    state: SmoothStreamingState,
+    onClickCitation: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    style: TextStyle = LocalTextStyle.current,
+) {
+    if (!state.isAnimating || state.fadeSpans.isEmpty()) {
+        MarkdownBlock(
+            content = state.text,
+            modifier = modifier,
+            style = style,
+            streaming = state.isAnimating,
+            onClickCitation = onClickCitation,
+        )
+        return
+    }
+
+    val split = remember(state.text) { splitTrailingFadeParagraph(state.text) }
+    if (split == null) {
+        MarkdownBlock(
+            content = state.text,
+            modifier = modifier,
+            style = style,
+            streaming = true,
+            onClickCitation = onClickCitation,
+        )
+        return
+    }
+
+    val merged = LocalTextStyle.current.merge(style)
+    val resolvedStyle = merged.copy(color = merged.color.takeOrElse { LocalContentColor.current })
+    val density = LocalDensity.current
+    val blockSpacing = if (resolvedStyle.fontSize.isSp) {
+        with(density) { resolvedStyle.fontSize.toDp() }
+    } else {
+        12.dp
+    }
+
+    val annotated = buildStreamingFadeAnnotatedString(
+        paragraph = split.trailingParagraph,
+        paragraphOffset = split.trailingOffset,
+        baseColor = resolvedStyle.color,
+        fadeSpans = state.fadeSpans,
+    )
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(blockSpacing),
+    ) {
+        if (split.stablePrefix.isNotEmpty()) {
+            MarkdownBlock(
+                content = split.stablePrefix,
+                style = style,
+                streaming = false,
+                onClickCitation = onClickCitation,
+            )
+        }
+        BetterText(
+            text = annotated,
+            style = resolvedStyle,
+            modifier = Modifier.padding(horizontal = 4.dp),
+        )
+    }
+}
+
+private data class TrailingParagraphSplit(
+    val stablePrefix: String,
+    val trailingParagraph: String,
+    val trailingOffset: Int,
+)
+
+/**
+ * 将文本拆分为「已稳定的上方 Markdown 块」与「末尾可逐字渐显的普通正文段落（支持 `**加粗**`）」。
+ * 若末尾处于代码块/公式块/表格/列表/标题/链接/行内代码等复杂语法中，返回 null 交给完整的 [MarkdownBlock]。
+ */
+private fun splitTrailingFadeParagraph(text: String): TrailingParagraphSplit? {
+    if (text.isEmpty()) return null
+
+    // 扫描围栏代码块与独立公式块，找到最后一个「块外空行」作为切分点
+    var fence: String? = null
+    var mathEnd: String? = null
+    var lastSplitEnd = 0
+    var pos = 0
+
+    while (pos <= text.length) {
+        val nl = text.indexOf('\n', startIndex = pos)
+        val lineEnd = if (nl == -1) text.length else nl
+        val line = text.substring(pos, lineEnd)
+        val trimmed = line.trim()
+
+        when {
+            fence != null -> {
+                if (trimmed.startsWith(fence) && trimmed.all { it == fence[0] }) fence = null
+            }
+
+            mathEnd != null -> {
+                if (trimmed == mathEnd) mathEnd = null
+            }
+
+            trimmed.isEmpty() -> {
+                if (nl != -1) {
+                    lastSplitEnd = nl + 1
+                }
+            }
+
+            else -> {
+                if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+                    val ch = trimmed[0]
+                    var count = 0
+                    while (count < trimmed.length && trimmed[count] == ch) count++
+                    fence = ch.toString().repeat(count)
+                } else if (trimmed == "$$") {
+                    mathEnd = "$$"
+                } else if (trimmed == "\\[") {
+                    mathEnd = "\\]"
+                }
+            }
+        }
+
+        if (nl == -1) break
+        pos = nl + 1
+    }
+
+    // 若文本仍在未闭合的代码块或公式块内，不拆分
+    if (fence != null || mathEnd != null) return null
+
+    val trailing = text.substring(lastSplitEnd)
+    if (trailing.isBlank() || !isFadeEligibleParagraph(trailing)) return null
+
+    val stablePrefix = text.substring(0, lastSplitEnd).trimEnd('\n')
+    return TrailingParagraphSplit(
+        stablePrefix = stablePrefix,
+        trailingParagraph = trailing,
+        trailingOffset = lastSplitEnd,
+    )
+}
+
+private fun isFadeEligibleParagraph(paragraph: String): Boolean {
+    for (line in paragraph.lines()) {
+        val trimmed = line.trimStart()
+        if (trimmed.isEmpty()) continue
+        // 块级 Markdown 语法交由 BetterMarkdown 完整渲染
+        if (
+            trimmed.startsWith("#") ||
+            trimmed.startsWith(">") ||
+            trimmed.startsWith("|") ||
+            trimmed.startsWith("```") ||
+            trimmed.startsWith("~~~") ||
+            trimmed.startsWith("$$") ||
+            trimmed.startsWith("\\[") ||
+            trimmed.startsWith("- ") ||
+            trimmed.startsWith("* ") ||
+            trimmed.startsWith("+ ") ||
+            trimmed == "---" ||
+            trimmed == "***"
+        ) {
+            return false
+        }
+        // 有序列表 `1. ` / `1) `
+        var i = 0
+        while (i < trimmed.length && trimmed[i] in '0'..'9' && i < 4) i++
+        if (i > 0 && i + 1 < trimmed.length && (trimmed[i] == '.' || trimmed[i] == ')') && trimmed[i + 1] == ' ') {
+            return false
+        }
+    }
+
+    // 检查行内复杂语法：只允许纯文本与 `**加粗**`；其余（链接、行内代码、公式、斜体、HTML、删除线）交给 BetterMarkdown
+    var i = 0
+    while (i < paragraph.length) {
+        when (val c = paragraph[i]) {
+            '*' -> {
+                if (i + 1 < paragraph.length && paragraph[i + 1] == '*') {
+                    i += 2
+                    continue
+                }
+                return false
+            }
+
+            '`', '_', '~', '$', '[', ']', '<', '>', '\\' -> return false
+        }
+        i++
+    }
+    return true
+}
+
+private fun buildStreamingFadeAnnotatedString(
+    paragraph: String,
+    paragraphOffset: Int,
+    baseColor: Color,
+    fadeSpans: List<StreamingFadeSpan>,
+): AnnotatedString = buildAnnotatedString {
+    var bold = false
+    var i = 0
+    while (i < paragraph.length) {
+        if (paragraph[i] == '*' && i + 1 < paragraph.length && paragraph[i + 1] == '*') {
+            bold = !bold
+            i += 2
+            continue
+        }
+        val nextI = if (
+            Character.isHighSurrogate(paragraph[i]) &&
+            i + 1 < paragraph.length &&
+            Character.isLowSurrogate(paragraph[i + 1])
+        ) {
+            i + 2
+        } else {
+            i + 1
+        }
+        val globalIndex = paragraphOffset + i
+        val alpha = resolveFadeAlpha(globalIndex, fadeSpans)
+        val startOut = length
+        append(paragraph, i, nextI)
+        if (alpha < 0.995f || bold) {
+            addStyle(
+                style = SpanStyle(
+                    color = if (alpha < 0.995f) baseColor.copy(alpha = alpha) else Color.Unspecified,
+                    fontWeight = if (bold) FontWeight.Bold else null,
+                ),
+                start = startOut,
+                end = length,
+            )
+        }
+        i = nextI
+    }
+}
+
+private fun resolveFadeAlpha(globalIndex: Int, fadeSpans: List<StreamingFadeSpan>): Float {
+    for (j in fadeSpans.lastIndex downTo 0) {
+        val span = fadeSpans[j]
+        if (globalIndex in span.start until span.end) {
+            return span.alpha
+        }
+    }
+    return 1f
 }
