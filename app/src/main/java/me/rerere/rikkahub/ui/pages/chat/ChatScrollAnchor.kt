@@ -37,7 +37,7 @@ private val AnchorPeekHeight = 120.dp
  * [followReply] 为 true 时不置顶：发送后滚到底部，之后由列表在底部时跟随输出。
  */
 @Stable
-class ChatScrollAnchorState(val followReply: Boolean = false) {
+class ChatScrollAnchorState(val followReply: Boolean = true) {
     /** 置顶的用户消息节点，没有时列表在底部就跟随输出 */
     var nodeId: Uuid? by mutableStateOf(null)
         private set

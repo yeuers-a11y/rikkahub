@@ -168,8 +168,9 @@ internal class StreamingTextPacer(
 
     private fun computeSpeed(remaining: Int, streaming: Boolean): Float {
         if (!streaming) {
-            // 生成已结束：在 ~120-180ms 内平滑收尾，不生硬跳字也不拖泥带水
-            return max(FINISH_MIN_CHARS_PER_SEC, remaining * FINISH_CATCHUP_FACTOR)
+            // 小模型常在 1~2 秒内提前结束流式，收尾同样受柔和上限约束，避免末尾整段倾泻
+            return max(FINISH_MIN_CHARS_PER_SEC, BASE_CHARS_PER_SEC + remaining * FINISH_CATCHUP_FACTOR)
+                .coerceAtMost(FINISH_MAX_CHARS_PER_SEC)
         }
         return (BASE_CHARS_PER_SEC + remaining * STREAM_CATCHUP_FACTOR)
             .coerceAtMost(MAX_STREAMING_CHARS_PER_SEC)
@@ -243,21 +244,23 @@ internal class StreamingTextPacer(
     companion object {
         private const val INITIAL_REPLAY_LIMIT = 160
         private const val MAX_FRAME_DELTA_SEC = 0.05f
-        private const val MAX_BUDGET_PER_FRAME = 48f
+        // 单帧最多推进 3 个字，即使高吞吐小模型（150-250 tok/s）或偶发掉帧也保持逐字从左向右浮现
+        private const val MAX_BUDGET_PER_FRAME = 3.5f
 
-        // 温和而利落的基础流速：约 48 字/秒，60Hz 下近乎每帧逐字浮现
-        private const val BASE_CHARS_PER_SEC = 48f
-        private const val STREAM_CATCHUP_FACTOR = 4.2f
-        private const val MAX_STREAMING_CHARS_PER_SEC = 720f
+        // 从容的阅读流速：基础 ~36 字/秒，随积压温和提速但严格封顶在 105 字/秒（约每帧 1~2 字）
+        private const val BASE_CHARS_PER_SEC = 36f
+        private const val STREAM_CATCHUP_FACTOR = 0.42f
+        private const val MAX_STREAMING_CHARS_PER_SEC = 105f
 
-        // 生成结束后的快速平滑收尾
-        private const val FINISH_MIN_CHARS_PER_SEC = 140f
-        private const val FINISH_CATCHUP_FACTOR = 9.0f
+        // 生成结束后适度加快但不倾泻，封顶在 125 字/秒内从容落定
+        private const val FINISH_MIN_CHARS_PER_SEC = 68f
+        private const val FINISH_CATCHUP_FACTOR = 0.55f
+        private const val FINISH_MAX_CHARS_PER_SEC = 125f
 
-        // 低积压时的极轻节奏呼吸：跨行 26ms、句末 14ms，积压 >= 40 字时自动归零
-        private const val CADENCE_BACKLOG_CUTOFF = 40
-        private const val NEWLINE_PAUSE_SEC = 0.026f
-        private const val PUNCTUATION_PAUSE_SEC = 0.014f
+        // 低中积压时的轻节奏呼吸：跨行 30ms、句末 16ms，积压 >= 80 字时归零
+        private const val CADENCE_BACKLOG_CUTOFF = 80
+        private const val NEWLINE_PAUSE_SEC = 0.030f
+        private const val PUNCTUATION_PAUSE_SEC = 0.016f
 
         private val SENTENCE_END_PUNCTUATION = setOf('。', '！', '？', '.', '!', '?')
     }

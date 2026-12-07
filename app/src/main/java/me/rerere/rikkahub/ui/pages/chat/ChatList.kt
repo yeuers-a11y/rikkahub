@@ -251,7 +251,6 @@ private fun ChatListNormal(
     selectionState: ChatSelectionState,
 ) {
     val scope = rememberCoroutineScope()
-    val loadingState by rememberUpdatedState(loading)
     var isRecentScroll by remember { mutableStateOf(false) }
     val conversationUpdated by rememberUpdatedState(conversation)
     val codeModeLiveState by remember(conversation.id) {
@@ -281,6 +280,8 @@ private fun ChatListNormal(
 
     val bottomFollowThresholdPx = with(density) { 56.dp.roundToPx() }
     var followBottomSticky by remember { mutableStateOf(true) }
+    var isLastMessageAnimating by remember { mutableStateOf(false) }
+    val activeFollowState by rememberUpdatedState(loading || isLastMessageAnimating)
 
     fun List<LazyListItemInfo>.bottomOverflowPx(): Int? {
         val bottomItem = lastOrNull { it.key == ScrollBottomKey } ?: return null
@@ -344,10 +345,17 @@ private fun ChatListNormal(
             }
         }
 
-        // 停在底部时平滑按像素跟随流式输出（有置顶用户消息时回复在下方展开，不跟随）
+        // 跟随回复模式下新消息到来时恢复粘性跟随
+        LaunchedEffect(conversation.messageNodes.size, scrollAnchor.followReply) {
+            if (scrollAnchor.followReply) {
+                followBottomSticky = true
+            }
+        }
+
+        // 停在底部时平滑按像素跟随流式输出与收尾吐字（有置顶用户消息时回复在下方展开，不跟随）
         LaunchedEffect(state) {
             snapshotFlow { state.layoutInfo.visibleItemsInfo }.collect { visibleItemsInfo ->
-                if (!state.isScrollInProgress && loadingState && scrollAnchor.nodeId == null && followBottomSticky) {
+                if (!state.isScrollInProgress && activeFollowState && scrollAnchor.nodeId == null && followBottomSticky) {
                     val overflow = visibleItemsInfo.bottomOverflowPx()
                     when {
                         overflow == null -> state.requestScrollToItem(conversationUpdated.messageNodes.lastIndex + 10)
@@ -441,6 +449,11 @@ private fun ChatListNormal(
                             onClearTranslation = onClearTranslation,
                             onToolApproval = onToolApproval,
                             onToolAnswer = onToolAnswer,
+                            onStreamingAnimatingChange = if (index == lastMessageIndex) {
+                                { isLastMessageAnimating = it }
+                            } else {
+                                null
+                            },
                             lastMessage = index == lastMessageIndex,
                             conversationId = conversation.id,
                         )
