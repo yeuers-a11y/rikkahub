@@ -1,13 +1,9 @@
 package me.rerere.rikkahub.ui.components.message
 
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
@@ -38,7 +34,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -54,7 +49,6 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.addOutline
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
@@ -94,6 +88,10 @@ import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkahub.ui.components.message.tools.CodeModeDeliverablesSection
 import me.rerere.rikkahub.ui.components.richtext.SelectableContent
 import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
+import me.rerere.rikkahub.ui.components.richtext.ChatReplyImage
+import me.rerere.rikkahub.ui.components.richtext.ExactHeightRevealBox
+import me.rerere.rikkahub.ui.components.richtext.LocalMessageRevealCoordinator
+import me.rerere.rikkahub.ui.components.richtext.MessageRevealCoordinator
 import me.rerere.rikkahub.ui.components.richtext.buildMarkdownPreviewHtml
 import me.rerere.rikkahub.ui.components.richtext.PendingRichBlockType
 import me.rerere.rikkahub.ui.components.richtext.RichBlockLoadingCard
@@ -178,8 +176,13 @@ fun ChatMessage(
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
     var isStreamingTextAnimating by remember(message.id) { mutableStateOf(false) }
-    var isChartQueueAnimating by remember(message.id) { mutableStateOf(false) }
-    val isAnyRevealAnimating = isStreamingTextAnimating || isChartQueueAnimating
+    val revealCoordinator = remember(message.id) {
+        MessageRevealCoordinator(initiallyStreaming = loading && message.role == MessageRole.ASSISTANT)
+    }
+    if (loading && message.role == MessageRole.ASSISTANT) {
+        revealCoordinator.markLive()
+    }
+    val isAnyRevealAnimating = isStreamingTextAnimating || revealCoordinator.isAnimating
     var observedStreaming by remember(message.id) { mutableStateOf(loading) }
     var streamDisplayFinishedAt by remember(message.id) { mutableStateOf<LocalDateTime?>(null) }
     LaunchedEffect(message.id, loading, isAnyRevealAnimating) {
@@ -221,9 +224,9 @@ fun ChatMessage(
         CompositionLocalProvider(
             LocalTextStyle provides textStyle,
             LocalWorkspaceId provides assistant?.workspaceId?.toString(),
+            LocalMessageRevealCoordinator provides revealCoordinator.takeIf { message.role == MessageRole.ASSISTANT },
         ) {
             MessagePartsBlock(
-                messageId = message.id,
                 assistant = assistant,
                 role = message.role,
                 parts = message.parts,
@@ -235,7 +238,6 @@ fun ChatMessage(
                 onToolAnswer = onToolAnswer,
                 onUserMessageClick = if (message.role == MessageRole.USER) onEdit else null,
                 onStreamingAnimatingChange = { isStreamingTextAnimating = it },
-                onChartQueueAnimatingChange = { isChartQueueAnimating = it },
             )
 
             message.translation?.let { translation ->
@@ -306,7 +308,6 @@ fun ChatMessage(
 @OptIn(FlowPreview::class)
 @Composable
 private fun MessagePartsBlock(
-    messageId: Uuid,
     assistant: Assistant?,
     role: MessageRole,
     model: Model?,
@@ -318,7 +319,6 @@ private fun MessagePartsBlock(
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onUserMessageClick: (() -> Unit)? = null,
     onStreamingAnimatingChange: (Boolean) -> Unit = {},
-    onChartQueueAnimatingChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     // 消息输出HapticFeedback
@@ -358,30 +358,6 @@ private fun MessagePartsBlock(
 
     // Render parts in original order (group thinking/tool as chain-of-thought)
     val groupedParts = remember(parts) { parts.groupMessageParts() }
-    // 多张工具图表在流式生成中严格逐个加载：每张图表先展示 1 秒骨架微光动画再呈现，前一张完成后才开始下一张；
-    // 历史消息直接全部展示，零额外等待
-    val chartBlocks = remember(groupedParts) { groupedParts.filterIsInstance<MessagePartBlock.ChartBlock>() }
-    var observedChartLoading by remember(messageId) { mutableStateOf(loading) }
-    if (loading && !observedChartLoading) observedChartLoading = true
-    var revealedChartCount by remember(messageId) {
-        mutableIntStateOf(if (observedChartLoading) 0 else chartBlocks.size)
-    }
-    LaunchedEffect(observedChartLoading, chartBlocks.size) {
-        if (!observedChartLoading) {
-            revealedChartCount = chartBlocks.size
-            onChartQueueAnimatingChange(false)
-            return@LaunchedEffect
-        }
-        onChartQueueAnimatingChange(revealedChartCount < chartBlocks.size)
-        while (revealedChartCount < chartBlocks.size) {
-            delay(1000L)
-            revealedChartCount++
-            onChartQueueAnimatingChange(revealedChartCount < chartBlocks.size)
-        }
-    }
-    DisposableEffect(messageId) {
-        onDispose { onChartQueueAnimatingChange(false) }
-    }
 
     groupedParts.fastForEach { block ->
         when (block) {
@@ -438,25 +414,36 @@ private fun MessagePartsBlock(
             }
 
             is MessagePartBlock.ChartBlock -> key(block.index) {
-                val chartOrder = remember(chartBlocks, block.index) {
-                    chartBlocks.indexOfFirst { it.index == block.index }
-                }
                 val spec = remember(block.tool.input) { ChartSpec.fromJson(block.tool.inputAsJson()) }
-                if (spec != null && chartOrder >= 0 && chartOrder <= revealedChartCount) {
-                    val isRevealed = chartOrder < revealedChartCount
-                    AnimatedContent(
-                        targetState = isRevealed,
-                        transitionSpec = {
-                            fadeIn(tween(durationMillis = 240, easing = FastOutSlowInEasing)) togetherWith
-                                fadeOut(tween(durationMillis = 160, easing = FastOutSlowInEasing))
-                        },
-                        label = "ChartRevealTransition",
-                    ) { revealed ->
-                        if (revealed) {
-                            ChartCard(spec = spec)
-                        } else {
-                            RichBlockLoadingCard(type = PendingRichBlockType.DIAGRAM)
+                val coordinator = LocalMessageRevealCoordinator.current
+                if (spec != null) {
+                    val revealKey = "chart:${block.index}"
+                    remember(coordinator, revealKey) {
+                        coordinator?.register(revealKey)
+                        Unit
+                    }
+                    val isVisible = coordinator?.isVisible(revealKey) ?: true
+                    val isRevealed = coordinator?.isRevealed(revealKey) ?: true
+                    if (isVisible) {
+                        LaunchedEffect(revealKey, isRevealed) {
+                            if (!isRevealed && coordinator != null) {
+                                delay(1000L)
+                                coordinator.markRevealed(revealKey)
+                            }
                         }
+                        ExactHeightRevealBox(
+                            revealed = isRevealed,
+                            loadingContent = {
+                                RichBlockLoadingCard(
+                                    type = PendingRichBlockType.DIAGRAM,
+                                    fillHeight = true,
+                                    modifier = Modifier.matchParentSize(),
+                                )
+                            },
+                            content = {
+                                ChartCard(spec = spec)
+                            },
+                        )
                     }
                 }
             }
@@ -583,26 +570,13 @@ private fun MessagePartsBlock(
                         val isImageLoading =
                             part.url.isBlank() || part.url.matches(Regex("^data:image/[^;]*;base64,\\s*$"))
                         if (role == MessageRole.ASSISTANT) {
-                            // 助手回复里的图片不套卡片，直接圆角占满聊天回复宽度展示
-                            if (isImageLoading) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(180.dp)
-                                        .clip(MaterialTheme.shapes.large)
-                                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                                        .shimmer(isLoading = true)
-                                )
-                            } else {
-                                ZoomableAsyncImage(
-                                    model = part.url,
-                                    contentDescription = null,
-                                    contentScale = ContentScale.FillWidth,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(MaterialTheme.shapes.large),
-                                )
-                            }
+                            // 助手回复里的图片不套卡片，直接圆角占满聊天回复宽度展示，并接入 1 秒等高加载铺垫
+                            ChatReplyImage(
+                                model = part.url.takeUnless { isImageLoading },
+                                contentDescription = null,
+                                revealKey = "part-img:${block.index}",
+                                isSourcePending = isImageLoading,
+                            )
                         } else if (isImageLoading) {
                             Box(
                                 modifier = Modifier

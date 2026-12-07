@@ -43,7 +43,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -82,7 +81,9 @@ import me.rerere.rikkahub.data.ai.tools.StagedToolAction
 import me.rerere.rikkahub.ui.components.message.DeliveredWorkspaceFile
 import me.rerere.rikkahub.ui.components.message.DeliveredWorkspaceFileCard
 import me.rerere.rikkahub.ui.components.message.resolveMimeType
+import me.rerere.rikkahub.ui.components.richtext.ChatReplyImage
 import me.rerere.rikkahub.ui.components.richtext.HighlightCodeBlock
+import me.rerere.rikkahub.ui.components.richtext.LocalMessageRevealCoordinator
 import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkahub.ui.modifier.shimmer
 import me.rerere.rikkahub.utils.JsonInstant
@@ -1078,21 +1079,21 @@ internal fun CodeModeDeliverablesSection(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        val coordinator = LocalMessageRevealCoordinator.current
         images.forEachIndexed { idx, img ->
             val caption = imageCaptions.getOrNull(idx)
+            val revealKey = "code-img:${tool.toolCallId}:$idx:${img.url.hashCode()}"
+            val showCaption = coordinator == null || coordinator.isRevealed(revealKey)
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                ZoomableAsyncImage(
+                ChatReplyImage(
                     model = img.url,
                     contentDescription = caption,
-                    contentScale = ContentScale.FillWidth,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(MaterialTheme.shapes.large),
+                    revealKey = revealKey,
                 )
-                if (!caption.isNullOrBlank()) {
+                if (!caption.isNullOrBlank() && showCaption) {
                     Text(
                         text = caption,
                         style = MaterialTheme.typography.labelMedium,

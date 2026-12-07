@@ -1,27 +1,29 @@
 package me.rerere.rikkahub.ui.components.richtext
 
-import androidx.compose.animation.AnimatedVisibility
+import android.os.SystemClock
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
@@ -29,7 +31,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -38,7 +45,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.takeOrElse
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -48,9 +58,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.allowHardware
+import coil3.request.crossfade
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import me.rerere.bettertext.text.BetterText
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Image02
+import me.rerere.rikkahub.ui.components.ui.ImagePreviewDialog
 import me.rerere.rikkahub.ui.modifier.shimmer
+import me.rerere.ui.components.LocalExportContext
 import kotlin.math.max
 import kotlin.math.min
 
@@ -80,6 +99,8 @@ enum class PendingRichBlockType {
  * @param isAnimating 仍在流式生成，或缓冲队列里还有未吐完/未渐显完的字符
  * @param fadeSpans 末尾刚浮现字符的半透明渐显区间（从左到右逐字由透明淡入到清晰）
  * @param pendingRichBlock 当前正在缓冲等待完整呈现的富文本卡片类型（表格/公式/图表）
+ * @param pendingRichBlockReadyText 富文本块完整接收后的源码（用于让骨架提前贴合真实高度并在原位淡入，避免高度跳变）
+ * @param richBlockRevealProgress 富文本块从骨架淡入到真实内容的进度（0f..1f）
  */
 @Immutable
 data class SmoothStreamingState(
@@ -87,6 +108,8 @@ data class SmoothStreamingState(
     val isAnimating: Boolean,
     val fadeSpans: List<StreamingFadeSpan> = emptyList(),
     val pendingRichBlock: PendingRichBlockType? = null,
+    val pendingRichBlockReadyText: String? = null,
+    val richBlockRevealProgress: Float = 0f,
 )
 
 /**
@@ -100,6 +123,275 @@ fun Modifier.smoothContentSize(): Modifier = animateContentSize(
     ),
 )
 
+/**
+ * 单条助手消息内图表与图片的串行呈现协调器：
+ * - 历史消息（`isLiveSession == false`）全部零延迟直接展示；
+ * - 流式/新生成的回复中，所有注册的图表与图片按顺序逐个进入视口，每个至少展示 1 秒骨架微光动画后原地淡入。
+ */
+@Stable
+internal class MessageRevealCoordinator(
+    initiallyStreaming: Boolean,
+) {
+    var isLiveSession by mutableStateOf(initiallyStreaming)
+        private set
+
+    private val queue = mutableStateListOf<String>()
+    private val revealed = mutableStateMapOf<String, Boolean>()
+
+    val isAnimating: Boolean
+        get() = isLiveSession && queue.any { revealed[it] != true }
+
+    fun markLive() {
+        if (!isLiveSession) isLiveSession = true
+    }
+
+    fun register(id: String) {
+        if (!isLiveSession) {
+            if (revealed[id] != true) revealed[id] = true
+            return
+        }
+        if (id !in queue) {
+            queue.add(id)
+        }
+    }
+
+    fun isVisible(id: String): Boolean {
+        if (!isLiveSession) return true
+        if (revealed[id] == true) return true
+        val head = queue.firstOrNull { revealed[it] != true }
+        return head == id
+    }
+
+    fun isRevealed(id: String): Boolean {
+        if (!isLiveSession) return true
+        return revealed[id] == true
+    }
+
+    fun markRevealed(id: String) {
+        revealed[id] = true
+    }
+}
+
+internal val LocalMessageRevealCoordinator = compositionLocalOf<MessageRevealCoordinator?> { null }
+
+/**
+ * 等高原位淡入容器：真实内容始终参与测量以锁定最终高度，骨架层以 `matchParentSize()` 覆盖其上。
+ * 切换瞬间容器高度变化为 0px，彻底消除「先在底部闪出多余高度、再瞬间上移补全」的二次闪烁。
+ */
+@Composable
+internal fun ExactHeightRevealBox(
+    revealed: Boolean,
+    modifier: Modifier = Modifier,
+    loadingContent: @Composable BoxScope.() -> Unit,
+    content: @Composable BoxScope.() -> Unit,
+) {
+    val contentAlpha by animateFloatAsState(
+        targetValue = if (revealed) 1f else 0f,
+        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+        label = "RevealContentAlpha",
+    )
+    val skeletonAlpha by animateFloatAsState(
+        targetValue = if (revealed) 0f else 1f,
+        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        label = "RevealSkeletonAlpha",
+    )
+    Box(modifier = modifier.fillMaxWidth()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer { alpha = contentAlpha },
+            content = content,
+        )
+        if (skeletonAlpha > 0.005f) {
+            Box(
+                modifier = Modifier
+                    .matchParentSize()
+                    .graphicsLayer { alpha = skeletonAlpha },
+                content = loadingContent,
+            )
+        }
+    }
+}
+
+/**
+ * 聊天回复中的全宽圆角图片组件：
+ * - 历史消息直接通过 [ZoomableAsyncImage] 零延迟展示；
+ * - 新生成的流式回复接入 [LocalMessageRevealCoordinator]，强制至少展示 1 秒柔和微光加载动画，
+ *   并在加载期内预先锁定图片真实纵横比高度，1 秒后原位平滑淡入（零高度跳变、多图逐个串行）。
+ */
+@Composable
+internal fun ChatReplyImage(
+    model: String?,
+    contentDescription: String?,
+    revealKey: String,
+    modifier: Modifier = Modifier,
+    isSourcePending: Boolean = false,
+) {
+    val coordinator = LocalMessageRevealCoordinator.current
+    if (coordinator == null || !coordinator.isLiveSession) {
+        if (isSourcePending || model.isNullOrBlank()) {
+            ImageLoadingSkeleton(
+                modifier = modifier
+                    .fillMaxWidth()
+                    .height(180.dp),
+            )
+        } else {
+            ZoomableAsyncImage(
+                model = model,
+                contentDescription = contentDescription,
+                contentScale = ContentScale.FillWidth,
+                modifier = modifier
+                    .fillMaxWidth()
+                    .clip(MaterialTheme.shapes.large),
+            )
+        }
+        return
+    }
+
+    remember(coordinator, revealKey) {
+        coordinator.register(revealKey)
+        Unit
+    }
+    if (!coordinator.isVisible(revealKey)) return
+
+    val context = LocalContext.current
+    val export = LocalExportContext.current
+    var showImageViewer by remember(revealKey) { mutableStateOf(false) }
+    // 0 = 加载中, 1 = 解码成功, 2 = 加载失败
+    var loadState by remember(revealKey, model) { mutableIntStateOf(0) }
+    val startedAtMs = remember(revealKey) { SystemClock.elapsedRealtime() }
+    val isRevealed = coordinator.isRevealed(revealKey)
+
+    LaunchedEffect(revealKey, isSourcePending, loadState, isRevealed) {
+        if (!isRevealed && !isSourcePending && !model.isNullOrBlank() && loadState != 0) {
+            val remaining = MIN_IMAGE_LOADING_MS - (SystemClock.elapsedRealtime() - startedAtMs)
+            if (remaining > 0L) delay(remaining)
+            coordinator.markRevealed(revealKey)
+        }
+    }
+
+    val imageAlpha by animateFloatAsState(
+        targetValue = if (isRevealed) 1f else 0f,
+        animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+        label = "ReplyImageAlpha",
+    )
+    val skeletonAlpha by animateFloatAsState(
+        targetValue = if (isRevealed) 0f else 1f,
+        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+        label = "ReplyImageSkeletonAlpha",
+    )
+
+    val shape = MaterialTheme.shapes.large
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .animateContentSize(
+                animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+            ),
+    ) {
+        if (!isSourcePending && !model.isNullOrBlank()) {
+            val coilModel = remember(context, model, export) {
+                ImageRequest.Builder(context)
+                    .data(model)
+                    .crossfade(false)
+                    .allowHardware(!export)
+                    .build()
+            }
+            AsyncImage(
+                model = coilModel,
+                contentDescription = contentDescription,
+                contentScale = ContentScale.FillWidth,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (loadState != 1) Modifier.height(180.dp) else Modifier)
+                    .graphicsLayer { alpha = imageAlpha }
+                    .then(
+                        if (isRevealed && loadState == 1) {
+                            Modifier.clickable { showImageViewer = true }
+                        } else {
+                            Modifier
+                        },
+                    ),
+                onSuccess = { loadState = 1 },
+                onError = { loadState = 2 },
+            )
+            if (isRevealed && loadState == 2) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "图片加载失败",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        } else {
+            Spacer(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(180.dp),
+            )
+        }
+
+        if (skeletonAlpha > 0.005f) {
+            ImageLoadingSkeleton(
+                modifier = Modifier
+                    .matchParentSize()
+                    .graphicsLayer { alpha = skeletonAlpha },
+            )
+        }
+    }
+
+    if (showImageViewer && !model.isNullOrBlank()) {
+        ImagePreviewDialog(images = listOf(model)) {
+            showImageViewer = false
+        }
+    }
+}
+
+/**
+ * 无边框全宽圆角图片加载微光占位，视觉语言与无卡片全宽圆角图片保持一致。
+ */
+@Composable
+internal fun ImageLoadingSkeleton(
+    modifier: Modifier = Modifier,
+) {
+    val shape = MaterialTheme.shapes.large
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+            .shimmer(isLoading = true),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = HugeIcons.Image02,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                modifier = Modifier.size(26.dp),
+            )
+            Text(
+                text = "正在加载图片...",
+                fontSize = 12.sp,
+                lineHeight = 14.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.68f),
+            )
+        }
+    }
+}
+
+private const val MIN_IMAGE_LOADING_MS = 1000L
+
 private data class CharRevealRecord(
     val start: Int,
     val end: Int,
@@ -112,7 +404,7 @@ private data class CharRevealRecord(
  * 设计要点：
  * - 历史消息（首次组合时 `initialStreaming == false`）直接 100% 展示，零动画延迟。
  * - 记录每个新浮现字符的精确出现时刻，在 260ms 内从半透明平滑淡入到 100% 清晰，形成从左到右的「从无到有」波纹。
- * - 富文本块（Markdown 表格、独立公式块、Mermaid/SVG/HTML 图表块）完整加载后一次性展示，避免半截跳变。
+ * - 富文本块（Markdown 表格、独立公式块、Mermaid/SVG/HTML 图表块）完整加载后至少展示 1 秒等高骨架微光，再原位淡入。
  * - 行首标题/列表/引用及行内强调符号原子跨过，避免格式来回切换引起闪烁。
  */
 internal class StreamingTextPacer(
@@ -136,6 +428,10 @@ internal class StreamingTextPacer(
     private var activeRichBlockStart: Int = -1
     private var activeRichBlockStartedAtSec: Float = 0f
     var pendingRichBlock: PendingRichBlockType? = null
+        private set
+    var pendingRichBlockReadyText: String? = null
+        private set
+    var richBlockRevealProgress: Float = 0f
         private set
 
     val displayedText: String
@@ -191,8 +487,7 @@ internal class StreamingTextPacer(
             charBudget = 0f
             pauseRemainingSec = 0f
             recentReveals.clear()
-            activeRichBlockStart = -1
-            pendingRichBlock = null
+            clearPendingRichBlock()
         } else if (displayedLength > 0 && !newText.startsWith(previousDisplayed)) {
             // 重试或生成结束后的正则后处理改写了已展示前缀：对齐到公共前缀，避免错位
             val common = commonPrefixLength(previousDisplayed, newText)
@@ -200,13 +495,19 @@ internal class StreamingTextPacer(
             charBudget = 0f
             pauseRemainingSec = 0f
             recentReveals.clear()
-            activeRichBlockStart = -1
-            pendingRichBlock = null
+            clearPendingRichBlock()
         }
     }
 
+    private fun clearPendingRichBlock() {
+        activeRichBlockStart = -1
+        pendingRichBlock = null
+        pendingRichBlockReadyText = null
+        richBlockRevealProgress = 0f
+    }
+
     /**
-     * 推进一帧，更新吐字游标与末尾字符的半透明渐显进度。
+     * 推进一帧，更新吐字游标、末尾字符的半透明渐显进度与富文本块等高淡入进度。
      */
     fun step(deltaSeconds: Float): String {
         val dt = deltaSeconds.coerceIn(0f, MAX_FRAME_DELTA_SEC)
@@ -216,7 +517,23 @@ internal class StreamingTextPacer(
         pruneExpiredReveals()
 
         if (displayedLength >= targetText.length) {
+            clearPendingRichBlock()
             return displayedText
+        }
+
+        // 若当前游标正停在富文本块上，每帧直接刷新 1 秒铺垫计时与原位淡入进度，保证 60/120fps 顺滑过渡
+        if (activeRichBlockStart == displayedLength) {
+            val richNext = tryConsumeRichBlock(targetText, displayedLength)
+            if (richNext == displayedLength) {
+                charBudget = 0f
+                return displayedText
+            }
+            if (richNext > displayedLength) {
+                displayedLength = richNext
+                charBudget = 0f
+                pauseRemainingSec = 0f
+                return displayedText
+            }
         }
 
         val remaining = targetText.length - displayedLength
@@ -243,14 +560,14 @@ internal class StreamingTextPacer(
         while (steps > 0 && displayedLength < targetText.length) {
             val prevIndex = displayedLength
             val nextIndex = advanceAtomically(targetText, prevIndex)
-            // 返回 prevIndex 表示遇到了尚未加载完毕或仍在 1 秒铺垫动画中的富文本块，暂缓推进
+            // 返回 prevIndex 表示遇到了尚未加载完毕或仍在 1 秒铺垫/淡入中的富文本块，暂缓推进
             if (nextIndex == prevIndex) {
                 charBudget = 0f
                 break
             }
             val revealedRichBlock = (nextIndex - prevIndex) > 16
             displayedLength = nextIndex
-            // 普通逐字推进记录渐显时间；整块富文本（> 16 字符）整块呈现后本帧收住，确保多个块严格逐个依次加载
+            // 普通逐字推进记录渐显时间；整块富文本呈现后本帧收住，确保多个块严格逐个依次加载
             if (revealedRichBlock) {
                 charBudget = 0f
                 break
@@ -373,7 +690,7 @@ internal class StreamingTextPacer(
                 cursor = nl + 1
             }
             if (readyEnd == -1 && !isStreaming) readyEnd = text.length
-            return holdOrRevealRichBlock(start, readyEnd, PendingRichBlockType.TABLE)
+            return holdOrRevealRichBlock(text, start, readyEnd, PendingRichBlockType.TABLE)
         }
 
         // B. 独立公式块（`$$` 或 `\[` 开头）
@@ -388,7 +705,7 @@ internal class StreamingTextPacer(
                 !isStreaming -> text.length
                 else -> -1
             }
-            return holdOrRevealRichBlock(start, readyEnd, PendingRichBlockType.MATH)
+            return holdOrRevealRichBlock(text, start, readyEnd, PendingRichBlockType.MATH)
         }
 
         // C. 可渲染图表/预览代码块（```mermaid / ```svg / ```html）
@@ -418,32 +735,53 @@ internal class StreamingTextPacer(
                         cursor = nl + 1
                     }
                     if (readyEnd == -1 && !isStreaming) readyEnd = text.length
-                    return holdOrRevealRichBlock(start, readyEnd, PendingRichBlockType.DIAGRAM)
+                    return holdOrRevealRichBlock(text, start, readyEnd, PendingRichBlockType.DIAGRAM)
                 }
             }
         }
 
-        activeRichBlockStart = -1
-        pendingRichBlock = null
+        clearPendingRichBlock()
         return RICH_BLOCK_NOT_MATCHED
     }
 
     /**
      * 确保每个富文本卡片（表格 / 公式 / 图表）在呈现前都至少展示 [RICH_BLOCK_MIN_LOADING_SEC]（1 秒）
-     * 的骨架加载动画作为铺垫，即使高速模型已提前传输完毕也不会瞬间闪现；多个块之间严格逐个加载。
+     * 的等高骨架加载动画，并在随后 [RICH_BLOCK_REVEAL_FADE_SEC]（260ms）内原位交叉淡入真实内容，
+     * 切换瞬间 0px 高度跳变，且多个块之间严格逐个串行加载。
      */
-    private fun holdOrRevealRichBlock(start: Int, readyEnd: Int, type: PendingRichBlockType): Int {
+    private fun holdOrRevealRichBlock(
+        text: String,
+        start: Int,
+        readyEnd: Int,
+        type: PendingRichBlockType,
+    ): Int {
         if (activeRichBlockStart != start) {
             activeRichBlockStart = start
             activeRichBlockStartedAtSec = elapsedSec
         }
         val elapsedSinceStart = elapsedSec - activeRichBlockStartedAtSec
-        if (readyEnd == -1 || elapsedSinceStart < RICH_BLOCK_MIN_LOADING_SEC) {
+        if (readyEnd == -1) {
             pendingRichBlock = type
+            pendingRichBlockReadyText = null
+            richBlockRevealProgress = 0f
             return start
         }
-        activeRichBlockStart = -1
-        pendingRichBlock = null
+        val readyText = text.substring(start, readyEnd)
+        if (elapsedSinceStart < RICH_BLOCK_MIN_LOADING_SEC) {
+            pendingRichBlock = type
+            pendingRichBlockReadyText = readyText
+            richBlockRevealProgress = 0f
+            return start
+        }
+        val revealElapsed = elapsedSinceStart - RICH_BLOCK_MIN_LOADING_SEC
+        if (revealElapsed < RICH_BLOCK_REVEAL_FADE_SEC) {
+            pendingRichBlock = type
+            pendingRichBlockReadyText = readyText
+            val t = (revealElapsed / RICH_BLOCK_REVEAL_FADE_SEC).coerceIn(0f, 1f)
+            richBlockRevealProgress = 1f - (1f - t) * (1f - t)
+            return start
+        }
+        clearPendingRichBlock()
         return readyEnd
     }
 
@@ -531,8 +869,9 @@ internal class StreamingTextPacer(
         // 新字符从半透明到完全清晰的渐显时长（260ms）
         private const val CHAR_FADE_DURATION_SEC = 0.26f
         private const val MIN_CHAR_FADE_ALPHA = 0.06f
-        // 每个富文本卡片（表格 / 公式 / 图表）呈现前至少展示 1 秒骨架微光加载动画作为铺垫
+        // 每个富文本卡片（表格 / 公式 / 图表）呈现前至少展示 1 秒等高骨架微光，再 260ms 原位交叉淡入
         private const val RICH_BLOCK_MIN_LOADING_SEC = 1.0f
+        private const val RICH_BLOCK_REVEAL_FADE_SEC = 0.26f
 
         // 柔和的逐行与句末呼吸停顿
         private const val CADENCE_BACKLOG_CUTOFF = 120
@@ -558,6 +897,8 @@ fun rememberSmoothStreamingText(
     var renderedText by remember { mutableStateOf(pacer.displayedText) }
     var fadeSpans by remember { mutableStateOf<List<StreamingFadeSpan>>(emptyList()) }
     var pendingRichBlock by remember { mutableStateOf<PendingRichBlockType?>(pacer.pendingRichBlock) }
+    var pendingRichBlockReadyText by remember { mutableStateOf<String?>(pacer.pendingRichBlockReadyText) }
+    var richBlockRevealProgress by remember { mutableStateOf(pacer.richBlockRevealProgress) }
     var isAnimating by remember { mutableStateOf(pacer.isAnimating) }
 
     // 同步最新目标文本与流式标记；历史消息零开销直接输出
@@ -569,6 +910,8 @@ fun rememberSmoothStreamingText(
         if (renderedText != pacer.displayedText) renderedText = pacer.displayedText
         if (fadeSpans.isNotEmpty()) fadeSpans = emptyList()
         if (pendingRichBlock != null) pendingRichBlock = null
+        if (pendingRichBlockReadyText != null) pendingRichBlockReadyText = null
+        if (richBlockRevealProgress != 0f) richBlockRevealProgress = 0f
         if (isAnimating != pacer.isAnimating) isAnimating = pacer.isAnimating
     }
 
@@ -578,6 +921,12 @@ fun rememberSmoothStreamingText(
                 if (renderedText != pacer.displayedText) renderedText = pacer.displayedText
                 if (fadeSpans.isNotEmpty()) fadeSpans = emptyList()
                 if (pendingRichBlock != pacer.pendingRichBlock) pendingRichBlock = pacer.pendingRichBlock
+                if (pendingRichBlockReadyText != pacer.pendingRichBlockReadyText) {
+                    pendingRichBlockReadyText = pacer.pendingRichBlockReadyText
+                }
+                if (richBlockRevealProgress != pacer.richBlockRevealProgress) {
+                    richBlockRevealProgress = pacer.richBlockRevealProgress
+                }
                 if (isAnimating != pacer.isAnimating) isAnimating = pacer.isAnimating
                 wakeChannel.receive()
                 continue
@@ -600,11 +949,19 @@ fun rememberSmoothStreamingText(
                     if (pendingRichBlock != pacer.pendingRichBlock) {
                         pendingRichBlock = pacer.pendingRichBlock
                     }
+                    if (pendingRichBlockReadyText != pacer.pendingRichBlockReadyText) {
+                        pendingRichBlockReadyText = pacer.pendingRichBlockReadyText
+                    }
+                    if (richBlockRevealProgress != pacer.richBlockRevealProgress) {
+                        richBlockRevealProgress = pacer.richBlockRevealProgress
+                    }
                 }
             }
             renderedText = pacer.displayedText
             fadeSpans = emptyList()
             pendingRichBlock = null
+            pendingRichBlockReadyText = null
+            richBlockRevealProgress = 0f
             isAnimating = pacer.isAnimating
         }
     }
@@ -614,15 +971,17 @@ fun rememberSmoothStreamingText(
         isAnimating = isAnimating,
         fadeSpans = fadeSpans,
         pendingRichBlock = pendingRichBlock,
+        pendingRichBlockReadyText = pendingRichBlockReadyText,
+        richBlockRevealProgress = richBlockRevealProgress,
     )
 }
 
 /**
- * 支持「从左到右逐字半透明渐显」的流式 Markdown 渲染器：
+ * 支持「从左到右逐字半透明渐显」与「富文本块等高原位交叉淡入」的流式 Markdown 渲染器：
  * - 已完成的上方段落交由 [MarkdownBlock] 零重排渲染；
- * - 末尾正在流式吐字的普通正文段落（含 `**加粗**`）交由同引擎 [BetterText] 按字符绘制半透明渐显波纹，
- *   字号、行高与基线与 [MarkdownBlock] 完全一致，段落结束或流式完成后无缝交回 [MarkdownBlock]；
- * - 末尾为列表、标题、代码块、表格、链接、公式等复杂 Markdown 块时，直接由 [MarkdownBlock] 渲染。
+ * - 末尾正在流式吐字的普通正文段落（含 `**加粗**`）交由同引擎 [BetterText] 按字符绘制半透明渐显波纹；
+ * - 富文本块（表格/公式/图表）在 1 秒铺垫期内提前以真实高度撑开等高骨架，1 秒后原位交叉淡入再无缝并入正文，
+ *   消除「骨架 50 -> 卡片 80」引起的底部闪现与二次跳动。
  */
 @Composable
 fun StreamingMarkdownBlock(
@@ -688,37 +1047,61 @@ fun StreamingMarkdownBlock(
             )
         }
 
-        // 富文本卡片（表格 / 公式 / 图表）正在后台完整接收时，先以骨架微光加载卡片做平滑铺垫，避免凭空闪现
-        var lastRichBlockType by remember { mutableStateOf(PendingRichBlockType.TABLE) }
-        state.pendingRichBlock?.let { lastRichBlockType = it }
-        AnimatedVisibility(
-            visible = state.pendingRichBlock != null,
-            enter = fadeIn(tween(durationMillis = 200, easing = FastOutSlowInEasing)) +
-                expandVertically(
-                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
-                    expandFrom = Alignment.Top,
-                ),
-            exit = fadeOut(tween(durationMillis = 160, easing = FastOutSlowInEasing)) +
-                shrinkVertically(
-                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
-                    shrinkTowards = Alignment.Top,
-                ),
-        ) {
-            RichBlockLoadingCard(
-                type = lastRichBlockType,
-                modifier = Modifier.padding(horizontal = 4.dp),
-            )
+        // 等高原位富文本铺垫槽：真实内容完整到达后立即在底层以 alpha=0 锁定最终高度，
+        // 骨架覆盖在正上方展示至少 1 秒，随后 260ms 原位淡入再无缝并入正文，零重叠零高度跳变
+        val pendingType = state.pendingRichBlock
+        if (pendingType != null) {
+            val readyText = state.pendingRichBlockReadyText
+            val revealAlpha = state.richBlockRevealProgress.coerceIn(0f, 1f)
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .animateContentSize(
+                        animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                    ),
+            ) {
+                if (readyText != null) {
+                    MarkdownBlock(
+                        content = readyText,
+                        style = style,
+                        streaming = false,
+                        onClickCitation = onClickCitation,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .graphicsLayer { alpha = revealAlpha },
+                    )
+                    if (revealAlpha < 0.995f) {
+                        RichBlockLoadingCard(
+                            type = pendingType,
+                            fillHeight = true,
+                            modifier = Modifier
+                                .matchParentSize()
+                                .padding(horizontal = 4.dp)
+                                .graphicsLayer { alpha = 1f - revealAlpha },
+                        )
+                    }
+                } else {
+                    RichBlockLoadingCard(
+                        type = pendingType,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 140.dp)
+                            .padding(horizontal = 4.dp),
+                    )
+                }
+            }
         }
     }
 }
 
 /**
- * 富文本卡片加载铺垫骨架：外形与真实表格/公式/图表卡片保持一致，以柔和微光过渡到完整卡片。
+ * 富文本卡片加载铺垫骨架：外形与真实表格/公式/图表卡片保持一致，支持 `matchParentSize()` 自适应真实卡片高度。
  */
 @Composable
 internal fun RichBlockLoadingCard(
     type: PendingRichBlockType,
     modifier: Modifier = Modifier,
+    fillHeight: Boolean = false,
 ) {
     val shape = MaterialTheme.shapes.large
     val barColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.14f)
@@ -761,65 +1144,72 @@ internal fun RichBlockLoadingCard(
             )
         }
 
-        when (type) {
-            PendingRichBlockType.TABLE -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp)
-                        .shimmer(isLoading = true),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    val rowWidths = listOf(
-                        Triple(0.24f, 0.34f, 0.28f),
-                        Triple(0.28f, 0.30f, 0.24f),
-                        Triple(0.20f, 0.36f, 0.30f),
-                    )
-                    rowWidths.forEach { (w1, w2, w3) ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Box(Modifier.weight(w1).height(12.dp).clip(barShape).background(barColor))
-                            Box(Modifier.weight(w2).height(12.dp).clip(barShape).background(barColor))
-                            Box(Modifier.weight(w3).height(12.dp).clip(barShape).background(barColor))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (fillHeight) Modifier.weight(1f) else Modifier.heightIn(min = 104.dp)),
+            contentAlignment = Alignment.Center,
+        ) {
+            when (type) {
+                PendingRichBlockType.TABLE -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp)
+                            .shimmer(isLoading = true),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        val rowWidths = listOf(
+                            Triple(0.24f, 0.34f, 0.28f),
+                            Triple(0.28f, 0.30f, 0.24f),
+                            Triple(0.20f, 0.36f, 0.30f),
+                        )
+                        rowWidths.forEach { (w1, w2, w3) ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Box(Modifier.weight(w1).height(12.dp).clip(barShape).background(barColor))
+                                Box(Modifier.weight(w2).height(12.dp).clip(barShape).background(barColor))
+                                Box(Modifier.weight(w3).height(12.dp).clip(barShape).background(barColor))
+                            }
                         }
                     }
                 }
-            }
 
-            PendingRichBlockType.MATH -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 24.dp, vertical = 18.dp)
-                        .shimmer(isLoading = true),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Box(Modifier.fillMaxWidth(0.58f).height(14.dp).clip(barShape).background(barColor))
-                    Box(Modifier.fillMaxWidth(0.36f).height(12.dp).clip(barShape).background(barColor))
-                }
-            }
-
-            PendingRichBlockType.DIAGRAM -> {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp)
-                        .shimmer(isLoading = true),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Box(Modifier.fillMaxWidth(0.42f).height(22.dp).clip(RoundedCornerShape(8.dp)).background(barColor))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(0.78f),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                PendingRichBlockType.MATH -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 24.dp, vertical = 18.dp)
+                            .shimmer(isLoading = true),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Box(Modifier.weight(1f).height(26.dp).clip(RoundedCornerShape(8.dp)).background(barColor))
-                        Box(Modifier.weight(1f).height(26.dp).clip(RoundedCornerShape(8.dp)).background(barColor))
+                        Box(Modifier.fillMaxWidth(0.58f).height(14.dp).clip(barShape).background(barColor))
+                        Box(Modifier.fillMaxWidth(0.36f).height(12.dp).clip(barShape).background(barColor))
                     }
-                    Box(Modifier.fillMaxWidth(0.52f).height(20.dp).clip(RoundedCornerShape(8.dp)).background(barColor))
+                }
+
+                PendingRichBlockType.DIAGRAM -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp)
+                            .shimmer(isLoading = true),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(Modifier.fillMaxWidth(0.42f).height(22.dp).clip(RoundedCornerShape(8.dp)).background(barColor))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(0.78f),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(Modifier.weight(1f).height(26.dp).clip(RoundedCornerShape(8.dp)).background(barColor))
+                            Box(Modifier.weight(1f).height(26.dp).clip(RoundedCornerShape(8.dp)).background(barColor))
+                        }
+                        Box(Modifier.fillMaxWidth(0.52f).height(20.dp).clip(RoundedCornerShape(8.dp)).background(barColor))
+                    }
                 }
             }
         }

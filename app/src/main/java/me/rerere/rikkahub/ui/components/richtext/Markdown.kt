@@ -192,13 +192,12 @@ fun MarkdownBlock(
                 )
             },
             image = { image, _ ->
-                ZoomableAsyncImage(
-                    model = rememberWorkspaceImageUrl(image.url),
+                val resolvedUrl = rememberWorkspaceImageUrl(image.url)
+                ChatReplyImage(
+                    model = resolvedUrl,
                     contentDescription = image.alt,
-                    contentScale = ContentScale.FillWidth,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(MaterialTheme.shapes.large),
+                    revealKey = "md-img:${image.url}",
+                    isSourcePending = resolvedUrl == null,
                 )
             },
             // 禁用 LaTeX 渲染时不注册公式组件，公式以等宽字体显示源码
