@@ -105,7 +105,7 @@ object MaterialMarkdownDefaults {
         details = { block, summary, content -> Details(block, summary, content) },
     )
 
-    private val HeadingScales = floatArrayOf(1.5f, 1.375f, 1.25f, 1.125f, 1f, 0.875f)
+    private val HeadingScales = floatArrayOf(1.45f, 1.32f, 1.2f, 1.1f, 1f, 0.9f)
 
     /** 标题字号按 [textStyle] 的字号等比放大，正文字号变化时标题跟着变 */
     @Composable
@@ -114,12 +114,13 @@ object MaterialMarkdownDefaults {
         val colorScheme = MaterialTheme.colorScheme
         return remember(fontSize, colorScheme) {
             MarkdownTheme(
-                headings = HeadingScales.map { scale ->
+                headings = HeadingScales.mapIndexed { index, scale ->
                     if (fontSize.isSp) {
                         TextStyle(
-                            fontWeight = FontWeight.Bold,
+                            fontWeight = if (index <= 1) FontWeight.Bold else FontWeight.SemiBold,
                             fontSize = fontSize * scale,
-                            lineHeight = fontSize * (scale * 1.25f),
+                            lineHeight = fontSize * (scale * 1.3f),
+                            letterSpacing = if (index <= 1) (-0.015).em else 0.em,
                         )
                     } else {
                         TextStyle(fontWeight = FontWeight.Bold)
@@ -128,13 +129,14 @@ object MaterialMarkdownDefaults {
                 link = SpanStyle(color = colorScheme.primary, textDecoration = TextDecoration.Underline),
                 inlineCode = SpanStyle(
                     color = colorScheme.primary,
+                    background = colorScheme.surfaceContainerHighest.copy(alpha = 0.72f),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 0.9.em,
                 ),
                 blockSpacing = 12.dp,
                 markerColor = colorScheme.primary,
-                quoteColor = colorScheme.outlineVariant,
-                dividerColor = colorScheme.outlineVariant,
+                quoteColor = colorScheme.primary.copy(alpha = 0.42f),
+                dividerColor = colorScheme.outlineVariant.copy(alpha = 0.65f),
             )
         }
     }

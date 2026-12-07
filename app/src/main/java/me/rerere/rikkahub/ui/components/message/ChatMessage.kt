@@ -30,6 +30,7 @@ import androidx.compose.material3.contentColorFor
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -81,11 +82,14 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.replaceRegexes
+import androidx.compose.foundation.border
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkahub.ui.components.message.tools.CodeModeDeliverablesSection
 import me.rerere.rikkahub.ui.components.richtext.SelectableContent
 import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkahub.ui.components.richtext.buildMarkdownPreviewHtml
+import me.rerere.rikkahub.ui.components.richtext.rememberSmoothStreamingText
+import me.rerere.rikkahub.ui.components.richtext.smoothContentSize
 import me.rerere.rikkahub.ui.components.ui.ChainOfThought
 import me.rerere.rikkahub.ui.components.ui.Favicon
 import me.rerere.rikkahub.ui.components.ui.FaviconRow
@@ -158,10 +162,11 @@ fun ChatMessage(
     val navController = LocalNavController.current
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
+    var isStreamingTextAnimating by remember(message.id) { mutableStateOf(false) }
     Column(
         modifier = modifier.fillMaxWidth(),
         horizontalAlignment = if (message.role == MessageRole.USER) Alignment.End else Alignment.Start,
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         if (!message.parts.isEmptyUIMessage()) {
             Row(
@@ -200,6 +205,7 @@ fun ChatMessage(
                 onToolApproval = onToolApproval,
                 onToolAnswer = onToolAnswer,
                 onUserMessageClick = if (message.role == MessageRole.USER) onEdit else null,
+                onStreamingAnimatingChange = { isStreamingTextAnimating = it },
             )
 
             message.translation?.let { translation ->
@@ -211,7 +217,7 @@ fun ChatMessage(
         }
 
         val showActions = if (lastMessage) {
-            !loading
+            !loading && !isStreamingTextAnimating
         } else {
             message.parts.isEmptyUIMessage().not()
         }
@@ -279,6 +285,7 @@ private fun MessagePartsBlock(
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onUserMessageClick: (() -> Unit)? = null,
+    onStreamingAnimatingChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     // 消息输出HapticFeedback
@@ -406,7 +413,7 @@ private fun MessagePartsBlock(
                                     // 用户气泡不占满整行，和助手的回复错开
                                     modifier = Modifier
                                         .padding(start = 24.dp)
-                                        .animateContentSize(),
+                                        .smoothContentSize(),
                                 ) {
                                     MarkdownBlock(
                                         content = part.text.replaceRegexes(
@@ -418,12 +425,27 @@ private fun MessagePartsBlock(
                                     )
                                 }
                             } else {
-                                if (settings.displaySetting.showAssistantBubble) {
-                                    val content = part.text.replaceRegexes(
+                                val rawContent = remember(part.text, assistant) {
+                                    part.text.replaceRegexes(
                                         assistant = assistant,
                                         scope = AssistantAffectScope.ASSISTANT,
                                         visual = true,
                                     )
+                                }
+                                val smoothState = rememberSmoothStreamingText(
+                                    content = rawContent,
+                                    streaming = streamingText,
+                                )
+                                if (block.index == parts.lastIndex) {
+                                    LaunchedEffect(smoothState.isAnimating) {
+                                        onStreamingAnimatingChange(smoothState.isAnimating)
+                                    }
+                                    DisposableEffect(Unit) {
+                                        onDispose { onStreamingAnimatingChange(false) }
+                                    }
+                                }
+                                if (settings.displaySetting.showAssistantBubble) {
+                                    val content = smoothState.text
                                     val splitByParagraph = settings.displaySetting.splitAssistantBubbleByParagraph
                                     // 拆成多个气泡只影响显示，消息本身还是一条
                                     val paragraphs = remember(content, splitByParagraph) {
@@ -433,17 +455,17 @@ private fun MessagePartsBlock(
                                             listOf(content)
                                         }
                                     }
-                                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         paragraphs.fastForEachIndexed { index, paragraph ->
                                             key(index) {
                                                 ChatMessageBubble(
                                                     role = role,
                                                     color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
-                                                    modifier = Modifier.animateContentSize(),
+                                                    modifier = Modifier.smoothContentSize(),
                                                 ) {
                                                     MarkdownBlock(
                                                         content = paragraph,
-                                                        streaming = streamingText && index == paragraphs.lastIndex,
+                                                        streaming = smoothState.isAnimating && index == paragraphs.lastIndex,
                                                         onClickCitation = handleClickCitation,
                                                     )
                                                 }
@@ -452,15 +474,10 @@ private fun MessagePartsBlock(
                                     }
                                 } else {
                                     MarkdownBlock(
-                                        content = part.text.replaceRegexes(
-                                            assistant = assistant,
-                                            scope = AssistantAffectScope.ASSISTANT,
-                                            visual = true,
-                                        ),
-                                        streaming = streamingText,
+                                        content = smoothState.text,
+                                        streaming = smoothState.isAnimating,
                                         onClickCitation = handleClickCitation,
-                                        modifier = Modifier
-                                            .animateContentSize()
+                                        modifier = Modifier.smoothContentSize(),
                                     )
                                 }
                             }
@@ -580,10 +597,18 @@ private fun ChatMessageBubble(
         RoundedCornerShape(topStart = BubbleTailCorner, topEnd = corner, bottomEnd = corner, bottomStart = corner)
     }
     val contentColor = contentColorFor(color)
+    val borderColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)
     Box(
         modifier = modifier
             .clipDrawing(shape)
             .background(color)
+            .then(
+                if (role == MessageRole.ASSISTANT) {
+                    Modifier.border(1.dp, borderColor, shape)
+                } else {
+                    Modifier
+                },
+            )
             .then(
                 if (onClick != null) {
                     Modifier.clickable(interactionSource = interactionSource, indication = ripple(), onClick = onClick)
@@ -592,7 +617,7 @@ private fun ChatMessageBubble(
                 },
             )
             // MarkdownBlock 自带 4dp 的水平内边距
-            .padding(horizontal = 10.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
         CompositionLocalProvider(LocalContentColor provides contentColor) { content() }
     }

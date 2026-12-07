@@ -27,8 +27,15 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -42,10 +49,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -55,6 +64,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.net.toUri
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.TimeZone
@@ -62,6 +72,7 @@ import kotlinx.datetime.toLocalDateTime
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Download04
+import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.components.message.WorkspaceFileActionSheet
@@ -420,8 +431,17 @@ private fun parseColorCode(code: String): Color? {
 @Composable
 private fun TableCard(table: MarkdownBlock.Table) {
     val clipboardManager = LocalClipboard.current
+    val hapticFeedback = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    var copied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500)
+            copied = false
+        }
+    }
 
     val tableCsv = remember(table) { buildTableCsv(table) }
     // HTML 写出的表格没有 Markdown 源码，复制时退回到 CSV
@@ -446,7 +466,7 @@ private fun TableCard(table: MarkdownBlock.Table) {
     Column(
         modifier = Modifier
             .clip(MaterialTheme.shapes.large)
-            .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant), MaterialTheme.shapes.large)
+            .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)), MaterialTheme.shapes.large)
             .background(MaterialTheme.colorScheme.surfaceContainer)
     ) {
         Row(
@@ -461,7 +481,7 @@ private fun TableCard(table: MarkdownBlock.Table) {
                 fontSize = 12.sp,
                 lineHeight = 12.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
             )
             Spacer(Modifier.weight(1f))
             Row(
@@ -469,22 +489,33 @@ private fun TableCard(table: MarkdownBlock.Table) {
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 val iconSize = 16.dp
-                val iconTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                val iconTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.62f)
 
-                Icon(
-                    imageVector = HugeIcons.Copy01,
-                    contentDescription = "Copy",
-                    tint = iconTint,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .onClick {
-                            scope.launch {
-                                clipboardManager.setClipEntry(ClipEntry(ClipData.newPlainText("table", tableText)))
+                AnimatedContent(
+                    targetState = copied,
+                    transitionSpec = {
+                        (fadeIn() + scaleIn(initialScale = 0.8f)) togetherWith
+                            (fadeOut() + scaleOut(targetScale = 0.8f))
+                    },
+                    label = "TableCopyIcon",
+                ) { isCopied ->
+                    Icon(
+                        imageVector = if (isCopied) HugeIcons.Tick01 else HugeIcons.Copy01,
+                        contentDescription = "Copy",
+                        tint = if (isCopied) MaterialTheme.colorScheme.primary else iconTint,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(4.dp))
+                            .onClick {
+                                hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                copied = true
+                                scope.launch {
+                                    clipboardManager.setClipEntry(ClipEntry(ClipData.newPlainText("table", tableText)))
+                                }
                             }
-                        }
-                        .padding(4.dp)
-                        .size(iconSize)
-                )
+                            .padding(4.dp)
+                            .size(iconSize)
+                    )
+                }
 
                 Icon(
                     imageVector = HugeIcons.Download04,

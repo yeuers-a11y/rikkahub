@@ -5,7 +5,13 @@ import android.net.Uri
 import androidx.activity.compose.ManagedActivityResultLauncher
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,6 +33,7 @@ import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -36,10 +43,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.takeOrElse
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.Clipboard
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
@@ -51,6 +60,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
@@ -66,6 +76,7 @@ import me.rerere.hugeicons.stroke.Code
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Download04
 import me.rerere.hugeicons.stroke.Eye
+import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.View
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
@@ -132,7 +143,7 @@ fun HighlightCodeBlock(
 
     Column(
         modifier = modifier
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.large)
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f), MaterialTheme.shapes.large)
             .clip(MaterialTheme.shapes.large)
             .background(MaterialTheme.colorScheme.surfaceContainer),
     ) {
@@ -234,10 +245,11 @@ fun HighlightCodeBlock(
                                     text = if (isExpanded) {
                                         stringResource(id = R.string.code_block_collapse)
                                     } else {
-                                        stringResource(id = R.string.code_block_expand)
+                                        "${stringResource(id = R.string.code_block_expand)} (+${codeLines.size - COLLAPSE_LINES})"
                                     },
                                     fontSize = textStyle.fontSize,
                                     lineHeight = textStyle.lineHeight,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                         }
@@ -362,6 +374,14 @@ private fun HighlightCodeActions(
     onTogglePreviewMode: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    val hapticFeedback = LocalHapticFeedback.current
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500)
+            copied = false
+        }
+    }
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically
@@ -372,7 +392,7 @@ private fun HighlightCodeActions(
             lineHeight = 12.sp,
             fontFamily = JetbrainsMono,
             color = MaterialTheme.colorScheme.onSurfaceVariant
-                .copy(alpha = 0.5f),
+                .copy(alpha = 0.72f),
         )
         Spacer(Modifier.weight(1f))
         Row(
@@ -380,7 +400,7 @@ private fun HighlightCodeActions(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             val iconSize = 16.dp
-            val iconTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+            val iconTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.62f)
 
             Icon(
                 imageVector = HugeIcons.Download04,
@@ -418,20 +438,31 @@ private fun HighlightCodeActions(
                     .size(iconSize)
             )
 
-            Icon(
-                imageVector = HugeIcons.Copy01,
-                contentDescription = stringResource(id = R.string.code_block_copy),
-                tint = iconTint,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(4.dp))
-                    .onClick {
-                        scope.launch {
-                            clipboardManager.setClipEntry(ClipEntry(ClipData.newPlainText("code", code)))
+            AnimatedContent(
+                targetState = copied,
+                transitionSpec = {
+                    (fadeIn() + scaleIn(initialScale = 0.8f)) togetherWith
+                        (fadeOut() + scaleOut(targetScale = 0.8f))
+                },
+                label = "CodeCopyIcon",
+            ) { isCopied ->
+                Icon(
+                    imageVector = if (isCopied) HugeIcons.Tick01 else HugeIcons.Copy01,
+                    contentDescription = stringResource(id = R.string.code_block_copy),
+                    tint = if (isCopied) MaterialTheme.colorScheme.primary else iconTint,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(4.dp))
+                        .onClick {
+                            hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            copied = true
+                            scope.launch {
+                                clipboardManager.setClipEntry(ClipEntry(ClipData.newPlainText("code", code)))
+                            }
                         }
-                    }
-                    .padding(4.dp)
-                    .size(iconSize)
-            )
+                        .padding(4.dp)
+                        .size(iconSize)
+                )
+            }
 
             val normalizedLanguage = language.lowercase()
             if (canInlinePreview) {

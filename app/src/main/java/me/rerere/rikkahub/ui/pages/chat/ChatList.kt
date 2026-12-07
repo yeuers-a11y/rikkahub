@@ -3,6 +3,7 @@ package me.rerere.rikkahub.ui.pages.chat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -209,7 +210,8 @@ internal fun Modifier.topFadingEdge(height: Dp): Modifier = this
         val fadeHeight = height.toPx()
         val brush = Brush.verticalGradient(
             0f to Color.Transparent,
-            0.6f to Color.Black.copy(alpha = 0.15f),
+            0.45f to Color.Black.copy(alpha = 0.12f),
+            0.78f to Color.Black.copy(alpha = 0.65f),
             1f to Color.Black,
             startY = 0f,
             endY = fadeHeight,
@@ -277,13 +279,20 @@ private fun ChatListNormal(
         }
     }
 
-    fun List<LazyListItemInfo>.isAtBottom(): Boolean {
-        val lastItem = lastOrNull() ?: return false
+    val bottomFollowThresholdPx = with(density) { 56.dp.roundToPx() }
+    var followBottomSticky by remember { mutableStateOf(true) }
+
+    fun List<LazyListItemInfo>.bottomOverflowPx(): Int? {
+        val bottomItem = lastOrNull { it.key == ScrollBottomKey } ?: return null
         val inputBarHeight = with(density) { innerPadding.calculateBottomPadding().toPx() }
-        val lastPos = lastItem.offset + lastItem.size
-        val inputPos = (state.layoutInfo.viewportEndOffset - inputBarHeight.roundToInt())
-        // println("lastPos = $lastPos, inputPos = $inputPos  | ${lastPos <= inputPos - 8}")
-        return lastPos <= inputPos - 8
+        val lastPos = bottomItem.offset + bottomItem.size
+        val inputPos = state.layoutInfo.viewportEndOffset - inputBarHeight.roundToInt()
+        return lastPos - inputPos
+    }
+
+    fun List<LazyListItemInfo>.isNearBottom(): Boolean {
+        val overflow = bottomOverflowPx() ?: return false
+        return overflow <= bottomFollowThresholdPx
     }
 
     // 聊天选择
@@ -326,12 +335,23 @@ private fun ChatListNormal(
         modifier = Modifier
             .fillMaxSize(),
     ) {
-        // 停在底部时跟随输出；有置顶的用户消息时回复在它下面展开，不跟随
+        // 用户主动滚动时根据是否停在底部决定是否保持自动跟随，避免向上翻看历史时被拉回
+        LaunchedEffect(state) {
+            snapshotFlow { state.isScrollInProgress to state.layoutInfo.visibleItemsInfo }.collect { (scrolling, visible) ->
+                if (scrolling) {
+                    followBottomSticky = visible.isNearBottom()
+                }
+            }
+        }
+
+        // 停在底部时平滑按像素跟随流式输出（有置顶用户消息时回复在下方展开，不跟随）
         LaunchedEffect(state) {
             snapshotFlow { state.layoutInfo.visibleItemsInfo }.collect { visibleItemsInfo ->
-                if (!state.isScrollInProgress && loadingState && scrollAnchor.nodeId == null) {
-                    if (visibleItemsInfo.isAtBottom()) {
-                        state.requestScrollToItem(conversationUpdated.messageNodes.lastIndex + 10)
+                if (!state.isScrollInProgress && loadingState && scrollAnchor.nodeId == null && followBottomSticky) {
+                    val overflow = visibleItemsInfo.bottomOverflowPx()
+                    when {
+                        overflow == null -> state.requestScrollToItem(conversationUpdated.messageNodes.lastIndex + 10)
+                        overflow > 0 -> state.scrollBy(overflow.toFloat())
                     }
                 }
             }
@@ -358,7 +378,7 @@ private fun ChatListNormal(
                     bottom = 32.dp + innerPadding.calculateBottomPadding(),
                 ),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(16.dp),
+                verticalArrangement = Arrangement.spacedBy(20.dp),
                 modifier = Modifier
                     .fillMaxSize()
                     .topFadingEdge(innerPadding.calculateTopPadding() + 24.dp)
@@ -488,7 +508,8 @@ private fun ChatListNormal(
             // 新会话空状态欢迎页
             AnimatedVisibility(
                 visible = conversation.messageNodes.isEmpty() && !loading && errors.isEmpty(),
-                enter = fadeIn(MaterialTheme.motionScheme.defaultEffectsSpec()),
+                enter = fadeIn(MaterialTheme.motionScheme.defaultEffectsSpec()) +
+                    scaleIn(MaterialTheme.motionScheme.defaultSpatialSpec(), initialScale = 0.94f),
                 exit = fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()),
                 modifier = Modifier.align(Alignment.Center),
             ) {
@@ -543,28 +564,6 @@ private fun ChatListNormal(
                 onLeft = settings.displaySetting.messageJumperOnLeft,
                 scope = scope,
                 state = state
-            )
-
-            // 向上浏览历史消息时提供一键回到底部按钮
-            val canScrollForward by remember(state) {
-                derivedStateOf { state.canScrollForward }
-            }
-            ScrollToBottomButton(
-                visible = canScrollForward &&
-                    conversation.messageNodes.isNotEmpty() &&
-                    !selectionState.selecting &&
-                    errors.isEmpty() &&
-                    conversation.chatSuggestions.isEmpty() &&
-                    !captureProgress,
-                onClick = {
-                    scope.launch {
-                        val lastIndex = (state.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
-                        state.animateScrollToItem(lastIndex)
-                    }
-                },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 10.dp),
             )
 
             // Suggestion

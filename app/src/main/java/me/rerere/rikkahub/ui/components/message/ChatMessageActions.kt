@@ -1,5 +1,11 @@
 package me.rerere.rikkahub.ui.components.message
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -28,8 +34,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastForEachIndexed
@@ -47,6 +56,7 @@ import me.rerere.hugeicons.stroke.FavouriteCircle
 import me.rerere.hugeicons.stroke.GitFork
 import me.rerere.hugeicons.stroke.Share04
 import me.rerere.hugeicons.stroke.TextSelection
+import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.Translate
 import me.rerere.hugeicons.stroke.WebDesign01
 import me.rerere.rikkahub.R
@@ -67,9 +77,11 @@ fun ColumnScope.ChatMessageActionButtons(
     onWebViewPreview: () -> Unit,
 ) {
     val context = LocalContext.current
+    val hapticFeedback = LocalHapticFeedback.current
     val settings = LocalSettings.current
     var isPendingDelete by remember { mutableStateOf(false) }
     var showTranslateDialog by remember { mutableStateOf(false) }
+    var copied by remember { mutableStateOf(false) }
 
     LaunchedEffect(isPendingDelete) {
         if (isPendingDelete) {
@@ -78,14 +90,27 @@ fun ColumnScope.ChatMessageActionButtons(
         }
     }
 
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1500)
+            copied = false
+        }
+    }
+
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         ChatMessageActionButton(
-            icon = HugeIcons.Copy01,
+            icon = if (copied) HugeIcons.Tick01 else HugeIcons.Copy01,
             contentDescription = stringResource(R.string.copy),
-            onClick = { context.copyMessageToClipboard(message) },
+            tint = if (copied) MaterialTheme.colorScheme.primary else null,
+            animateIcon = true,
+            onClick = {
+                hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                copied = true
+                context.copyMessageToClipboard(message)
+            },
         )
 
         if (message.role == MessageRole.ASSISTANT) {
@@ -152,7 +177,10 @@ internal fun ChatMessageActionButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    tint: Color? = null,
+    animateIcon: Boolean = false,
 ) {
+    val resolvedColor = tint ?: MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
     // 按钮排得密，不让 48dp 的最小触控尺寸把间距撑开
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
         IconButton(
@@ -161,14 +189,31 @@ internal fun ChatMessageActionButton(
             modifier = modifier.size(IconButtonDefaults.extraSmallContainerSize()),
             enabled = enabled,
             colors = IconButtonDefaults.iconButtonColors(
-                contentColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                contentColor = resolvedColor,
             ),
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = contentDescription,
-                modifier = Modifier.size(ActionIconSize),
-            )
+            if (animateIcon) {
+                AnimatedContent(
+                    targetState = icon,
+                    transitionSpec = {
+                        (fadeIn() + scaleIn(initialScale = 0.8f)) togetherWith
+                            (fadeOut() + scaleOut(targetScale = 0.8f))
+                    },
+                    label = "ActionButtonIcon",
+                ) { currentIcon ->
+                    Icon(
+                        imageVector = currentIcon,
+                        contentDescription = contentDescription,
+                        modifier = Modifier.size(ActionIconSize),
+                    )
+                }
+            } else {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = contentDescription,
+                    modifier = Modifier.size(ActionIconSize),
+                )
+            }
         }
     }
 }

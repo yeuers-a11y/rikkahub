@@ -525,6 +525,7 @@ internal fun ChatLoadingIndicator(
         }
     }
 
+    val isMinimalWriting = activity.stage == LoadingStage.WRITING && activity.overrideStatus == null
     val isQuiet = activity.overrideStatus != null || activity.stage == LoadingStage.WRITING
     val headline = activity.overrideStatus ?: phrases[phraseIndex % phrases.size]
     val subtitle = when {
@@ -537,81 +538,135 @@ internal fun ChatLoadingIndicator(
         else -> idleSubtitles[(phraseIndex / 2) % idleSubtitles.size]
     }
 
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        LoadingOrb(showHalo = !isQuiet)
-
-        Column(
-            modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
-        ) {
-            AnimatedContent(
-                targetState = headline,
+    AnimatedContent(
+        targetState = isMinimalWriting,
+        modifier = modifier.fillMaxWidth(),
+        transitionSpec = {
+            fadeIn(motionScheme.defaultEffectsSpec()) togetherWith
+                fadeOut(motionScheme.fastEffectsSpec()) using
+                SizeTransform(clip = false)
+        },
+        label = "LoadingModeTransition",
+    ) { minimalWriting ->
+        if (minimalWriting) {
+            // 正文流式吐字期间切为极简克制的呼吸圆点，避免旋转图标与滚动提示语分散阅读注意力
+            WritingPulseIndicator()
+        } else {
+            Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clipToBounds(),
-                transitionSpec = {
-                    (slideInVertically(motionScheme.fastSpatialSpec()) { it / 2 } +
-                        fadeIn(motionScheme.fastEffectsSpec())) togetherWith
-                        (slideOutVertically(motionScheme.fastSpatialSpec()) { -it / 2 } +
-                            fadeOut(motionScheme.fastEffectsSpec())) using
-                        SizeTransform(clip = false)
-                },
-                label = "LoadingHeadlineTransition",
-            ) { text ->
-                Text(
-                    text = text,
-                    style = if (isQuiet) {
-                        MaterialTheme.typography.labelMedium
-                    } else {
-                        MaterialTheme.typography.labelLargeEmphasized
-                    },
-                    color = if (isQuiet) {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    } else {
-                        MaterialTheme.colorScheme.onSurface
-                    },
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.shimmer(isLoading = true),
-                )
-            }
-
-            AnimatedVisibility(
-                visible = !isQuiet,
-                enter = fadeIn(motionScheme.defaultEffectsSpec()),
-                exit = fadeOut(motionScheme.fastEffectsSpec()),
+                    .padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                LoadingOrb(showHalo = !isQuiet)
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    StageProgressDots(stage = activity.stage)
                     AnimatedContent(
-                        targetState = subtitle,
-                        modifier = Modifier.clipToBounds(),
+                        targetState = headline,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clipToBounds(),
                         transitionSpec = {
-                            (fadeIn(motionScheme.fastEffectsSpec()) togetherWith
-                                fadeOut(motionScheme.fastEffectsSpec())) using
+                            (slideInVertically(motionScheme.fastSpatialSpec()) { it / 2 } +
+                                fadeIn(motionScheme.fastEffectsSpec())) togetherWith
+                                (slideOutVertically(motionScheme.fastSpatialSpec()) { -it / 2 } +
+                                    fadeOut(motionScheme.fastEffectsSpec())) using
                                 SizeTransform(clip = false)
                         },
-                        label = "LoadingSubtitleTransition",
-                    ) { subText ->
+                        label = "LoadingHeadlineTransition",
+                    ) { text ->
                         Text(
-                            text = subText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            text = text,
+                            style = if (isQuiet) {
+                                MaterialTheme.typography.labelMedium
+                            } else {
+                                MaterialTheme.typography.labelLargeEmphasized
+                            },
+                            color = if (isQuiet) {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.shimmer(isLoading = true),
                         )
+                    }
+
+                    AnimatedVisibility(
+                        visible = !isQuiet,
+                        enter = fadeIn(motionScheme.defaultEffectsSpec()),
+                        exit = fadeOut(motionScheme.fastEffectsSpec()),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            StageProgressDots(stage = activity.stage)
+                            AnimatedContent(
+                                targetState = subtitle,
+                                modifier = Modifier.clipToBounds(),
+                                transitionSpec = {
+                                    (fadeIn(motionScheme.fastEffectsSpec()) togetherWith
+                                        fadeOut(motionScheme.fastEffectsSpec())) using
+                                        SizeTransform(clip = false)
+                                },
+                                label = "LoadingSubtitleTransition",
+                            ) { subText ->
+                                Text(
+                                    text = subText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun WritingPulseIndicator() {
+    val primary = MaterialTheme.colorScheme.primary
+    val infiniteTransition = rememberInfiniteTransition(label = "WritingPulseTransition")
+    val pulse by infiniteTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1350, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "WritingPulseValue",
+    )
+
+    Box(
+        modifier = Modifier
+            .padding(start = 4.dp, top = 2.dp, bottom = 4.dp)
+            .size(18.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(modifier = Modifier.matchParentSize()) {
+            val center = Offset(size.width / 2f, size.height / 2f)
+            val coreRadius = size.minDimension * (0.22f + 0.04f * pulse)
+            val haloRadius = size.minDimension * (0.38f + 0.16f * pulse)
+            drawCircle(
+                color = primary.copy(alpha = 0.12f + 0.14f * pulse),
+                radius = haloRadius,
+                center = center,
+            )
+            drawCircle(
+                color = primary.copy(alpha = 0.72f + 0.28f * pulse),
+                radius = coreRadius,
+                center = center,
+            )
         }
     }
 }
