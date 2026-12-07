@@ -449,6 +449,19 @@ internal fun DeliveredWorkspaceFileCard(
         ).joinToString(" · ")
     }
 
+    // 图片文件不包在卡片内，直接圆角占满聊天回复宽度展示（点击仍可进入全屏预览与保存）
+    if (isImage && localFile != null) {
+        ZoomableAsyncImage(
+            model = localFile.absolutePath,
+            contentDescription = fileInfo.fileName,
+            contentScale = ContentScale.FillWidth,
+            modifier = modifier
+                .fillMaxWidth()
+                .clip(MaterialTheme.shapes.large),
+        )
+        return
+    }
+
     Surface(
         onClick = { openFile() },
         modifier = modifier
@@ -461,17 +474,6 @@ internal fun DeliveredWorkspaceFileCard(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (isImage && localFile != null) {
-                ZoomableAsyncImage(
-                    model = localFile.absolutePath,
-                    contentDescription = fileInfo.fileName,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 120.dp, max = 220.dp)
-                        .clip(MaterialTheme.shapes.medium),
-                )
-            }
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,

@@ -50,6 +50,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
@@ -194,10 +195,10 @@ fun MarkdownBlock(
                 ZoomableAsyncImage(
                     model = rememberWorkspaceImageUrl(image.url),
                     contentDescription = image.alt,
+                    contentScale = ContentScale.FillWidth,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .widthIn(min = 120.dp)
-                        .heightIn(min = 120.dp),
+                        .fillMaxWidth()
+                        .clip(MaterialTheme.shapes.large),
                 )
             },
             // 禁用 LaTeX 渲染时不注册公式组件，公式以等宽字体显示源码

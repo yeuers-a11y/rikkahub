@@ -133,6 +133,8 @@ internal class StreamingTextPacer(
     private var pauseRemainingSec: Float = 0f
     private var elapsedSec: Float = 0f
     private val recentReveals = ArrayDeque<CharRevealRecord>()
+    private var activeRichBlockStart: Int = -1
+    private var activeRichBlockStartedAtSec: Float = 0f
     var pendingRichBlock: PendingRichBlockType? = null
         private set
 
@@ -189,6 +191,8 @@ internal class StreamingTextPacer(
             charBudget = 0f
             pauseRemainingSec = 0f
             recentReveals.clear()
+            activeRichBlockStart = -1
+            pendingRichBlock = null
         } else if (displayedLength > 0 && !newText.startsWith(previousDisplayed)) {
             // 重试或生成结束后的正则后处理改写了已展示前缀：对齐到公共前缀，避免错位
             val common = commonPrefixLength(previousDisplayed, newText)
@@ -196,6 +200,8 @@ internal class StreamingTextPacer(
             charBudget = 0f
             pauseRemainingSec = 0f
             recentReveals.clear()
+            activeRichBlockStart = -1
+            pendingRichBlock = null
         }
     }
 
@@ -237,15 +243,18 @@ internal class StreamingTextPacer(
         while (steps > 0 && displayedLength < targetText.length) {
             val prevIndex = displayedLength
             val nextIndex = advanceAtomically(targetText, prevIndex)
-            // 返回 prevIndex 表示遇到了尚未加载完毕的富文本块（如表格、公式块、Mermaid 图表），
-            // 像 Claude 一样暂缓展示，等整个块完整到达后再一次性呈现
+            // 返回 prevIndex 表示遇到了尚未加载完毕或仍在 1 秒铺垫动画中的富文本块，暂缓推进
             if (nextIndex == prevIndex) {
                 charBudget = 0f
                 break
             }
+            val revealedRichBlock = (nextIndex - prevIndex) > 16
             displayedLength = nextIndex
-            // 普通逐字推进记录渐显时间；整块富文本（> 16 字符）直接整体呈现不逐字淡入
-            if (nextIndex - prevIndex <= 16) {
+            // 普通逐字推进记录渐显时间；整块富文本（> 16 字符）整块呈现后本帧收住，确保多个块严格逐个依次加载
+            if (revealedRichBlock) {
+                charBudget = 0f
+                break
+            } else {
                 recentReveals.addLast(CharRevealRecord(prevIndex, nextIndex, elapsedSec))
             }
             steps--
@@ -348,47 +357,38 @@ internal class StreamingTextPacer(
         // A. Markdown 表格（行首以 `|` 开头）
         if (text[i] == '|') {
             var cursor = start
+            var readyEnd = -1
             while (cursor < text.length) {
                 val nl = text.indexOf('\n', startIndex = cursor)
                 val lineEnd = if (nl == -1) text.length else nl
                 val lineTrimmed = text.substring(cursor, lineEnd).trim()
                 if (!lineTrimmed.startsWith("|")) {
-                    pendingRichBlock = null
-                    return cursor
+                    readyEnd = cursor
+                    break
                 }
                 if (nl == -1) {
-                    if (isStreaming) {
-                        pendingRichBlock = PendingRichBlockType.TABLE
-                        return start
-                    }
-                    pendingRichBlock = null
-                    return text.length
+                    if (!isStreaming) readyEnd = text.length
+                    break
                 }
                 cursor = nl + 1
             }
-            if (isStreaming) {
-                pendingRichBlock = PendingRichBlockType.TABLE
-                return start
-            }
-            pendingRichBlock = null
-            return text.length
+            if (readyEnd == -1 && !isStreaming) readyEnd = text.length
+            return holdOrRevealRichBlock(start, readyEnd, PendingRichBlockType.TABLE)
         }
 
         // B. 独立公式块（`$$` 或 `\[` 开头）
         if (text.startsWith("$$", i) || text.startsWith("\\[", i)) {
             val endMarker = if (text.startsWith("$$", i)) "$$" else "\\]"
             val closePos = text.indexOf(endMarker, startIndex = i + 2)
-            if (closePos == -1) {
-                if (isStreaming) {
-                    pendingRichBlock = PendingRichBlockType.MATH
-                    return start
+            val readyEnd = when {
+                closePos != -1 -> {
+                    val afterClose = closePos + endMarker.length
+                    if (afterClose < text.length && text[afterClose] == '\n') afterClose + 1 else afterClose
                 }
-                pendingRichBlock = null
-                return text.length
+                !isStreaming -> text.length
+                else -> -1
             }
-            pendingRichBlock = null
-            val afterClose = closePos + endMarker.length
-            return if (afterClose < text.length && text[afterClose] == '\n') afterClose + 1 else afterClose
+            return holdOrRevealRichBlock(start, readyEnd, PendingRichBlockType.MATH)
         }
 
         // C. 可渲染图表/预览代码块（```mermaid / ```svg / ```html）
@@ -405,29 +405,46 @@ internal class StreamingTextPacer(
                 if (lang == "mermaid" || lang == "svg" || lang == "html") {
                     val fence = ch.toString().repeat(fenceLen)
                     var cursor = firstNl + 1
+                    var readyEnd = -1
                     while (cursor < text.length) {
                         val nl = text.indexOf('\n', startIndex = cursor)
                         val lineEnd = if (nl == -1) text.length else nl
                         val trimmed = text.substring(cursor, lineEnd).trim()
                         if (trimmed.startsWith(fence) && trimmed.all { it == ch }) {
-                            pendingRichBlock = null
-                            return if (nl == -1) text.length else nl + 1
+                            readyEnd = if (nl == -1) text.length else nl + 1
+                            break
                         }
                         if (nl == -1) break
                         cursor = nl + 1
                     }
-                    if (isStreaming) {
-                        pendingRichBlock = PendingRichBlockType.DIAGRAM
-                        return start
-                    }
-                    pendingRichBlock = null
-                    return text.length
+                    if (readyEnd == -1 && !isStreaming) readyEnd = text.length
+                    return holdOrRevealRichBlock(start, readyEnd, PendingRichBlockType.DIAGRAM)
                 }
             }
         }
 
+        activeRichBlockStart = -1
         pendingRichBlock = null
         return RICH_BLOCK_NOT_MATCHED
+    }
+
+    /**
+     * 确保每个富文本卡片（表格 / 公式 / 图表）在呈现前都至少展示 [RICH_BLOCK_MIN_LOADING_SEC]（1 秒）
+     * 的骨架加载动画作为铺垫，即使高速模型已提前传输完毕也不会瞬间闪现；多个块之间严格逐个加载。
+     */
+    private fun holdOrRevealRichBlock(start: Int, readyEnd: Int, type: PendingRichBlockType): Int {
+        if (activeRichBlockStart != start) {
+            activeRichBlockStart = start
+            activeRichBlockStartedAtSec = elapsedSec
+        }
+        val elapsedSinceStart = elapsedSec - activeRichBlockStartedAtSec
+        if (readyEnd == -1 || elapsedSinceStart < RICH_BLOCK_MIN_LOADING_SEC) {
+            pendingRichBlock = type
+            return start
+        }
+        activeRichBlockStart = -1
+        pendingRichBlock = null
+        return readyEnd
     }
 
     private fun matchBlockPrefixEnd(text: String, start: Int): Int {
@@ -514,6 +531,8 @@ internal class StreamingTextPacer(
         // 新字符从半透明到完全清晰的渐显时长（260ms）
         private const val CHAR_FADE_DURATION_SEC = 0.26f
         private const val MIN_CHAR_FADE_ALPHA = 0.06f
+        // 每个富文本卡片（表格 / 公式 / 图表）呈现前至少展示 1 秒骨架微光加载动画作为铺垫
+        private const val RICH_BLOCK_MIN_LOADING_SEC = 1.0f
 
         // 柔和的逐行与句末呼吸停顿
         private const val CADENCE_BACKLOG_CUTOFF = 120
@@ -697,7 +716,7 @@ fun StreamingMarkdownBlock(
  * 富文本卡片加载铺垫骨架：外形与真实表格/公式/图表卡片保持一致，以柔和微光过渡到完整卡片。
  */
 @Composable
-private fun RichBlockLoadingCard(
+internal fun RichBlockLoadingCard(
     type: PendingRichBlockType,
     modifier: Modifier = Modifier,
 ) {

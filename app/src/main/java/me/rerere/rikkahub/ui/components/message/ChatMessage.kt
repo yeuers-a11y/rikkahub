@@ -1,9 +1,13 @@
 package me.rerere.rikkahub.ui.components.message
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
@@ -34,6 +38,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -49,6 +54,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.addOutline
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
@@ -61,6 +67,7 @@ import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.util.fastForEach
 import androidx.compose.ui.util.fastForEachIndexed
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.debounce
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -88,6 +95,8 @@ import me.rerere.rikkahub.ui.components.message.tools.CodeModeDeliverablesSectio
 import me.rerere.rikkahub.ui.components.richtext.SelectableContent
 import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkahub.ui.components.richtext.buildMarkdownPreviewHtml
+import me.rerere.rikkahub.ui.components.richtext.PendingRichBlockType
+import me.rerere.rikkahub.ui.components.richtext.RichBlockLoadingCard
 import me.rerere.rikkahub.ui.components.richtext.StreamingMarkdownBlock
 import me.rerere.rikkahub.ui.components.richtext.rememberSmoothStreamingText
 import me.rerere.rikkahub.ui.components.richtext.smoothContentSize
@@ -169,10 +178,13 @@ fun ChatMessage(
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
     var isStreamingTextAnimating by remember(message.id) { mutableStateOf(false) }
+    var isChartQueueAnimating by remember(message.id) { mutableStateOf(false) }
+    val isAnyRevealAnimating = isStreamingTextAnimating || isChartQueueAnimating
     var observedStreaming by remember(message.id) { mutableStateOf(loading) }
     var streamDisplayFinishedAt by remember(message.id) { mutableStateOf<LocalDateTime?>(null) }
-    LaunchedEffect(message.id, loading, isStreamingTextAnimating) {
-        if (loading || isStreamingTextAnimating) {
+    LaunchedEffect(message.id, loading, isAnyRevealAnimating) {
+        onStreamingAnimatingChange?.invoke(isAnyRevealAnimating)
+        if (loading || isAnyRevealAnimating) {
             observedStreaming = true
             streamDisplayFinishedAt = null
         } else if (observedStreaming && streamDisplayFinishedAt == null) {
@@ -211,6 +223,7 @@ fun ChatMessage(
             LocalWorkspaceId provides assistant?.workspaceId?.toString(),
         ) {
             MessagePartsBlock(
+                messageId = message.id,
                 assistant = assistant,
                 role = message.role,
                 parts = message.parts,
@@ -221,10 +234,8 @@ fun ChatMessage(
                 onToolApproval = onToolApproval,
                 onToolAnswer = onToolAnswer,
                 onUserMessageClick = if (message.role == MessageRole.USER) onEdit else null,
-                onStreamingAnimatingChange = {
-                    isStreamingTextAnimating = it
-                    onStreamingAnimatingChange?.invoke(it)
-                },
+                onStreamingAnimatingChange = { isStreamingTextAnimating = it },
+                onChartQueueAnimatingChange = { isChartQueueAnimating = it },
             )
 
             message.translation?.let { translation ->
@@ -236,7 +247,7 @@ fun ChatMessage(
         }
 
         val showActions = if (lastMessage) {
-            !loading && !isStreamingTextAnimating
+            !loading && !isAnyRevealAnimating
         } else {
             message.parts.isEmptyUIMessage().not()
         }
@@ -295,6 +306,7 @@ fun ChatMessage(
 @OptIn(FlowPreview::class)
 @Composable
 private fun MessagePartsBlock(
+    messageId: Uuid,
     assistant: Assistant?,
     role: MessageRole,
     model: Model?,
@@ -306,6 +318,7 @@ private fun MessagePartsBlock(
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onUserMessageClick: (() -> Unit)? = null,
     onStreamingAnimatingChange: (Boolean) -> Unit = {},
+    onChartQueueAnimatingChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
     // 消息输出HapticFeedback
@@ -345,6 +358,31 @@ private fun MessagePartsBlock(
 
     // Render parts in original order (group thinking/tool as chain-of-thought)
     val groupedParts = remember(parts) { parts.groupMessageParts() }
+    // 多张工具图表在流式生成中严格逐个加载：每张图表先展示 1 秒骨架微光动画再呈现，前一张完成后才开始下一张；
+    // 历史消息直接全部展示，零额外等待
+    val chartBlocks = remember(groupedParts) { groupedParts.filterIsInstance<MessagePartBlock.ChartBlock>() }
+    var observedChartLoading by remember(messageId) { mutableStateOf(loading) }
+    if (loading && !observedChartLoading) observedChartLoading = true
+    var revealedChartCount by remember(messageId) {
+        mutableIntStateOf(if (observedChartLoading) 0 else chartBlocks.size)
+    }
+    LaunchedEffect(observedChartLoading, chartBlocks.size) {
+        if (!observedChartLoading) {
+            revealedChartCount = chartBlocks.size
+            onChartQueueAnimatingChange(false)
+            return@LaunchedEffect
+        }
+        onChartQueueAnimatingChange(revealedChartCount < chartBlocks.size)
+        while (revealedChartCount < chartBlocks.size) {
+            delay(1000L)
+            revealedChartCount++
+            onChartQueueAnimatingChange(revealedChartCount < chartBlocks.size)
+        }
+    }
+    DisposableEffect(messageId) {
+        onDispose { onChartQueueAnimatingChange(false) }
+    }
+
     groupedParts.fastForEach { block ->
         when (block) {
             is MessagePartBlock.ThinkingBlock -> {
@@ -400,8 +438,27 @@ private fun MessagePartsBlock(
             }
 
             is MessagePartBlock.ChartBlock -> key(block.index) {
+                val chartOrder = remember(chartBlocks, block.index) {
+                    chartBlocks.indexOfFirst { it.index == block.index }
+                }
                 val spec = remember(block.tool.input) { ChartSpec.fromJson(block.tool.inputAsJson()) }
-                spec?.let { ChartCard(spec = it) }
+                if (spec != null && chartOrder >= 0 && chartOrder <= revealedChartCount) {
+                    val isRevealed = chartOrder < revealedChartCount
+                    AnimatedContent(
+                        targetState = isRevealed,
+                        transitionSpec = {
+                            fadeIn(tween(durationMillis = 240, easing = FastOutSlowInEasing)) togetherWith
+                                fadeOut(tween(durationMillis = 160, easing = FastOutSlowInEasing))
+                        },
+                        label = "ChartRevealTransition",
+                    ) { revealed ->
+                        if (revealed) {
+                            ChartCard(spec = spec)
+                        } else {
+                            RichBlockLoadingCard(type = PendingRichBlockType.DIAGRAM)
+                        }
+                    }
+                }
             }
 
             is MessagePartBlock.FileBlock -> key(block.index) {
@@ -525,7 +582,28 @@ private fun MessagePartsBlock(
                     is UIMessagePart.Image -> {
                         val isImageLoading =
                             part.url.isBlank() || part.url.matches(Regex("^data:image/[^;]*;base64,\\s*$"))
-                        if (isImageLoading) {
+                        if (role == MessageRole.ASSISTANT) {
+                            // 助手回复里的图片不套卡片，直接圆角占满聊天回复宽度展示
+                            if (isImageLoading) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(180.dp)
+                                        .clip(MaterialTheme.shapes.large)
+                                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                                        .shimmer(isLoading = true)
+                                )
+                            } else {
+                                ZoomableAsyncImage(
+                                    model = part.url,
+                                    contentDescription = null,
+                                    contentScale = ContentScale.FillWidth,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(MaterialTheme.shapes.large),
+                                )
+                            }
+                        } else if (isImageLoading) {
                             Box(
                                 modifier = Modifier
                                     .size(72.dp)
