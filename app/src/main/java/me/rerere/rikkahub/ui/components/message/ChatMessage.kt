@@ -106,7 +106,11 @@ import me.rerere.rikkahub.utils.urlDecode
 import me.rerere.ui.charts.ChartCard
 import me.rerere.ui.charts.ChartSpec
 import me.rerere.ui.webview.WebViewContentCache
+import kotlinx.datetime.LocalDateTime
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
 import java.util.Locale
+import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.uuid.Uuid
 
@@ -165,6 +169,16 @@ fun ChatMessage(
     val context = LocalContext.current
     val colorScheme = MaterialTheme.colorScheme
     var isStreamingTextAnimating by remember(message.id) { mutableStateOf(false) }
+    var observedStreaming by remember(message.id) { mutableStateOf(loading) }
+    var streamDisplayFinishedAt by remember(message.id) { mutableStateOf<LocalDateTime?>(null) }
+    LaunchedEffect(message.id, loading, isStreamingTextAnimating) {
+        if (loading || isStreamingTextAnimating) {
+            observedStreaming = true
+            streamDisplayFinishedAt = null
+        } else if (observedStreaming && streamDisplayFinishedAt == null) {
+            streamDisplayFinishedAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
+        }
+    }
     Column(
         modifier = modifier.fillMaxWidth(),
         horizontalAlignment = if (message.role == MessageRole.USER) Alignment.End else Alignment.Start,
@@ -241,6 +255,7 @@ fun ChatMessage(
                 ChatMessageActionButtons(
                     message = message,
                     node = node,
+                    displayFinishedAt = streamDisplayFinishedAt,
                     onUpdate = onUpdate,
                     onTranslate = onTranslate,
                     onClearTranslation = onClearTranslation,

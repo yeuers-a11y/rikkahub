@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastForEachIndexed
 import kotlinx.coroutines.delay
+import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.toJavaLocalDateTime
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
@@ -74,6 +75,7 @@ import kotlin.math.roundToInt
 fun ColumnScope.ChatMessageActionButtons(
     message: UIMessage,
     node: MessageNode,
+    displayFinishedAt: LocalDateTime? = null,
     onUpdate: (MessageNode) -> Unit,
     onTranslate: ((UIMessage, Locale) -> Unit)? = null,
     onClearTranslation: (UIMessage) -> Unit = {},
@@ -140,18 +142,30 @@ fun ColumnScope.ChatMessageActionButtons(
             onUpdate = onUpdate,
         )
 
-        val durationLabel = remember(message.role, message.createdAt, message.finishedAt, message.generationTimeMs) {
+        val effectiveFinishedAt = if (message.role == MessageRole.ASSISTANT) {
+            displayFinishedAt ?: message.finishedAt
+        } else {
+            null
+        }
+        val shownTime = if (message.role == MessageRole.ASSISTANT) {
+            effectiveFinishedAt ?: message.createdAt
+        } else {
+            message.displayTime
+        }
+        val durationLabel = remember(message.role, message.createdAt, effectiveFinishedAt, message.generationTimeMs) {
             if (message.role != MessageRole.ASSISTANT) return@remember null
-            val finishedAt = message.finishedAt ?: return@remember null
-            val durationMs = (message.generationTimeMs ?: Duration.between(
-                message.createdAt.toJavaLocalDateTime(),
-                finishedAt.toJavaLocalDateTime(),
-            ).toMillis()).takeIf { it > 0L } ?: return@remember null
+            val wallMs = effectiveFinishedAt?.let { end ->
+                Duration.between(
+                    message.createdAt.toJavaLocalDateTime(),
+                    end.toJavaLocalDateTime(),
+                ).toMillis()
+            }?.takeIf { it > 0L }
+            val durationMs = wallMs ?: message.generationTimeMs?.takeIf { it > 0L } ?: return@remember null
             formatReplyDuration(durationMs)
         }
         val metaText = buildList {
             if (settings.displaySetting.showDateTimeInMessage) {
-                add(message.displayTime.toJavaLocalDateTime().toMessageTimeString())
+                add(shownTime.toJavaLocalDateTime().toMessageTimeString())
             }
             if (durationLabel != null) {
                 add(durationLabel)

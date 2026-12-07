@@ -1,13 +1,31 @@
 package me.rerere.rikkahub.ui.components.richtext
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
@@ -16,7 +34,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.takeOrElse
 import androidx.compose.ui.platform.LocalDensity
@@ -27,8 +47,10 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.channels.Channel
 import me.rerere.bettertext.text.BetterText
+import me.rerere.rikkahub.ui.modifier.shimmer
 import kotlin.math.max
 import kotlin.math.min
 
@@ -43,17 +65,28 @@ data class StreamingFadeSpan(
 )
 
 /**
+ * 正在完整缓冲中、即将一次性呈现的富文本卡片类型，用于在展示前呈现骨架加载动画作为铺垫。
+ */
+enum class PendingRichBlockType {
+    TABLE,
+    MATH,
+    DIAGRAM,
+}
+
+/**
  * 流式输出平滑吐字状态。
  *
  * @param text 当前应当渲染到界面上的文本前缀
  * @param isAnimating 仍在流式生成，或缓冲队列里还有未吐完/未渐显完的字符
  * @param fadeSpans 末尾刚浮现字符的半透明渐显区间（从左到右逐字由透明淡入到清晰）
+ * @param pendingRichBlock 当前正在缓冲等待完整呈现的富文本卡片类型（表格/公式/图表）
  */
 @Immutable
 data class SmoothStreamingState(
     val text: String,
     val isAnimating: Boolean,
     val fadeSpans: List<StreamingFadeSpan> = emptyList(),
+    val pendingRichBlock: PendingRichBlockType? = null,
 )
 
 /**
@@ -100,6 +133,8 @@ internal class StreamingTextPacer(
     private var pauseRemainingSec: Float = 0f
     private var elapsedSec: Float = 0f
     private val recentReveals = ArrayDeque<CharRevealRecord>()
+    var pendingRichBlock: PendingRichBlockType? = null
+        private set
 
     val displayedText: String
         get() = if (displayedLength >= targetText.length) {
@@ -318,14 +353,25 @@ internal class StreamingTextPacer(
                 val lineEnd = if (nl == -1) text.length else nl
                 val lineTrimmed = text.substring(cursor, lineEnd).trim()
                 if (!lineTrimmed.startsWith("|")) {
+                    pendingRichBlock = null
                     return cursor
                 }
                 if (nl == -1) {
-                    return if (isStreaming) start else text.length
+                    if (isStreaming) {
+                        pendingRichBlock = PendingRichBlockType.TABLE
+                        return start
+                    }
+                    pendingRichBlock = null
+                    return text.length
                 }
                 cursor = nl + 1
             }
-            return if (isStreaming) start else text.length
+            if (isStreaming) {
+                pendingRichBlock = PendingRichBlockType.TABLE
+                return start
+            }
+            pendingRichBlock = null
+            return text.length
         }
 
         // B. 独立公式块（`$$` 或 `\[` 开头）
@@ -333,8 +379,14 @@ internal class StreamingTextPacer(
             val endMarker = if (text.startsWith("$$", i)) "$$" else "\\]"
             val closePos = text.indexOf(endMarker, startIndex = i + 2)
             if (closePos == -1) {
-                return if (isStreaming) start else text.length
+                if (isStreaming) {
+                    pendingRichBlock = PendingRichBlockType.MATH
+                    return start
+                }
+                pendingRichBlock = null
+                return text.length
             }
+            pendingRichBlock = null
             val afterClose = closePos + endMarker.length
             return if (afterClose < text.length && text[afterClose] == '\n') afterClose + 1 else afterClose
         }
@@ -358,16 +410,23 @@ internal class StreamingTextPacer(
                         val lineEnd = if (nl == -1) text.length else nl
                         val trimmed = text.substring(cursor, lineEnd).trim()
                         if (trimmed.startsWith(fence) && trimmed.all { it == ch }) {
+                            pendingRichBlock = null
                             return if (nl == -1) text.length else nl + 1
                         }
                         if (nl == -1) break
                         cursor = nl + 1
                     }
-                    return if (isStreaming) start else text.length
+                    if (isStreaming) {
+                        pendingRichBlock = PendingRichBlockType.DIAGRAM
+                        return start
+                    }
+                    pendingRichBlock = null
+                    return text.length
                 }
             }
         }
 
+        pendingRichBlock = null
         return RICH_BLOCK_NOT_MATCHED
     }
 
@@ -479,6 +538,7 @@ fun rememberSmoothStreamingText(
     val wakeChannel = remember { Channel<Unit>(Channel.CONFLATED) }
     var renderedText by remember { mutableStateOf(pacer.displayedText) }
     var fadeSpans by remember { mutableStateOf<List<StreamingFadeSpan>>(emptyList()) }
+    var pendingRichBlock by remember { mutableStateOf<PendingRichBlockType?>(pacer.pendingRichBlock) }
     var isAnimating by remember { mutableStateOf(pacer.isAnimating) }
 
     // 同步最新目标文本与流式标记；历史消息零开销直接输出
@@ -489,6 +549,7 @@ fun rememberSmoothStreamingText(
     } else {
         if (renderedText != pacer.displayedText) renderedText = pacer.displayedText
         if (fadeSpans.isNotEmpty()) fadeSpans = emptyList()
+        if (pendingRichBlock != null) pendingRichBlock = null
         if (isAnimating != pacer.isAnimating) isAnimating = pacer.isAnimating
     }
 
@@ -497,6 +558,7 @@ fun rememberSmoothStreamingText(
             if (!pacer.needsFrame) {
                 if (renderedText != pacer.displayedText) renderedText = pacer.displayedText
                 if (fadeSpans.isNotEmpty()) fadeSpans = emptyList()
+                if (pendingRichBlock != pacer.pendingRichBlock) pendingRichBlock = pacer.pendingRichBlock
                 if (isAnimating != pacer.isAnimating) isAnimating = pacer.isAnimating
                 wakeChannel.receive()
                 continue
@@ -516,10 +578,14 @@ fun rememberSmoothStreamingText(
                         renderedText = next
                     }
                     fadeSpans = pacer.currentFadeSpans()
+                    if (pendingRichBlock != pacer.pendingRichBlock) {
+                        pendingRichBlock = pacer.pendingRichBlock
+                    }
                 }
             }
             renderedText = pacer.displayedText
             fadeSpans = emptyList()
+            pendingRichBlock = null
             isAnimating = pacer.isAnimating
         }
     }
@@ -528,6 +594,7 @@ fun rememberSmoothStreamingText(
         text = renderedText,
         isAnimating = isAnimating,
         fadeSpans = fadeSpans,
+        pendingRichBlock = pendingRichBlock,
     )
 }
 
@@ -545,24 +612,12 @@ fun StreamingMarkdownBlock(
     modifier: Modifier = Modifier,
     style: TextStyle = LocalTextStyle.current,
 ) {
-    if (!state.isAnimating || state.fadeSpans.isEmpty()) {
+    if (!state.isAnimating || (state.fadeSpans.isEmpty() && state.pendingRichBlock == null)) {
         MarkdownBlock(
             content = state.text,
             modifier = modifier,
             style = style,
             streaming = state.isAnimating,
-            onClickCitation = onClickCitation,
-        )
-        return
-    }
-
-    val split = remember(state.text) { splitTrailingFadeParagraph(state.text) }
-    if (split == null) {
-        MarkdownBlock(
-            content = state.text,
-            modifier = modifier,
-            style = style,
-            streaming = true,
             onClickCitation = onClickCitation,
         )
         return
@@ -577,30 +632,178 @@ fun StreamingMarkdownBlock(
         12.dp
     }
 
-    val annotated = buildStreamingFadeAnnotatedString(
-        paragraph = split.trailingParagraph,
-        paragraphOffset = split.trailingOffset,
-        baseColor = resolvedStyle.color,
-        fadeSpans = state.fadeSpans,
-    )
+    val split = remember(state.text, state.fadeSpans.isNotEmpty()) {
+        if (state.fadeSpans.isNotEmpty()) splitTrailingFadeParagraph(state.text) else null
+    }
 
     Column(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(blockSpacing),
     ) {
-        if (split.stablePrefix.isNotEmpty()) {
+        if (split != null) {
+            if (split.stablePrefix.isNotEmpty()) {
+                MarkdownBlock(
+                    content = split.stablePrefix,
+                    style = style,
+                    streaming = false,
+                    onClickCitation = onClickCitation,
+                )
+            }
+            val annotated = buildStreamingFadeAnnotatedString(
+                paragraph = split.trailingParagraph,
+                paragraphOffset = split.trailingOffset,
+                baseColor = resolvedStyle.color,
+                fadeSpans = state.fadeSpans,
+            )
+            BetterText(
+                text = annotated,
+                style = resolvedStyle,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+        } else if (state.text.isNotEmpty()) {
             MarkdownBlock(
-                content = split.stablePrefix,
+                content = state.text,
                 style = style,
-                streaming = false,
+                streaming = true,
                 onClickCitation = onClickCitation,
             )
         }
-        BetterText(
-            text = annotated,
-            style = resolvedStyle,
-            modifier = Modifier.padding(horizontal = 4.dp),
-        )
+
+        // 富文本卡片（表格 / 公式 / 图表）正在后台完整接收时，先以骨架微光加载卡片做平滑铺垫，避免凭空闪现
+        var lastRichBlockType by remember { mutableStateOf(PendingRichBlockType.TABLE) }
+        state.pendingRichBlock?.let { lastRichBlockType = it }
+        AnimatedVisibility(
+            visible = state.pendingRichBlock != null,
+            enter = fadeIn(tween(durationMillis = 200, easing = FastOutSlowInEasing)) +
+                expandVertically(
+                    animationSpec = tween(durationMillis = 240, easing = FastOutSlowInEasing),
+                    expandFrom = Alignment.Top,
+                ),
+            exit = fadeOut(tween(durationMillis = 160, easing = FastOutSlowInEasing)) +
+                shrinkVertically(
+                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                    shrinkTowards = Alignment.Top,
+                ),
+        ) {
+            RichBlockLoadingCard(
+                type = lastRichBlockType,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+        }
+    }
+}
+
+/**
+ * 富文本卡片加载铺垫骨架：外形与真实表格/公式/图表卡片保持一致，以柔和微光过渡到完整卡片。
+ */
+@Composable
+private fun RichBlockLoadingCard(
+    type: PendingRichBlockType,
+    modifier: Modifier = Modifier,
+) {
+    val shape = MaterialTheme.shapes.large
+    val barColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.14f)
+    val barShape = RoundedCornerShape(6.dp)
+
+    val (title, status) = when (type) {
+        PendingRichBlockType.TABLE -> "表格" to "正在整理数据..."
+        PendingRichBlockType.MATH -> "公式" to "正在排版公式..."
+        PendingRichBlockType.DIAGRAM -> "图表" to "正在绘制图示..."
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)), shape)
+            .background(MaterialTheme.colorScheme.surfaceContainer),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = title,
+                fontSize = 12.sp,
+                lineHeight = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = status,
+                fontSize = 11.sp,
+                lineHeight = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                modifier = Modifier.shimmer(isLoading = true),
+            )
+        }
+
+        when (type) {
+            PendingRichBlockType.TABLE -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp)
+                        .shimmer(isLoading = true),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    val rowWidths = listOf(
+                        Triple(0.24f, 0.34f, 0.28f),
+                        Triple(0.28f, 0.30f, 0.24f),
+                        Triple(0.20f, 0.36f, 0.30f),
+                    )
+                    rowWidths.forEach { (w1, w2, w3) ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Box(Modifier.weight(w1).height(12.dp).clip(barShape).background(barColor))
+                            Box(Modifier.weight(w2).height(12.dp).clip(barShape).background(barColor))
+                            Box(Modifier.weight(w3).height(12.dp).clip(barShape).background(barColor))
+                        }
+                    }
+                }
+            }
+
+            PendingRichBlockType.MATH -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 18.dp)
+                        .shimmer(isLoading = true),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(Modifier.fillMaxWidth(0.58f).height(14.dp).clip(barShape).background(barColor))
+                    Box(Modifier.fillMaxWidth(0.36f).height(12.dp).clip(barShape).background(barColor))
+                }
+            }
+
+            PendingRichBlockType.DIAGRAM -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp)
+                        .shimmer(isLoading = true),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(Modifier.fillMaxWidth(0.42f).height(22.dp).clip(RoundedCornerShape(8.dp)).background(barColor))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(0.78f),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(Modifier.weight(1f).height(26.dp).clip(RoundedCornerShape(8.dp)).background(barColor))
+                        Box(Modifier.weight(1f).height(26.dp).clip(RoundedCornerShape(8.dp)).background(barColor))
+                    }
+                    Box(Modifier.fillMaxWidth(0.52f).height(20.dp).clip(RoundedCornerShape(8.dp)).background(barColor))
+                }
+            }
+        }
     }
 }
 
