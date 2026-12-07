@@ -435,7 +435,7 @@ private fun HighlightCodeActions(
                     tint = iconTint,
                     modifier = Modifier
                         .clip(RoundedCornerShape(4.dp))
-                        .onClick(onMermaidPreview)
+                        .onClick { onMermaidPreview() }
                         .padding(4.dp)
                         .size(iconSize)
                 )
