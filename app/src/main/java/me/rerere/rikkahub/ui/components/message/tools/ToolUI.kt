@@ -34,6 +34,7 @@ import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.utils.JsonInstantPretty
 import me.rerere.rikkahub.utils.jsonPrimitiveOrNull
 import me.rerere.ui.components.FormItem
+import kotlin.uuid.Uuid
 
 /**
  * 工具调用的渲染上下文, 预解析好工具入参与输出, 避免各渲染器重复解析
@@ -48,6 +49,8 @@ data class ToolUIContext(
     val loading: Boolean,
     /** 发起该工具调用的助手, 拿不到时为 null */
     val assistant: Assistant? = null,
+    /** 所属会话 ID，用于多会话并发时隔离实时进度与批量提案执行器 */
+    val conversationId: Uuid? = null,
 )
 
 /**

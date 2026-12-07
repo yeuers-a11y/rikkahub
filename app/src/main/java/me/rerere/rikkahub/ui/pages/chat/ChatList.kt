@@ -25,6 +25,7 @@ import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +68,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.service.ChatError
+import me.rerere.rikkahub.data.ai.tools.CodeModeLiveStateRegistry
 import me.rerere.rikkahub.ui.components.message.ChatMessage
 import me.rerere.rikkahub.ui.components.ui.ErrorCardsDisplay
 import me.rerere.rikkahub.ui.components.ui.Greeting
@@ -250,6 +252,9 @@ private fun ChatListNormal(
     val loadingState by rememberUpdatedState(loading)
     var isRecentScroll by remember { mutableStateOf(false) }
     val conversationUpdated by rememberUpdatedState(conversation)
+    val codeModeLiveState by remember(conversation.id) {
+        CodeModeLiveStateRegistry.flowFor(conversation.id)
+    }.collectAsState(initial = null)
     val density = LocalDensity.current
     val activity = LocalContext.current as? me.rerere.rikkahub.RouteActivity
 
@@ -417,15 +422,17 @@ private fun ChatListNormal(
                             onToolApproval = onToolApproval,
                             onToolAnswer = onToolAnswer,
                             lastMessage = index == lastMessageIndex,
+                            conversationId = conversation.id,
                         )
                     }
                     // 加载行放在最后一条消息的 item 里，置顶补的空白才会在它下面，而不是把它挤到输入框上面
                     if (loading && index == lastMessageIndex) {
-                        val loadingActivity = remember(node.currentMessage, compressing, processingStatus) {
+                        val loadingActivity = remember(node.currentMessage, compressing, processingStatus, codeModeLiveState) {
                             deriveChatLoadingActivity(
                                 message = node.currentMessage,
                                 compressing = compressing,
                                 processingStatus = processingStatus,
+                                codeModeLiveState = codeModeLiveState,
                             )
                         }
                         ChatLoadingIndicator(

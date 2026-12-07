@@ -82,6 +82,7 @@ import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.replaceRegexes
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
+import me.rerere.rikkahub.ui.components.message.tools.CodeModeDeliverablesSection
 import me.rerere.rikkahub.ui.components.richtext.SelectableContent
 import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkahub.ui.components.richtext.buildMarkdownPreviewHtml
@@ -102,6 +103,7 @@ import me.rerere.ui.charts.ChartSpec
 import me.rerere.ui.webview.WebViewContentCache
 import java.util.Locale
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.uuid.Uuid
 
 @Composable
 fun ChatMessage(
@@ -123,6 +125,7 @@ fun ChatMessage(
     onClearTranslation: (UIMessage) -> Unit = {},
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
+    conversationId: Uuid? = null,
 ) {
     val message = node.messages[node.selectIndex]
     if (message.isContextCheckpoint) {
@@ -193,6 +196,7 @@ fun ChatMessage(
                 annotations = message.annotations,
                 loading = loading,
                 model = model,
+                conversationId = conversationId,
                 onToolApproval = onToolApproval,
                 onToolAnswer = onToolAnswer,
                 onUserMessageClick = if (message.role == MessageRole.USER) onEdit else null,
@@ -271,6 +275,7 @@ private fun MessagePartsBlock(
     parts: List<UIMessagePart>,
     annotations: List<UIMessageAnnotation>,
     loading: Boolean,
+    conversationId: Uuid? = null,
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onUserMessageClick: (() -> Unit)? = null,
@@ -348,6 +353,7 @@ private fun MessagePartsBlock(
                                         tool = step.tool,
                                         loading = loading && !step.tool.isExecuted,
                                         assistant = assistant,
+                                        conversationId = conversationId,
                                         onToolApproval = onToolApproval,
                                         onToolAnswer = onToolAnswer,
                                     )
@@ -375,6 +381,14 @@ private fun MessagePartsBlock(
                 DeliveredWorkspaceFileCard(
                     tool = block.tool,
                     workspaceId = assistant?.workspaceId?.toString(),
+                )
+            }
+
+            is MessagePartBlock.CodeModeDeliverablesBlock -> key(block.index) {
+                CodeModeDeliverablesSection(
+                    tool = block.tool,
+                    workspaceId = assistant?.workspaceId?.toString(),
+                    conversationId = conversationId,
                 )
             }
 

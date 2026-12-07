@@ -1,0 +1,401 @@
+package me.rerere.rikkahub.data.ai.tools
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import me.rerere.ai.core.Tool
+import me.rerere.workspace.WorkspaceProcess
+import java.io.BufferedReader
+import java.io.BufferedWriter
+import java.io.IOException
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.uuid.Uuid
+
+internal data class CodeModeSessionKey(
+    val conversationId: Uuid,
+    val workspaceId: String,
+    val language: CodeModeLanguage,
+    val cwd: String,
+)
+
+/**
+ * 会话级常驻 REPL Worker 管理器：
+ *
+ * - 按 `(conversationId, workspaceId, language, cwd)` 复用常驻 Python 3 / Node.js 进程，跨轮保留变量、import 与内存数据；
+ * - 每个会话键持有专属 [Mutex]，保证同一 Worker 上的 `exec` 严格串行，防止管道串帧；
+ * - 超时、取消或进程异常退出时自动强杀并清理坏进程，下一次调用透明重建并在返回体标注 `sessionReset=true`；
+ * - 后台定时回收超过 [idleTimeoutMs]（默认 5 分钟）未活动的 Worker，对话/工作区销毁时立即释放。
+ */
+class CodeModeSessionManager(
+    private val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
+    private val reaperIntervalMs: Long = DEFAULT_REAPER_INTERVAL_MS,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private val workers = ConcurrentHashMap<CodeModeSessionKey, ManagedWorker>()
+    private val keyLocks = ConcurrentHashMap<CodeModeSessionKey, Mutex>()
+    private val pendingResetReasons = ConcurrentHashMap<CodeModeSessionKey, String>()
+    private val execCounter = AtomicLong(0L)
+
+    @Volatile
+    private var reaperJob: Job? = null
+
+    private inner class ManagedWorker(
+        val key: CodeModeSessionKey,
+        val process: WorkspaceProcess,
+        val writer: BufferedWriter,
+        val reader: BufferedReader,
+        val builtinToolNames: List<String>,
+        @Volatile var lastUsedAtMs: Long,
+    ) {
+        val writeLock = Any()
+        val closed = AtomicBoolean(false)
+        private val stderrLock = Any()
+        private val stderrBuffer = StringBuilder()
+
+        val stderrThread: Thread = Thread({
+            try {
+                BufferedReader(InputStreamReader(process.stderr, Charsets.UTF_8)).use { errReader ->
+                    val buf = CharArray(4096)
+                    while (true) {
+                        val read = errReader.read(buf)
+                        if (read < 0) break
+                        synchronized(stderrLock) {
+                            val remaining = CodeModeBridge.MAX_STDERR_CHARS - stderrBuffer.length
+                            if (remaining > 0) {
+                                stderrBuffer.append(buf, 0, minOf(read, remaining))
+                            }
+                        }
+                    }
+                }
+            } catch (_: IOException) {
+                // 进程退出或被强杀
+            }
+        }, "codemode-repl-stderr").apply {
+            isDaemon = true
+            start()
+        }
+
+        val isAlive: Boolean
+            get() = !closed.get()
+
+        fun sendLine(payload: JsonObject): Boolean {
+            synchronized(writeLock) {
+                if (closed.get()) return false
+                return try {
+                    writer.write(payload.toString())
+                    writer.newLine()
+                    writer.flush()
+                    true
+                } catch (_: IOException) {
+                    false
+                }
+            }
+        }
+
+        fun drainStderr(): String = synchronized(stderrLock) {
+            val text = stderrBuffer.toString().trim()
+            stderrBuffer.setLength(0)
+            text
+        }
+
+        fun forceClose() {
+            if (closed.compareAndSet(false, true)) {
+                runCatching { process.terminate() }
+                runCatching { process.close() }
+            }
+        }
+    }
+
+    fun startReaper(scope: CoroutineScope) {
+        if (reaperJob?.isActive == true) return
+        reaperJob = scope.launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(reaperIntervalMs)
+                evictIdleWorkers()
+            }
+        }
+    }
+
+    internal fun evictIdleWorkers(nowMs: Long = clockMs()): Int {
+        var evicted = 0
+        for ((key, worker) in workers.entries.toList()) {
+            val mutex = keyLocks[key]
+            if (mutex != null && mutex.isLocked) continue
+            if (nowMs - worker.lastUsedAtMs >= idleTimeoutMs) {
+                if (workers.remove(key, worker)) {
+                    worker.forceClose()
+                    evicted++
+                }
+            }
+        }
+        return evicted
+    }
+
+    internal fun activeWorkerCount(): Int = workers.size
+
+    fun releaseConversation(conversationId: Uuid) {
+        for ((key, worker) in workers.entries.toList()) {
+            if (key.conversationId == conversationId) {
+                if (workers.remove(key, worker)) {
+                    worker.forceClose()
+                }
+                pendingResetReasons.remove(key)
+            }
+        }
+        CodeModeApprovalCoordinator.global.cancelConversation(conversationId)
+        CodeModeLiveStateRegistry.clear(conversationId)
+        CodeModeStagedActionExecutor.releaseConversation(conversationId)
+    }
+
+    fun releaseWorkspace(workspaceId: String) {
+        for ((key, worker) in workers.entries.toList()) {
+            if (key.workspaceId == workspaceId) {
+                if (workers.remove(key, worker)) {
+                    worker.forceClose()
+                }
+                pendingResetReasons.remove(key)
+            }
+        }
+    }
+
+    fun closeAll() {
+        reaperJob?.cancel()
+        reaperJob = null
+        for ((key, worker) in workers.entries.toList()) {
+            if (workers.remove(key, worker)) {
+                worker.forceClose()
+            }
+        }
+        pendingResetReasons.clear()
+    }
+
+    internal suspend fun execute(
+        key: CodeModeSessionKey,
+        code: String,
+        timeoutMillis: Long,
+        allowedTools: Map<String, Tool>,
+        stateful: Boolean = true,
+        reset: Boolean = false,
+        maxToolCalls: Int = CodeModeBridge.MAX_TOOL_CALLS_PER_RUN,
+        workspaceDir: String? = null,
+        catalogState: SharedToolCatalogState? = null,
+        onLiveState: ((CodeModeLiveState) -> Unit)? = null,
+        onEmit: (suspend (kind: String, resolvedPath: String, caption: String?) -> CodeModeEmitOutcome)? = null,
+        requestApproval: (suspend (toolName: String, args: JsonObject) -> CodeModeApprovalDecision)? = null,
+        metrics: ToolHarnessMetrics = ToolHarnessMetrics.global,
+        startProcess: suspend (command: String, cwd: String) -> WorkspaceProcess,
+    ): CodeModeExecutionResult {
+        if (!stateful) {
+            return CodeModeBridge.execute(
+                code = code,
+                language = key.language,
+                cwd = key.cwd,
+                timeoutMillis = timeoutMillis,
+                allowedTools = allowedTools,
+                maxToolCalls = maxToolCalls,
+                workspaceDir = workspaceDir,
+                catalogState = catalogState,
+                conversationId = key.conversationId,
+                onLiveState = onLiveState,
+                onEmit = onEmit,
+                requestApproval = requestApproval,
+                metrics = metrics,
+                startProcess = startProcess,
+            )
+        }
+
+        val mutex = keyLocks.computeIfAbsent(key) { Mutex() }
+        return mutex.withLock {
+            if (reset) {
+                workers.remove(key)?.forceClose()
+                pendingResetReasons.remove(key)
+            }
+
+            val builtinToolNames = allowedTools.keys
+                .filterNot { it.startsWith("mcp__") }
+                .sorted()
+
+            var worker = workers[key]
+            var reused = false
+            var resetReason = pendingResetReasons.remove(key)
+
+            // 若已有 Worker 不可用或内置工具集合变更，先清理再拉起新进程
+            if (worker != null && (!worker.isAlive || worker.builtinToolNames != builtinToolNames)) {
+                workers.remove(key, worker)
+                worker.forceClose()
+                worker = null
+                if (resetReason == null) resetReason = "worker_restarted"
+            }
+
+            if (worker == null) {
+                worker = spawnWorker(
+                    key = key,
+                    workspaceDir = workspaceDir,
+                    builtinToolNames = builtinToolNames,
+                    startProcess = startProcess,
+                )
+                workers[key] = worker
+            } else {
+                reused = true
+            }
+
+            val execId = "e${execCounter.incrementAndGet()}"
+            val sent = withContext(Dispatchers.IO) {
+                worker.sendLine(buildJsonObject {
+                    put("type", "exec")
+                    put("execId", execId)
+                    put("code", code)
+                    put("maxStdoutChars", CodeModeBridge.MAX_STDOUT_CHARS)
+                })
+            }
+
+            // 复用进程若刚好在空闲期间断管，自动透明重建一次
+            if (!sent && reused) {
+                workers.remove(key, worker)
+                worker.forceClose()
+                resetReason = "worker_exited"
+                reused = false
+                worker = spawnWorker(
+                    key = key,
+                    workspaceDir = workspaceDir,
+                    builtinToolNames = builtinToolNames,
+                    startProcess = startProcess,
+                )
+                workers[key] = worker
+                withContext(Dispatchers.IO) {
+                    worker.sendLine(buildJsonObject {
+                        put("type", "exec")
+                        put("execId", execId)
+                        put("code", code)
+                        put("maxStdoutChars", CodeModeBridge.MAX_STDOUT_CHARS)
+                    })
+                }
+            }
+
+            val activeWorker = worker
+            var cancelled = false
+            val rawResult = try {
+                CodeModeBridge.runRpcLoop(
+                    expectedExecId = execId,
+                    language = key.language,
+                    cwd = key.cwd,
+                    workspaceDir = workspaceDir,
+                    timeoutMillis = timeoutMillis,
+                    allowedTools = allowedTools,
+                    maxToolCalls = maxToolCalls,
+                    catalogState = catalogState,
+                    conversationId = key.conversationId,
+                    onLiveState = onLiveState,
+                    onEmit = onEmit,
+                    requestApproval = requestApproval,
+                    metrics = metrics,
+                    reader = activeWorker.reader,
+                    sendLine = { activeWorker.sendLine(it) },
+                    onAbort = { activeWorker.forceClose() },
+                    snapshotStderr = {
+                        if (activeWorker.closed.get()) {
+                            runCatching { activeWorker.stderrThread.join(300L) }
+                        }
+                        activeWorker.drainStderr()
+                    },
+                )
+            } catch (e: CancellationException) {
+                cancelled = true
+                withContext(NonCancellable) {
+                    activeWorker.forceClose()
+                    workers.remove(key, activeWorker)
+                    pendingResetReasons[key] = "previous_timeout_or_cancel"
+                }
+                throw e
+            }
+
+            val workerBroken = rawResult.timedOut ||
+                activeWorker.closed.get() ||
+                (!rawResult.ok && rawResult.error?.contains("exited unexpectedly") == true)
+
+            if (workerBroken) {
+                activeWorker.forceClose()
+                workers.remove(key, activeWorker)
+                pendingResetReasons[key] = if (rawResult.timedOut || cancelled) {
+                    "previous_timeout_or_cancel"
+                } else {
+                    "worker_exited"
+                }
+            } else {
+                activeWorker.lastUsedAtMs = clockMs()
+            }
+
+            val finalResult = rawResult.copy(
+                sessionReset = reset || resetReason != null,
+                resetReason = when {
+                    reset -> "explicit_reset"
+                    resetReason != null -> resetReason
+                    else -> null
+                },
+                reusedSession = reused,
+            )
+            metrics.recordCodeExecution(
+                ok = finalResult.ok,
+                timedOut = finalResult.timedOut,
+                reusedPersistentWorker = reused,
+                internalToolCallCount = finalResult.toolCalls.size,
+            )
+            finalResult
+        }
+    }
+
+    private suspend fun spawnWorker(
+        key: CodeModeSessionKey,
+        workspaceDir: String?,
+        builtinToolNames: List<String>,
+        startProcess: suspend (command: String, cwd: String) -> WorkspaceProcess,
+    ): ManagedWorker {
+        val launchCommand = CodeModeBridge.buildLaunchCommand(key.language, workspaceDir = workspaceDir)
+        val process = startProcess(launchCommand, key.cwd)
+        val writer = BufferedWriter(OutputStreamWriter(process.stdin, Charsets.UTF_8))
+        val reader = BufferedReader(InputStreamReader(process.stdout, Charsets.UTF_8))
+        val worker = ManagedWorker(
+            key = key,
+            process = process,
+            writer = writer,
+            reader = reader,
+            builtinToolNames = builtinToolNames,
+            lastUsedAtMs = clockMs(),
+        )
+        withContext(Dispatchers.IO) {
+            worker.sendLine(buildJsonObject {
+                put("type", "init")
+                put("persistent", true)
+                put("maxStdoutChars", CodeModeBridge.MAX_STDOUT_CHARS)
+                if (builtinToolNames.isNotEmpty()) {
+                    put("builtinTools", buildJsonArray {
+                        builtinToolNames.forEach { add(JsonPrimitive(it)) }
+                    })
+                }
+            })
+        }
+        return worker
+    }
+
+    companion object {
+        const val DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000L
+        const val DEFAULT_REAPER_INTERVAL_MS = 60 * 1000L
+    }
+}

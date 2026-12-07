@@ -1,19 +1,22 @@
 package me.rerere.rikkahub.data.ai.tools
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -26,6 +29,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.ToolExecutionException
@@ -38,9 +42,13 @@ import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.util.Collections
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.TimeSource
+import kotlin.uuid.Uuid
 
 internal enum class CodeModeLanguage(val id: String) {
     PYTHON("python"),
@@ -63,6 +71,20 @@ internal data class CodeModeToolTrace(
     val error: String? = null,
 )
 
+internal data class EmittedWorkspaceArtifact(
+    val kind: String,
+    val path: String,
+    val fileName: String,
+    val caption: String? = null,
+)
+
+internal data class CodeModeEmitOutcome(
+    val part: UIMessagePart,
+    val fileName: String,
+    val mimeType: String? = null,
+    val sizeBytes: Long? = null,
+)
+
 internal data class CodeModeExecutionResult(
     val ok: Boolean,
     val language: CodeModeLanguage,
@@ -73,16 +95,30 @@ internal data class CodeModeExecutionResult(
     val timedOut: Boolean = false,
     val toolCalls: List<CodeModeToolTrace> = emptyList(),
     val extraParts: List<UIMessagePart> = emptyList(),
+    val stagedActions: List<StagedToolAction> = emptyList(),
+    val emittedFiles: List<EmittedWorkspaceArtifact> = emptyList(),
+    val sessionReset: Boolean = false,
+    val resetReason: String? = null,
+    val reusedSession: Boolean = false,
+    val variables: JsonObject? = null,
 ) {
     fun toMessageParts(): List<UIMessagePart> {
         val payload = buildJsonObject {
             put("ok", ok)
             put("language", language.id)
             if (timedOut) put("timedOut", true)
+            if (reusedSession) put("reusedSession", true)
+            if (sessionReset) {
+                put("sessionReset", true)
+                resetReason?.let { put("resetReason", it) }
+            }
             if (stdout.isNotEmpty()) put("stdout", stdout)
             if (stderr.isNotEmpty()) put("stderr", stderr)
             if (result !is JsonNull) put("result", result)
             error?.takeIf { it.isNotBlank() }?.let { put("error", it) }
+            if (variables != null && variables.isNotEmpty()) {
+                put("variables", variables)
+            }
             if (toolCalls.isNotEmpty()) {
                 put("toolCalls", buildJsonArray {
                     toolCalls.forEach { trace ->
@@ -95,32 +131,190 @@ internal data class CodeModeExecutionResult(
                     }
                 })
             }
+            if (emittedFiles.isNotEmpty()) {
+                put("emittedFiles", buildJsonArray {
+                    emittedFiles.forEach { item ->
+                        add(buildJsonObject {
+                            put("kind", item.kind)
+                            put("path", item.path)
+                            put("fileName", item.fileName)
+                            item.caption?.takeIf { it.isNotBlank() }?.let { put("caption", it) }
+                        })
+                    }
+                })
+            }
+            if (stagedActions.isNotEmpty()) {
+                put("stagedActions", buildJsonArray {
+                    stagedActions.forEach { action ->
+                        add(buildJsonObject {
+                            put("index", action.index)
+                            put("name", action.name)
+                            put("arguments", action.arguments)
+                            if (action.summary.isNotBlank()) put("summary", action.summary)
+                            if (action.requiresApproval) put("requiresApproval", true)
+                        })
+                    }
+                })
+            }
         }
         return listOf(UIMessagePart.Text(payload.toString())) + extraParts
     }
 }
 
 /**
- * 工作区代码模式桥接器：
+ * 可暂停执行预算计时器：等待用户审批时调用 [pause] 冻结剩余时间，审批完成后 [resume] 继续计时，
+ * 避免用户阅读审批卡片期间误触发脚本超时。支持并发重入（引用计数）。
+ */
+internal class PausableDeadline(
+    private val budgetMillis: Long,
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+) {
+    private val lock = Any()
+    private var activeElapsedMs: Long = 0L
+    private var activeSinceMs: Long? = nowMs()
+    private var pauseDepth: Int = 0
+    private var resumeSignal = CompletableDeferred<Unit>()
+
+    fun pause() {
+        synchronized(lock) {
+            if (pauseDepth == 0) {
+                activeSinceMs?.let { started ->
+                    activeElapsedMs += (nowMs() - started).coerceAtLeast(0L)
+                }
+                activeSinceMs = null
+                if (resumeSignal.isCompleted) {
+                    resumeSignal = CompletableDeferred()
+                }
+            }
+            pauseDepth++
+        }
+    }
+
+    fun resume() {
+        val toComplete = synchronized(lock) {
+            if (pauseDepth <= 0) return
+            pauseDepth--
+            if (pauseDepth == 0) {
+                activeSinceMs = nowMs()
+                resumeSignal
+            } else {
+                null
+            }
+        }
+        toComplete?.complete(Unit)
+    }
+
+    fun remainingMillis(): Long = synchronized(lock) {
+        val running = activeSinceMs?.let { (nowMs() - it).coerceAtLeast(0L) } ?: 0L
+        (budgetMillis - (activeElapsedMs + running)).coerceAtLeast(0L)
+    }
+
+    fun isPaused(): Boolean = synchronized(lock) { pauseDepth > 0 }
+
+    suspend fun awaitExpiration() {
+        while (true) {
+            val (paused, signal, remaining) = synchronized(lock) {
+                val running = activeSinceMs?.let { (nowMs() - it).coerceAtLeast(0L) } ?: 0L
+                val rem = (budgetMillis - (activeElapsedMs + running)).coerceAtLeast(0L)
+                Triple(pauseDepth > 0, resumeSignal, rem)
+            }
+            if (paused) {
+                signal.await()
+            } else {
+                if (remaining <= 0L) return
+                delay(remaining)
+            }
+        }
+    }
+}
+
+/**
+ * 校验并规范化代码模式 `show_image` / `emit_file` 请求的路径，拦截 `..` 路径穿越逃出 `workspaceDir`。
+ */
+internal fun resolveAndValidateWorkspaceEmitPath(
+    rawPath: String,
+    workspaceDir: String,
+    cwd: String,
+): Result<String> {
+    val trimmed = rawPath.replace('\\', '/').trim()
+    if (trimmed.isEmpty()) return Result.failure(IllegalArgumentException("path is required"))
+    if ('\u0000' in trimmed) return Result.failure(IllegalArgumentException("path contains invalid NUL character"))
+
+    val normalizedRoot = normalizePosixPath(workspaceDir.replace('\\', '/').trim())
+    if (normalizedRoot.isEmpty() || !normalizedRoot.startsWith("/")) {
+        return Result.failure(IllegalArgumentException("workspace directory is unavailable"))
+    }
+
+    val combined = if (trimmed.startsWith("/")) {
+        trimmed
+    } else {
+        val cleanCwd = cwd.replace('\\', '/').trim().trim('/')
+        val base = if (cleanCwd.isEmpty()) normalizedRoot else "$normalizedRoot/$cleanCwd"
+        "$base/$trimmed"
+    }
+    val resolved = normalizePosixPath(combined)
+
+    val withinWorkspace = if (normalizedRoot == "/") {
+        resolved.startsWith("/") && resolved != "/"
+    } else {
+        resolved.startsWith("$normalizedRoot/")
+    }
+    if (!withinWorkspace) {
+        return Result.failure(
+            SecurityException("Path '$rawPath' escapes workspace directory '$normalizedRoot' and is blocked.")
+        )
+    }
+    return Result.success(resolved)
+}
+
+private fun normalizePosixPath(path: String): String {
+    val segments = ArrayDeque<String>()
+    for (part in path.split('/')) {
+        when {
+            part.isEmpty() || part == "." -> Unit
+            part == ".." -> if (segments.isNotEmpty()) segments.removeLast()
+            else -> segments.addLast(part)
+        }
+    }
+    return "/" + segments.joinToString("/")
+}
+
+internal val ALLOWED_EMIT_IMAGE_EXTENSIONS: Set<String> = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
+internal const val MAX_EMIT_IMAGE_BYTES: Long = 10L * 1024 * 1024
+internal const val MAX_EMIT_FILE_BYTES: Long = 50L * 1024 * 1024
+
+/**
+ * 工作区代码模式桥接器（RPC v2）：
  *
  * 在工作区（本地 PRoot 或远程 SSH）中通过独立文件描述符 fd 3/4 启动 Python 3 / Node.js 引导脚本，
  * 以单行 JSON-RPC 帧双向桥接脚本与 App 端工具（MCP + 非交互内置工具）。
  *
- * - fd 1 重定向到临时文件并在引导脚本打开后立即 unlink，既隔离用户/子进程标准输出，又在 SIGKILL 时无残留；
- * - fd 0 重定向到 `/dev/null`，防止用户代码误读 RPC 响应；
- * - 每帧带有唯一魔数前缀，彻底免疫远程 SSH 登录 shell（`.bashrc`/MOTD）的杂音输出；
- * - 取消或超时会立即通过守护协程终止进程、关闭流并取消所有在途工具调用协程，保证 `timeout` 为硬上界。
+ * RPC v2 新增能力：
+ * - `inspect`：代码内只读自省（`search_tools` / `describe_tool` / `.schema()`），不计入 `maxToolCalls` 配额；
+ * - `progress`：脚本实时进度推送，150ms 节流驱动聊天卡片与加载指示器；
+ * - `emit`：`show_image` / `emit_file` 原生富媒体与文件直出，严格限制在 `workspaceDir` 内；
+ * - `stage`：`stage_action` 批量写操作提案，立即校验参数、零阻塞；
+ * - `PausableDeadline` + 挂起式实时审批：脚本内遇到 `needsApproval` 工具时冻结超时并等待用户决定；
+ * - 单次调用超时与只读重试：仅对明确 `READ_ONLY` 且免审批的工具在超时/网络错误时退避重试；
+ * - 常驻 REPL Worker 协议（`persistent=true` + `exec` 帧）：由 [CodeModeSessionManager] 复用进程。
  */
 internal object CodeModeBridge {
-    private const val RPC_FRAME_PREFIX = "__RIKKAHUB_RPC__:"
-    private const val MAX_TOOL_CALLS_PER_RUN = 50
+    internal const val RPC_FRAME_PREFIX = "__RIKKAHUB_RPC__:"
+    internal const val MAX_TOOL_CALLS_PER_RUN = 50
+    internal const val MAX_STDOUT_CHARS = 64 * 1024
+    internal const val MAX_STDERR_CHARS = 16 * 1024
     private const val MAX_SINGLE_TOOL_TEXT_CHARS = 512 * 1024
     private const val MAX_RPC_ERROR_MESSAGE_CHARS = 16 * 1024
     private const val MAX_RPC_ERROR_DATA_CHARS = 64 * 1024
-    private const val MAX_STDERR_CHARS = 16 * 1024
-    private const val MAX_STDOUT_CHARS = 64 * 1024
+    private const val DEFAULT_SINGLE_CALL_TIMEOUT_MS = 30_000L
+    private const val MIN_SINGLE_CALL_TIMEOUT_MS = 1_000L
+    private const val MAX_READ_ONLY_RETRIES = 2
+    private val RETRY_BACKOFF_MS = longArrayOf(300L, 900L)
+    private const val LIVE_STATE_THROTTLE_MS = 150L
     private const val POST_DONE_EXIT_GRACE_MS = 500L
     private const val STDERR_DRAIN_GRACE_MS = 300L
+
+    private val RETRYABLE_ERROR_CODES = setOf("timeout", "network_error", "transport_error")
 
     suspend fun execute(
         code: String,
@@ -130,6 +324,12 @@ internal object CodeModeBridge {
         allowedTools: Map<String, Tool>,
         maxToolCalls: Int = MAX_TOOL_CALLS_PER_RUN,
         workspaceDir: String? = null,
+        catalogState: SharedToolCatalogState? = null,
+        conversationId: Uuid? = null,
+        onLiveState: ((CodeModeLiveState) -> Unit)? = null,
+        onEmit: (suspend (kind: String, resolvedPath: String, caption: String?) -> CodeModeEmitOutcome)? = null,
+        requestApproval: (suspend (toolName: String, args: JsonObject) -> CodeModeApprovalDecision)? = null,
+        metrics: ToolHarnessMetrics = ToolHarnessMetrics.global,
         startProcess: suspend (command: String, cwd: String) -> WorkspaceProcess,
     ): CodeModeExecutionResult {
         val launchCommand = buildLaunchCommand(language, workspaceDir = workspaceDir)
@@ -147,16 +347,11 @@ internal object CodeModeBridge {
         }
 
         val writeLock = Any()
-        val toolCallCount = AtomicInteger(0)
-        val traces = Collections.synchronizedList(mutableListOf<CodeModeToolTrace>())
-        val extraParts = Collections.synchronizedList(mutableListOf<UIMessagePart>())
         val stderrBuffer = StringBuilder()
         val stderrLock = Any()
-        val rawStdoutFallback = StringBuilder()
 
         fun snapshotStderr(): String = synchronized(stderrLock) { stderrBuffer.toString().trim() }
 
-        // 独立守护线程采集 stderr，进程关闭后自然退出；收到 done 后若后台子进程仍占着 stderr 也不阻塞
         val stderrThread = Thread({
             try {
                 BufferedReader(InputStreamReader(process.stderr, Charsets.UTF_8)).use { reader ->
@@ -181,174 +376,73 @@ internal object CodeModeBridge {
         }
 
         try {
-            var doneFrame: JsonObject? = null
-            var exitCode: Int? = null
-
-            val completedWithinTimeout = withTimeoutOrNull(timeoutMillis) {
-                coroutineScope {
-                    // 取消或超时瞬间 awaitCancellation 立即抛出，finally 内立刻强杀进程并关闭管道，
-                    // 打断阻塞在 Dispatchers.IO 的 readLine()；同时 coroutineScope 立即取消所有在途 handleToolCall。
-                    val cancelKiller = launch {
-                        try {
-                            awaitCancellation()
-                        } finally {
-                            forceClose()
-                        }
+            val writer = BufferedWriter(OutputStreamWriter(process.stdin, Charsets.UTF_8))
+            val reader = BufferedReader(InputStreamReader(process.stdout, Charsets.UTF_8))
+            fun sendLine(payload: JsonObject) {
+                synchronized(writeLock) {
+                    if (closed.get()) return
+                    try {
+                        writer.write(payload.toString())
+                        writer.newLine()
+                        writer.flush()
+                    } catch (_: IOException) {
+                        // 子进程已退出或管道关闭
                     }
+                }
+            }
 
-                    val writer = BufferedWriter(OutputStreamWriter(process.stdin, Charsets.UTF_8))
-                    fun sendLine(payload: JsonObject) {
-                        synchronized(writeLock) {
-                            if (closed.get()) return
-                            try {
-                                writer.write(payload.toString())
-                                writer.newLine()
-                                writer.flush()
-                            } catch (_: IOException) {
-                                // 子进程已退出或管道关闭
-                            }
-                        }
-                    }
-
-                    // 通过首帧发送脚本正文，避免命令行长度限制与 shell 转义问题
-                    withContext(Dispatchers.IO) {
-                        sendLine(buildJsonObject {
-                            put("type", "init")
-                            put("code", code)
-                            put("maxStdoutChars", MAX_STDOUT_CHARS)
-                            if (builtinToolNames.isNotEmpty()) {
-                                put("builtinTools", buildJsonArray {
-                                    builtinToolNames.forEach { add(JsonPrimitive(it)) }
-                                })
-                            }
+            // 通过首帧发送脚本正文，避免命令行长度限制与 shell 转义问题
+            withContext(Dispatchers.IO) {
+                sendLine(buildJsonObject {
+                    put("type", "init")
+                    put("persistent", false)
+                    put("code", code)
+                    put("maxStdoutChars", MAX_STDOUT_CHARS)
+                    if (builtinToolNames.isNotEmpty()) {
+                        put("builtinTools", buildJsonArray {
+                            builtinToolNames.forEach { add(JsonPrimitive(it)) }
                         })
                     }
+                })
+            }
 
-                    // 子作用域派发并发工具调用：父协程取消/超时或收到 done 帧时立即取消所有在途调用，不遗留孤儿协程
-                    val rpcDispatchScope = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext.job))
-                    try {
-                        withContext(Dispatchers.IO) {
-                            val reader = BufferedReader(InputStreamReader(process.stdout, Charsets.UTF_8))
-                            try {
-                                while (isActive) {
-                                    val line = reader.readLine() ?: break
-                                    if (!line.startsWith(RPC_FRAME_PREFIX)) {
-                                        if (rawStdoutFallback.length < MAX_STDOUT_CHARS) {
-                                            if (rawStdoutFallback.isNotEmpty()) rawStdoutFallback.append('\n')
-                                            rawStdoutFallback.append(
-                                                line.take(MAX_STDOUT_CHARS - rawStdoutFallback.length)
-                                            )
-                                        }
-                                        continue
-                                    }
-                                    val frame = runCatching {
-                                        JsonInstant.parseToJsonElement(line.removePrefix(RPC_FRAME_PREFIX)).jsonObject
-                                    }.getOrNull() ?: continue
-
-                                    when (frame["type"]?.jsonPrimitive?.contentOrNull) {
-                                        "done" -> {
-                                            doneFrame = frame
-                                            break
-                                        }
-                                        "call" -> {
-                                            val reqId = frame["id"]?.jsonPrimitive?.intOrNull ?: continue
-                                            val toolName = frame["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                                            val rawArgs = frame["args"] as? JsonObject ?: JsonObject(emptyMap())
-                                            rpcDispatchScope.launch {
-                                                val response = handleToolCall(
-                                                    reqId = reqId,
-                                                    toolName = toolName,
-                                                    args = rawArgs,
-                                                    allowedTools = allowedTools,
-                                                    toolCallCount = toolCallCount,
-                                                    maxToolCalls = maxToolCalls,
-                                                    traces = traces,
-                                                    extraParts = extraParts,
-                                                )
-                                                withContext(Dispatchers.IO) {
-                                                    sendLine(response)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } catch (_: IOException) {
-                                // 超时或取消强杀进程后会打断 readLine
-                            }
-                        }
-                    } finally {
-                        rpcDispatchScope.cancel()
-                    }
-
-                    // 主脚本已结束，给进程极短宽限期自然退出，随后释放进程（包括可能持有 stderr 的后台子进程）
-                    exitCode = withContext(Dispatchers.IO) {
+            val turnResult = runRpcLoop(
+                expectedExecId = null,
+                language = language,
+                cwd = cwd,
+                workspaceDir = workspaceDir,
+                timeoutMillis = timeoutMillis,
+                allowedTools = allowedTools,
+                maxToolCalls = maxToolCalls,
+                catalogState = catalogState,
+                conversationId = conversationId,
+                onLiveState = onLiveState,
+                onEmit = onEmit,
+                requestApproval = requestApproval,
+                metrics = metrics,
+                reader = reader,
+                sendLine = ::sendLine,
+                onAbort = ::forceClose,
+                snapshotStderr = {
+                    runCatching { stderrThread.join(STDERR_DRAIN_GRACE_MS) }
+                    snapshotStderr()
+                },
+                awaitExitCode = {
+                    val exit = withContext(Dispatchers.IO) {
                         runCatching { process.waitFor(POST_DONE_EXIT_GRACE_MS) }.getOrNull()
                     }
                     forceClose()
-                    cancelKiller.cancel()
-                }
-                true
-            } != null
-
-            // 等待 stderr 采集线程短暂收敛；不无限等待，防止孤儿进程占管道导致挂起
-            withContext(Dispatchers.IO) {
-                runCatching { stderrThread.join(STDERR_DRAIN_GRACE_MS) }
-            }
-            val stderrText = snapshotStderr()
-
-            if (!completedWithinTimeout) {
-                return CodeModeExecutionResult(
-                    ok = false,
-                    language = language,
-                    stdout = rawStdoutFallback.toString().trim(),
-                    stderr = stderrText,
-                    result = JsonNull,
-                    error = "Code execution timed out after ${timeoutMillis / 1000}s",
-                    timedOut = true,
-                    toolCalls = traces.toList(),
-                    extraParts = extraParts.toList(),
-                )
-            }
-
-            val done = doneFrame
-            if (done != null) {
-                val ok = done["ok"]?.jsonPrimitive?.booleanOrNull ?: false
-                val stdoutText = done["stdout"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                val resultElem = done["result"] ?: JsonNull
-                val errorMsg = done["error"]?.jsonPrimitive?.contentOrNull
-                return CodeModeExecutionResult(
-                    ok = ok,
-                    language = language,
-                    stdout = stdoutText,
-                    stderr = stderrText,
-                    result = resultElem,
-                    error = errorMsg,
-                    toolCalls = traces.toList(),
-                    extraParts = extraParts.toList(),
-                )
-            }
-
-            // 进程未发回 done 帧就退出（如 python3/node 未安装、语法初始化崩溃等）
-            val fallbackError = buildString {
-                if (stderrText.isNotBlank()) {
-                    append(stderrText)
-                } else {
-                    append("Process exited unexpectedly without returning a result")
-                }
-                if (exitCode != null && exitCode != 0) {
-                    append(" (exitCode=$exitCode)")
-                }
-            }
-            return CodeModeExecutionResult(
-                ok = false,
-                language = language,
-                stdout = rawStdoutFallback.toString().trim(),
-                stderr = stderrText,
-                result = JsonNull,
-                error = fallbackError,
-                toolCalls = traces.toList(),
-                extraParts = extraParts.toList(),
+                    exit
+                },
             )
+
+            metrics.recordCodeExecution(
+                ok = turnResult.ok,
+                timedOut = turnResult.timedOut,
+                reusedPersistentWorker = false,
+                internalToolCallCount = turnResult.toolCalls.size,
+            )
+            return turnResult
         } finally {
             withContext(NonCancellable) {
                 forceClose()
@@ -356,15 +450,540 @@ internal object CodeModeBridge {
         }
     }
 
+    /**
+     * 在已建立的持久化 Worker 流上执行单轮 `exec`（由 [CodeModeSessionManager] 调用）。
+     */
+    internal suspend fun runRpcLoop(
+        expectedExecId: String?,
+        language: CodeModeLanguage,
+        cwd: String,
+        workspaceDir: String?,
+        timeoutMillis: Long,
+        allowedTools: Map<String, Tool>,
+        maxToolCalls: Int,
+        catalogState: SharedToolCatalogState?,
+        conversationId: Uuid?,
+        onLiveState: ((CodeModeLiveState) -> Unit)?,
+        onEmit: (suspend (kind: String, resolvedPath: String, caption: String?) -> CodeModeEmitOutcome)?,
+        requestApproval: (suspend (toolName: String, args: JsonObject) -> CodeModeApprovalDecision)?,
+        metrics: ToolHarnessMetrics,
+        reader: BufferedReader,
+        sendLine: (JsonObject) -> Unit,
+        onAbort: () -> Unit,
+        snapshotStderr: suspend () -> String,
+        awaitExitCode: (suspend () -> Int?)? = null,
+    ): CodeModeExecutionResult {
+        val deadline = PausableDeadline(timeoutMillis)
+        val timedOutFlag = AtomicBoolean(false)
+        val toolCallCount = AtomicInteger(0)
+        val traces = Collections.synchronizedList(mutableListOf<CodeModeToolTrace>())
+        val extraParts = Collections.synchronizedList(mutableListOf<UIMessagePart>())
+        val stagedActions = Collections.synchronizedList(mutableListOf<StagedToolAction>())
+        val emittedFiles = Collections.synchronizedList(mutableListOf<EmittedWorkspaceArtifact>())
+        val scriptApprovedTools = ConcurrentHashMap.newKeySet<String>()
+        val rawStdoutFallback = StringBuilder()
+
+        // 实时状态推送（150ms 节流合并，重要事件立即推送）
+        val liveLock = Any()
+        var currentTool: String? = null
+        var currentToolStartedAtMs: Long? = null
+        var progressMessage: String? = null
+        var progressCurrent: Int? = null
+        var progressTotal: Int? = null
+        var awaitingApprovalTool: String? = null
+        val lastLiveEmitMs = AtomicLong(0L)
+        val liveConvId = conversationId ?: Uuid.NIL
+
+        fun emitLiveState(force: Boolean = false) {
+            if (onLiveState == null) return
+            val now = System.currentTimeMillis()
+            if (!force && now - lastLiveEmitMs.get() < LIVE_STATE_THROTTLE_MS) return
+            lastLiveEmitMs.set(now)
+            val snapshot = synchronized(liveLock) {
+                CodeModeLiveState(
+                    conversationId = liveConvId,
+                    currentTool = currentTool,
+                    currentToolStartedAtMs = currentToolStartedAtMs,
+                    progressMessage = progressMessage,
+                    progressCurrent = progressCurrent,
+                    progressTotal = progressTotal,
+                    completedCalls = traces.toList(),
+                    stagedCount = stagedActions.size,
+                    awaitingApprovalTool = awaitingApprovalTool,
+                )
+            }
+            onLiveState(snapshot)
+        }
+
+        val effectiveCatalog by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+            catalogState ?: createSharedToolCatalogState(
+                catalog = allowedTools.values.map { tool ->
+                    val (server, shortName) = parseMcpToolParts(tool.name)
+                    CatalogToolEntry(
+                        tool = tool,
+                        server = server,
+                        shortName = shortName,
+                        deferred = false,
+                    )
+                }
+            )
+        }
+
+        var doneFrame: JsonObject? = null
+        var exitCode: Int? = null
+
+        coroutineScope {
+            // 取消瞬间立刻中止进程打断阻塞 readLine
+            val cancelKiller = launch {
+                try {
+                    awaitCancellation()
+                } finally {
+                    if (currentCoroutineContext().job.isCancelled && doneFrame == null) {
+                        onAbort()
+                    }
+                }
+            }
+
+            // 可暂停超时守护协程：等待用户审批时冻结预算，耗尽后强杀进程
+            val timeoutWatcher = launch {
+                deadline.awaitExpiration()
+                timedOutFlag.set(true)
+                onAbort()
+            }
+
+            val rpcDispatchScope = CoroutineScope(coroutineContext + SupervisorJob(coroutineContext.job))
+            try {
+                withContext(Dispatchers.IO) {
+                    try {
+                        while (isActive && !timedOutFlag.get()) {
+                            val line = reader.readLine() ?: break
+                            if (!line.startsWith(RPC_FRAME_PREFIX)) {
+                                if (rawStdoutFallback.length < MAX_STDOUT_CHARS) {
+                                    if (rawStdoutFallback.isNotEmpty()) rawStdoutFallback.append('\n')
+                                    rawStdoutFallback.append(
+                                        line.take(MAX_STDOUT_CHARS - rawStdoutFallback.length)
+                                    )
+                                }
+                                continue
+                            }
+                            val frame = runCatching {
+                                JsonInstant.parseToJsonElement(line.removePrefix(RPC_FRAME_PREFIX)).jsonObject
+                            }.getOrNull() ?: continue
+
+                            when (frame["type"]?.jsonPrimitive?.contentOrNull) {
+                                "done" -> {
+                                    val frameExecId = frame["execId"]?.jsonPrimitive?.contentOrNull
+                                    if (expectedExecId == null || frameExecId == null || frameExecId == expectedExecId) {
+                                        doneFrame = frame
+                                        break
+                                    }
+                                }
+
+                                "progress" -> {
+                                    val msg = frame["message"]?.jsonPrimitive?.contentOrNull?.trim()
+                                    val cur = frame["current"]?.jsonPrimitive?.intOrNull
+                                    val tot = frame["total"]?.jsonPrimitive?.intOrNull
+                                    synchronized(liveLock) {
+                                        progressMessage = msg?.takeIf { it.isNotEmpty() }
+                                        progressCurrent = cur
+                                        progressTotal = tot
+                                    }
+                                    emitLiveState(force = true)
+                                }
+
+                                "inspect" -> {
+                                    val reqId = frame["id"]?.jsonPrimitive?.intOrNull ?: continue
+                                    rpcDispatchScope.launch {
+                                        val response = handleInspect(
+                                            reqId = reqId,
+                                            frame = frame,
+                                            catalogState = effectiveCatalog,
+                                        )
+                                        withContext(Dispatchers.IO) { sendLine(response) }
+                                    }
+                                }
+
+                                "emit" -> {
+                                    val reqId = frame["id"]?.jsonPrimitive?.intOrNull ?: continue
+                                    rpcDispatchScope.launch {
+                                        val response = handleEmit(
+                                            reqId = reqId,
+                                            frame = frame,
+                                            workspaceDir = workspaceDir,
+                                            cwd = cwd,
+                                            onEmit = onEmit,
+                                            extraParts = extraParts,
+                                            emittedFiles = emittedFiles,
+                                        )
+                                        withContext(Dispatchers.IO) { sendLine(response) }
+                                    }
+                                }
+
+                                "stage" -> {
+                                    val reqId = frame["id"]?.jsonPrimitive?.intOrNull ?: continue
+                                    rpcDispatchScope.launch {
+                                        val response = handleStage(
+                                            reqId = reqId,
+                                            frame = frame,
+                                            allowedTools = allowedTools,
+                                            stagedActions = stagedActions,
+                                        )
+                                        emitLiveState(force = false)
+                                        withContext(Dispatchers.IO) { sendLine(response) }
+                                    }
+                                }
+
+                                "call" -> {
+                                    val reqId = frame["id"]?.jsonPrimitive?.intOrNull ?: continue
+                                    val toolName = frame["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                                    val rawArgs = frame["args"] as? JsonObject ?: JsonObject(emptyMap())
+                                    val reqTimeoutMs = frame["timeoutMs"]?.jsonPrimitive?.longOrNull
+                                    val reqRetries = (frame["retries"]?.jsonPrimitive?.intOrNull ?: 0)
+                                        .coerceIn(0, MAX_READ_ONLY_RETRIES)
+
+                                    rpcDispatchScope.launch {
+                                        synchronized(liveLock) {
+                                            currentTool = toolName
+                                            currentToolStartedAtMs = System.currentTimeMillis()
+                                        }
+                                        emitLiveState(force = false)
+
+                                        val response = handleToolCall(
+                                            reqId = reqId,
+                                            toolName = toolName,
+                                            args = rawArgs,
+                                            requestedTimeoutMs = reqTimeoutMs,
+                                            requestedRetries = reqRetries,
+                                            deadline = deadline,
+                                            allowedTools = allowedTools,
+                                            catalogState = catalogState,
+                                            toolCallCount = toolCallCount,
+                                            maxToolCalls = maxToolCalls,
+                                            traces = traces,
+                                            extraParts = extraParts,
+                                            scriptApprovedTools = scriptApprovedTools,
+                                            requestApproval = if (requestApproval != null) {
+                                                { targetName, targetArgs ->
+                                                    synchronized(liveLock) { awaitingApprovalTool = targetName }
+                                                    emitLiveState(force = true)
+                                                    try {
+                                                        requestApproval(targetName, targetArgs)
+                                                    } finally {
+                                                        synchronized(liveLock) { awaitingApprovalTool = null }
+                                                        emitLiveState(force = true)
+                                                    }
+                                                }
+                                            } else {
+                                                null
+                                            },
+                                            metrics = metrics,
+                                        )
+
+                                        synchronized(liveLock) {
+                                            if (currentTool == toolName) {
+                                                currentTool = null
+                                                currentToolStartedAtMs = null
+                                            }
+                                        }
+                                        emitLiveState(force = false)
+
+                                        withContext(Dispatchers.IO) { sendLine(response) }
+                                    }
+                                }
+                            }
+                        }
+                    } catch (_: IOException) {
+                        // 超时或取消强杀进程后会打断 readLine
+                    }
+                }
+            } finally {
+                rpcDispatchScope.cancel()
+                timeoutWatcher.cancel()
+                cancelKiller.cancel()
+            }
+
+            if (awaitExitCode != null) {
+                exitCode = awaitExitCode()
+            }
+        }
+
+        val stderrText = withContext(Dispatchers.IO) { snapshotStderr() }
+
+        if (timedOutFlag.get()) {
+            return CodeModeExecutionResult(
+                ok = false,
+                language = language,
+                stdout = rawStdoutFallback.toString().trim(),
+                stderr = stderrText,
+                result = JsonNull,
+                error = "Code execution timed out after ${timeoutMillis / 1000}s",
+                timedOut = true,
+                toolCalls = traces.toList(),
+                extraParts = extraParts.toList(),
+                stagedActions = stagedActions.toList(),
+                emittedFiles = emittedFiles.toList(),
+            )
+        }
+
+        val done = doneFrame
+        if (done != null) {
+            val ok = done["ok"]?.jsonPrimitive?.booleanOrNull ?: false
+            val stdoutText = done["stdout"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val resultElem = done["result"] ?: JsonNull
+            val errorMsg = done["error"]?.jsonPrimitive?.contentOrNull
+            val varsObj = done["variables"] as? JsonObject
+            return CodeModeExecutionResult(
+                ok = ok,
+                language = language,
+                stdout = stdoutText,
+                stderr = stderrText,
+                result = resultElem,
+                error = errorMsg,
+                toolCalls = traces.toList(),
+                extraParts = extraParts.toList(),
+                stagedActions = stagedActions.toList(),
+                emittedFiles = emittedFiles.toList(),
+                variables = varsObj,
+            )
+        }
+
+        val fallbackError = buildString {
+            if (stderrText.isNotBlank()) {
+                append(stderrText)
+            } else {
+                append("Process exited unexpectedly without returning a result")
+            }
+            if (exitCode != null && exitCode != 0) {
+                append(" (exitCode=$exitCode)")
+            }
+        }
+        return CodeModeExecutionResult(
+            ok = false,
+            language = language,
+            stdout = rawStdoutFallback.toString().trim(),
+            stderr = stderrText,
+            result = JsonNull,
+            error = fallbackError,
+            toolCalls = traces.toList(),
+            extraParts = extraParts.toList(),
+            stagedActions = stagedActions.toList(),
+            emittedFiles = emittedFiles.toList(),
+        )
+    }
+
+    private fun handleInspect(
+        reqId: Int,
+        frame: JsonObject,
+        catalogState: SharedToolCatalogState,
+    ): JsonObject {
+        val op = frame["op"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.ROOT) ?: "search"
+        val query = frame["query"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val names = parseStringArray(frame["names"])
+        val servers = parseStringArray(frame["servers"])
+        val readOnly = frame["readOnly"]?.jsonPrimitive?.booleanOrNull
+            ?: frame["read_only"]?.jsonPrimitive?.booleanOrNull
+            ?: false
+        val includeDependencies = frame["includeDependencies"]?.jsonPrimitive?.booleanOrNull
+            ?: frame["include_dependencies"]?.jsonPrimitive?.booleanOrNull
+            ?: (op == "describe" || names.isNotEmpty())
+        val defaultDetail = if (op == "describe" || names.isNotEmpty()) SearchDetailMode.COMPACT else SearchDetailMode.COMPACT
+        val detail = frame["detail"]?.jsonPrimitive?.contentOrNull?.let {
+            SearchDetailMode.parse(it, hasExplicitNames = op == "describe" || names.isNotEmpty())
+        } ?: defaultDetail
+        val limit = (frame["limit"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(1, 50)
+
+        val result = searchCatalog(
+            indexedCatalog = catalogState.indexedCatalog,
+            query = if (op == "describe") "" else query,
+            names = names,
+            limit = limit,
+            servers = servers,
+            readOnly = readOnly,
+            liveMetadata = catalogState.liveMetadata,
+            includeDependencies = includeDependencies,
+            extraSynonyms = catalogState.synonymMap,
+        )
+        val payload = formatSearchCatalogPayload(
+            searchResult = result,
+            totalDeferred = catalogState.deferredIndexed.catalog.size,
+            detail = detail,
+            indexedCatalog = catalogState.indexedCatalog,
+            liveMetadata = catalogState.liveMetadata,
+            query = query,
+        )
+        return buildJsonObject {
+            put("type", "response")
+            put("id", reqId)
+            put("ok", true)
+            put("json", payload)
+        }
+    }
+
+    private suspend fun handleEmit(
+        reqId: Int,
+        frame: JsonObject,
+        workspaceDir: String?,
+        cwd: String,
+        onEmit: (suspend (kind: String, resolvedPath: String, caption: String?) -> CodeModeEmitOutcome)?,
+        extraParts: MutableList<UIMessagePart>,
+        emittedFiles: MutableList<EmittedWorkspaceArtifact>,
+    ): JsonObject {
+        val kind = frame["kind"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase(Locale.ROOT) ?: "file"
+        if (kind != "image" && kind != "file") {
+            return rpcError(reqId, code = "invalid_arguments", message = "emit kind must be 'image' or 'file'")
+        }
+        val rawPath = frame["path"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val caption = frame["caption"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+
+        val effectiveWsDir = workspaceDir?.takeIf { it.isNotBlank() }
+            ?: return rpcError(reqId, code = "emit_unavailable", message = "Workspace directory is not configured for emit.")
+
+        val resolvedPath = resolveAndValidateWorkspaceEmitPath(rawPath, effectiveWsDir, cwd)
+            .getOrElse { err ->
+                return rpcError(reqId, code = "security_error", message = err.message ?: "Invalid emit path")
+            }
+
+        if (kind == "image") {
+            val ext = resolvedPath.substringAfterLast('/', resolvedPath)
+                .substringAfterLast('.', "")
+                .lowercase(Locale.ROOT)
+            if (ext !in ALLOWED_EMIT_IMAGE_EXTENSIONS) {
+                return rpcError(
+                    reqId,
+                    code = "invalid_arguments",
+                    message = "Unsupported image extension '.$ext'. Supported: ${ALLOWED_EMIT_IMAGE_EXTENSIONS.sorted().joinToString(", ")}.",
+                )
+            }
+        }
+
+        if (onEmit == null) {
+            return rpcError(reqId, code = "emit_unavailable", message = "File/image emission is not available in this runtime.")
+        }
+
+        return try {
+            val outcome = onEmit(kind, resolvedPath, caption)
+            extraParts.add(outcome.part)
+            emittedFiles.add(
+                EmittedWorkspaceArtifact(
+                    kind = kind,
+                    path = resolvedPath,
+                    fileName = outcome.fileName,
+                    caption = caption,
+                )
+            )
+            buildJsonObject {
+                put("type", "response")
+                put("id", reqId)
+                put("ok", true)
+                put("json", buildJsonObject {
+                    put("ok", true)
+                    put("emitted", true)
+                    put("kind", kind)
+                    put("path", resolvedPath)
+                    put("fileName", outcome.fileName)
+                    outcome.mimeType?.let { put("mimeType", it) }
+                    outcome.sizeBytes?.let { put("sizeBytes", it) }
+                    caption?.let { put("caption", it) }
+                })
+            }
+        } catch (e: CancellationException) {
+            if (!currentCoroutineContext().isActive) throw e
+            rpcError(reqId, code = "timeout", message = e.message ?: "Emit cancelled")
+        } catch (e: SecurityException) {
+            rpcError(reqId, code = "security_error", message = e.message ?: "Path blocked by security policy")
+        } catch (e: IllegalArgumentException) {
+            rpcError(reqId, code = "invalid_arguments", message = e.message ?: "Invalid emit file")
+        } catch (e: Throwable) {
+            rpcError(reqId, code = "emit_failed", message = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName)
+        }
+    }
+
+    private fun handleStage(
+        reqId: Int,
+        frame: JsonObject,
+        allowedTools: Map<String, Tool>,
+        stagedActions: MutableList<StagedToolAction>,
+    ): JsonObject {
+        val toolName = frame["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val rawArgs = frame["args"] as? JsonObject ?: JsonObject(emptyMap())
+        val summary = frame["summary"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+
+        val tool = resolveAllowedTool(toolName, allowedTools)
+            ?: return rpcError(
+                reqId,
+                code = "tool_not_found",
+                message = "Tool '$toolName' is not available to stage inside $CODE_EXECUTE_TOOL_NAME.",
+                tool = toolName,
+            )
+
+        val targetSchema = tool.parameters()
+        val normalized = normalizeArgumentsForSchema(targetSchema, rawArgs)
+        if (normalized.coercions.isNotEmpty()) {
+            logArgumentCoercions("code_execute_stage", tool.name, normalized.coercions)
+        }
+        val args = normalized.arguments
+
+        val issues = validateTopLevelArguments(targetSchema, args)
+        if (issues.isNotEmpty()) {
+            val hint = formatArgumentValidationError(tool, issues)
+            return rpcError(
+                reqId = reqId,
+                code = "invalid_arguments",
+                message = issues.joinToString(" ") { it.message },
+                hint = hint,
+                tool = tool.name,
+            )
+        }
+
+        val requiresApproval = runCatching { tool.needsApproval(args) }.getOrDefault(true)
+        val idx = synchronized(stagedActions) {
+            val nextIdx = stagedActions.size
+            stagedActions.add(
+                StagedToolAction(
+                    index = nextIdx,
+                    name = tool.name,
+                    arguments = args,
+                    summary = summary.ifBlank { formatStageDefaultSummary(tool.name) },
+                    requiresApproval = requiresApproval,
+                )
+            )
+            nextIdx
+        }
+
+        return buildJsonObject {
+            put("type", "response")
+            put("id", reqId)
+            put("ok", true)
+            put("json", buildJsonObject {
+                put("staged", true)
+                put("index", idx)
+                put("tool", tool.name)
+                put("requiresApproval", requiresApproval)
+            })
+        }
+    }
+
+    private fun formatStageDefaultSummary(toolName: String): String {
+        val (server, short) = parseMcpToolParts(toolName)
+        return if (server != null) "$server / $short" else short
+    }
+
     private suspend fun handleToolCall(
         reqId: Int,
         toolName: String,
         args: JsonObject,
+        requestedTimeoutMs: Long?,
+        requestedRetries: Int,
+        deadline: PausableDeadline,
         allowedTools: Map<String, Tool>,
+        catalogState: SharedToolCatalogState?,
         toolCallCount: AtomicInteger,
         maxToolCalls: Int,
         traces: MutableList<CodeModeToolTrace>,
         extraParts: MutableList<UIMessagePart>,
+        scriptApprovedTools: MutableSet<String>,
+        requestApproval: (suspend (toolName: String, args: JsonObject) -> CodeModeApprovalDecision)?,
+        metrics: ToolHarnessMetrics,
     ): JsonObject {
         val count = toolCallCount.incrementAndGet()
         if (count > maxToolCalls) {
@@ -380,20 +999,20 @@ internal object CodeModeBridge {
             return rpcError(reqId, code = "tool_not_found", message = msg, tool = toolName)
         }
 
-        // 审批红线：任何需要用户确认的工具都不能在脚本内静默绕过
-        val needsApproval = runCatching { tool.needsApproval(args) }.getOrDefault(true)
-        if (needsApproval) {
-            val msg =
-                "Tool '${tool.name}' requires user approval and cannot be called inside $CODE_EXECUTE_TOOL_NAME. " +
-                    "Invoke it directly (or via $CALL_TOOL_NAME) so the user can approve it."
-            traces += CodeModeToolTrace(name = tool.name, durationMs = 0L, ok = false, error = msg)
-            return rpcError(reqId, code = "approval_required", message = msg, tool = tool.name)
+        // 先按目标 schema 做无损归一化，再做参数前置校验，参数错误时无需打扰用户审批
+        val targetSchema = tool.parameters()
+        val normalized = normalizeArgumentsForSchema(targetSchema, args)
+        if (normalized.coercions.isNotEmpty()) {
+            metrics.recordArgumentCoercions(tool.name, normalized.coercions)
+            logArgumentCoercions("code_execute", tool.name, normalized.coercions)
         }
+        val effectiveArgs = normalized.arguments
 
-        val missingRequired = findMissingRequiredParameters(tool.parameters(), args)
-        if (missingRequired.isNotEmpty()) {
-            val hint = formatParameterExampleHint(tool, missingRequired)
-            val msg = "Missing required parameter(s) for '${tool.name}': ${missingRequired.joinToString(", ")}."
+        val issues = validateTopLevelArguments(targetSchema, effectiveArgs)
+        if (issues.isNotEmpty()) {
+            metrics.recordPreValidationRejection(tool.name)
+            val hint = formatArgumentValidationError(tool, issues)
+            val msg = issues.joinToString(" ") { it.message }
             traces += CodeModeToolTrace(name = tool.name, durationMs = 0L, ok = false, error = hint)
             return rpcError(
                 reqId = reqId,
@@ -404,101 +1023,239 @@ internal object CodeModeBridge {
             )
         }
 
+        // 审批红线：任何需要用户确认的工具绝不可静默绕过
+        val needsApproval = runCatching { tool.needsApproval(effectiveArgs) }.getOrDefault(true)
+        if (needsApproval && tool.name !in scriptApprovedTools) {
+            if (requestApproval == null) {
+                val msg =
+                    "Tool '${tool.name}' requires user approval and cannot be called inside $CODE_EXECUTE_TOOL_NAME. " +
+                        "Invoke it directly (or via $CALL_TOOL_NAME / stage_action) so the user can approve it."
+                traces += CodeModeToolTrace(name = tool.name, durationMs = 0L, ok = false, error = msg)
+                return rpcError(reqId, code = "approval_required", message = msg, tool = tool.name)
+            }
+            deadline.pause()
+            val decision = try {
+                requestApproval(tool.name, effectiveArgs)
+            } finally {
+                deadline.resume()
+            }
+            when (decision) {
+                CodeModeApprovalDecision.ALLOW_ONCE -> Unit
+                CodeModeApprovalDecision.ALLOW_FOR_SCRIPT -> scriptApprovedTools.add(tool.name)
+                CodeModeApprovalDecision.DENY -> {
+                    val msg = "User denied execution of '${tool.name}'."
+                    traces += CodeModeToolTrace(name = tool.name, durationMs = 0L, ok = false, error = msg)
+                    return rpcError(reqId, code = "user_rejected", message = msg, tool = tool.name)
+                }
+            }
+        }
+
+        // 仅严格只读且免审批的工具允许重试，写操作与未知工具绝不自动重试
+        val maxRetries = if (requestedRetries > 0 && isStrictlyReadOnlyTool(tool, needsApproval, catalogState)) {
+            requestedRetries.coerceAtMost(MAX_READ_ONLY_RETRIES)
+        } else {
+            0
+        }
+
         val mark = TimeSource.Monotonic.markNow()
-        return try {
-            val parts = tool.execute(args)
-            val elapsedMs = mark.elapsedNow().inWholeMilliseconds
-            val textParts = parts.filterIsInstance<UIMessagePart.Text>()
-            val nonTextParts = parts.filter { it !is UIMessagePart.Text }
-            if (nonTextParts.isNotEmpty()) {
-                extraParts.addAll(nonTextParts)
-            }
-            val rawText = textParts.joinToString("\n") { it.text }
-            // 若工具返回的是合法的 JSON 对象/数组，直接以结构化 JSON 传给脚本便于过滤与遍历
-            val rawParsedJson = if (rawText.length <= MAX_SINGLE_TOOL_TEXT_CHARS) {
-                tryParseStructuredJson(rawText)
+        var attempt = 0
+        while (true) {
+            val remaining = deadline.remainingMillis()
+            val baseTimeout = (requestedTimeoutMs ?: DEFAULT_SINGLE_CALL_TIMEOUT_MS)
+                .coerceAtLeast(MIN_SINGLE_CALL_TIMEOUT_MS)
+            val effectiveTimeout = if (remaining > 0L) {
+                minOf(baseTimeout, remaining).coerceAtLeast(1L)
             } else {
-                null
+                1L
             }
-            // 仅对 MCP 工具和记忆写工具做 JSON 业务错误启发式识别；
-            // workspace_read_file / use_skill 等原始内容读取工具返回任意文件内容，绝不把文件里的 JSON 误判为工具报错
-            val shouldInspectStructuredError = tool.name.startsWith("mcp__") || tool.name in MemoryToolNames.WRITES
-            val structuredErr = if (shouldInspectStructuredError) {
-                rawParsedJson?.let(::detectStructuredToolError)
-            } else {
-                null
-            }
-            if (structuredErr != null) {
-                val hint = structuredErr.hint ?: extractParameterHintIfApplicable(tool, structuredErr.message)
-                val traceMsg = formatTraceError(structuredErr.code, structuredErr.message, hint)
+
+            try {
+                val parts = withTimeout(effectiveTimeout) {
+                    tool.execute(effectiveArgs)
+                }
+                val elapsedMs = mark.elapsedNow().inWholeMilliseconds
+                val textParts = parts.filterIsInstance<UIMessagePart.Text>()
+                val nonTextParts = parts.filter { it !is UIMessagePart.Text }
+                val rawText = textParts.joinToString("\n") { it.text }
+                val rawParsedJson = if (rawText.length <= MAX_SINGLE_TOOL_TEXT_CHARS) {
+                    tryParseStructuredJson(rawText)
+                } else {
+                    null
+                }
+                val shouldInspectStructuredError = tool.name.startsWith("mcp__") || tool.name in MemoryToolNames.WRITES
+                val structuredErr = if (shouldInspectStructuredError) {
+                    rawParsedJson?.let(::detectStructuredToolError)
+                } else {
+                    null
+                }
+                if (structuredErr != null) {
+                    if (attempt < maxRetries && structuredErr.code in RETRYABLE_ERROR_CODES) {
+                        val backoff = RETRY_BACKOFF_MS.getOrElse(attempt) { 900L }
+                        if (deadline.remainingMillis() > backoff + 200L) {
+                            attempt++
+                            delay(backoff)
+                            continue
+                        }
+                    }
+                    metrics.recordToolCall(tool.name, elapsedMs, ok = false)
+                    val hint = structuredErr.hint ?: extractParameterHintIfApplicable(tool, structuredErr.message)
+                    val traceMsg = formatTraceError(structuredErr.code, structuredErr.message, hint)
+                    traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = traceMsg)
+                    return rpcError(
+                        reqId = reqId,
+                        code = structuredErr.code,
+                        message = structuredErr.message,
+                        hint = hint,
+                        data = structuredErr.data,
+                        tool = tool.name,
+                    )
+                }
+
+                if (nonTextParts.isNotEmpty()) {
+                    extraParts.addAll(nonTextParts)
+                }
+                val parsedJson = rawParsedJson?.let { enrichArtifactJson(it, codeModeEnabled = true) }
+                val truncatedText = if (rawText.length > MAX_SINGLE_TOOL_TEXT_CHARS) {
+                    rawText.take(MAX_SINGLE_TOOL_TEXT_CHARS) + "\n[Truncated at $MAX_SINGLE_TOOL_TEXT_CHARS chars]"
+                } else {
+                    rawText
+                }
+                metrics.recordToolCall(tool.name, elapsedMs, ok = true)
+                traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = true)
+                return buildJsonObject {
+                    put("type", "response")
+                    put("id", reqId)
+                    put("ok", true)
+                    if (parsedJson != null) {
+                        put("json", parsedJson)
+                    } else {
+                        put("text", truncatedText)
+                    }
+                    if (nonTextParts.isNotEmpty()) {
+                        put("attachedParts", nonTextParts.size)
+                    }
+                }
+            } catch (e: TimeoutCancellationException) {
+                if (!currentCoroutineContext().isActive) throw e
+                if (attempt < maxRetries) {
+                    val backoff = RETRY_BACKOFF_MS.getOrElse(attempt) { 900L }
+                    if (deadline.remainingMillis() > backoff + 200L) {
+                        attempt++
+                        delay(backoff)
+                        continue
+                    }
+                }
+                val elapsedMs = mark.elapsedNow().inWholeMilliseconds
+                metrics.recordToolCall(tool.name, elapsedMs, ok = false)
+                val rawMsg = "Tool '${tool.name}' timed out after ${effectiveTimeout}ms"
+                val traceMsg = formatTraceError("timeout", rawMsg, null)
+                traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = traceMsg)
+                return rpcError(reqId = reqId, code = "timeout", message = rawMsg, tool = tool.name)
+            } catch (e: ToolExecutionException) {
+                val resolvedCode = if (e.code == "tool_error" && isParameterValidationError(e.message.orEmpty())) {
+                    "invalid_arguments"
+                } else {
+                    e.code
+                }
+                if (attempt < maxRetries && resolvedCode in RETRYABLE_ERROR_CODES) {
+                    val backoff = RETRY_BACKOFF_MS.getOrElse(attempt) { 900L }
+                    if (deadline.remainingMillis() > backoff + 200L) {
+                        attempt++
+                        delay(backoff)
+                        continue
+                    }
+                }
+                val elapsedMs = mark.elapsedNow().inWholeMilliseconds
+                metrics.recordToolCall(tool.name, elapsedMs, ok = false)
+                val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution failed"
+                val payloadHint = e.payload?.let(::detectStructuredToolError)?.hint
+                val hint = payloadHint ?: extractParameterHintIfApplicable(tool, rawMsg)
+                val traceMsg = formatTraceError(resolvedCode, rawMsg, hint)
                 traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = traceMsg)
                 return rpcError(
                     reqId = reqId,
-                    code = structuredErr.code,
-                    message = structuredErr.message,
+                    code = resolvedCode,
+                    message = rawMsg,
                     hint = hint,
-                    data = structuredErr.data,
+                    data = e.payload,
                     tool = tool.name,
                 )
-            }
-
-            val parsedJson = rawParsedJson?.let { enrichArtifactJson(it, codeModeEnabled = true) }
-            val truncatedText = if (rawText.length > MAX_SINGLE_TOOL_TEXT_CHARS) {
-                rawText.take(MAX_SINGLE_TOOL_TEXT_CHARS) + "\n[Truncated at $MAX_SINGLE_TOOL_TEXT_CHARS chars]"
-            } else {
-                rawText
-            }
-            traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = true)
-            buildJsonObject {
-                put("type", "response")
-                put("id", reqId)
-                put("ok", true)
-                if (parsedJson != null) {
-                    put("json", parsedJson)
-                } else {
-                    put("text", truncatedText)
+            } catch (e: CancellationException) {
+                if (!currentCoroutineContext().isActive) throw e
+                if (attempt < maxRetries) {
+                    val backoff = RETRY_BACKOFF_MS.getOrElse(attempt) { 900L }
+                    if (deadline.remainingMillis() > backoff + 200L) {
+                        attempt++
+                        delay(backoff)
+                        continue
+                    }
                 }
-                if (nonTextParts.isNotEmpty()) {
-                    put("attachedParts", nonTextParts.size)
+                val elapsedMs = mark.elapsedNow().inWholeMilliseconds
+                metrics.recordToolCall(tool.name, elapsedMs, ok = false)
+                val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution cancelled or timed out"
+                val hint = extractParameterHintIfApplicable(tool, rawMsg)
+                val traceMsg = formatTraceError("timeout", rawMsg, hint)
+                traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = traceMsg)
+                return rpcError(reqId = reqId, code = "timeout", message = rawMsg, hint = hint, tool = tool.name)
+            } catch (e: Throwable) {
+                val isNetwork = e is IOException
+                val code = when {
+                    isNetwork -> "network_error"
+                    isParameterValidationError(e.message.orEmpty()) -> "invalid_arguments"
+                    else -> "tool_error"
                 }
+                if (attempt < maxRetries && code in RETRYABLE_ERROR_CODES) {
+                    val backoff = RETRY_BACKOFF_MS.getOrElse(attempt) { 900L }
+                    if (deadline.remainingMillis() > backoff + 200L) {
+                        attempt++
+                        delay(backoff)
+                        continue
+                    }
+                }
+                val elapsedMs = mark.elapsedNow().inWholeMilliseconds
+                metrics.recordToolCall(tool.name, elapsedMs, ok = false)
+                val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                val hint = extractParameterHintIfApplicable(tool, rawMsg)
+                val traceMsg = formatTraceError(code, rawMsg, hint)
+                traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = traceMsg)
+                return rpcError(reqId = reqId, code = code, message = rawMsg, hint = hint, tool = tool.name)
             }
-        } catch (e: ToolExecutionException) {
-            val elapsedMs = mark.elapsedNow().inWholeMilliseconds
-            val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution failed"
-            val payloadHint = e.payload?.let(::detectStructuredToolError)?.hint
-            val hint = payloadHint ?: extractParameterHintIfApplicable(tool, rawMsg)
-            val resolvedCode = if (e.code == "tool_error" && isParameterValidationError(rawMsg)) {
-                "invalid_arguments"
-            } else {
-                e.code
-            }
-            val traceMsg = formatTraceError(resolvedCode, rawMsg, hint)
-            traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = traceMsg)
-            rpcError(
-                reqId = reqId,
-                code = resolvedCode,
-                message = rawMsg,
-                hint = hint,
-                data = e.payload,
-                tool = tool.name,
-            )
-        } catch (e: CancellationException) {
-            if (!currentCoroutineContext().isActive) throw e
-            val elapsedMs = mark.elapsedNow().inWholeMilliseconds
-            val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution cancelled or timed out"
-            val hint = extractParameterHintIfApplicable(tool, rawMsg)
-            val traceMsg = formatTraceError("timeout", rawMsg, hint)
-            traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = traceMsg)
-            rpcError(reqId = reqId, code = "timeout", message = rawMsg, hint = hint, tool = tool.name)
-        } catch (e: Throwable) {
-            val elapsedMs = mark.elapsedNow().inWholeMilliseconds
-            val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
-            val hint = extractParameterHintIfApplicable(tool, rawMsg)
-            val code = if (isParameterValidationError(rawMsg)) "invalid_arguments" else "tool_error"
-            val traceMsg = formatTraceError(code, rawMsg, hint)
-            traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = traceMsg)
-            rpcError(reqId = reqId, code = code, message = rawMsg, hint = hint, tool = tool.name)
         }
+    }
+
+    private fun isStrictlyReadOnlyTool(
+        tool: Tool,
+        requiresApproval: Boolean,
+        catalogState: SharedToolCatalogState?,
+    ): Boolean {
+        if (requiresApproval) return false
+        val indexed = catalogState?.indexedCatalog?.indexedByName?.get(tool.name)
+        if (indexed != null) {
+            return indexed.accessKind == ToolAccessKind.READ_ONLY && !indexed.requiresApproval
+        }
+        val (server, shortName) = parseMcpToolParts(tool.name)
+        val kind = classifyToolAccess(
+            entry = CatalogToolEntry(tool = tool, server = server, shortName = shortName, deferred = false),
+            requiresApproval = false,
+        )
+        return kind == ToolAccessKind.READ_ONLY
+    }
+
+    private fun parseMcpToolParts(toolName: String): Pair<String?, String> {
+        if (!toolName.startsWith("mcp__")) return null to toolName
+        val rest = toolName.removePrefix("mcp__")
+        val sep = rest.indexOf("__")
+        return if (sep > 0) {
+            rest.substring(0, sep) to rest.substring(sep + 2)
+        } else {
+            null to toolName
+        }
+    }
+
+    private fun parseStringArray(elem: JsonElement?): List<String> = when (elem) {
+        is JsonArray -> elem.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+        is JsonPrimitive -> elem.contentOrNull?.trim()?.takeIf(String::isNotEmpty)?.let(::listOf).orEmpty()
+        else -> emptyList()
     }
 
     private fun formatTraceError(code: String, message: String, hint: String?): String = buildString {
@@ -532,13 +1289,11 @@ internal object CodeModeBridge {
             if (byServerShortIgnoreCase.size == 1) return byServerShortIgnoreCase.single().value
         }
 
-        // 精确全名大小写容错（如 mcp.finance.get_book -> mcp__finance__get_book 匹配 mcp__Finance__get_book）
         val byFullNameIgnoreCase = allowedTools.entries.filter { (key, _) ->
             key.equals(trimmed, ignoreCase = true)
         }
         if (byFullNameIgnoreCase.size == 1) return byFullNameIgnoreCase.single().value
 
-        // 唯一短名回退（先精确、后大小写不敏感）；多台 server 同名冲突时返回 null 不盲猜
         val exactShortMatches = allowedTools.entries.filter { (key, _) ->
             shortNameOf(key) == trimmed
         }
@@ -647,7 +1402,7 @@ internal object CodeModeBridge {
     private fun String.shellSingleQuote(): String = "'" + replace("'", "'\\''") + "'"
 
     private const val PYTHON_BOOTSTRAP = """
-import ast, builtins, concurrent.futures, datetime, gzip, importlib, importlib.util, json, keyword, math, os, shutil, subprocess, sys, threading, traceback, urllib.error, urllib.parse, urllib.request, uuid, zlib
+import ast, builtins, concurrent.futures, datetime, gzip, importlib, importlib.util, json, keyword, math, os, queue, shutil, subprocess, sys, threading, traceback, urllib.error, urllib.parse, urllib.request, uuid, zlib
 
 PREFIX = "$RPC_FRAME_PREFIX"
 _rpc_out = os.fdopen(3, "w", encoding="utf-8", buffering=1)
@@ -688,8 +1443,10 @@ _write_lock = threading.Lock()
 _state_lock = threading.Lock()
 _next_id = 1
 _pending = {}
+_exec_queue = queue.Queue()
 _closed = False
 _finished = False
+_UNSET = object()
 
 def _sanitize_json(value):
     if isinstance(value, float):
@@ -710,6 +1467,32 @@ def _send(obj):
         _rpc_out.write(line)
         _rpc_out.flush()
 
+def _rpc_request(frame, tool_label=None):
+    global _next_id
+    ev = threading.Event()
+    slot = [ev, None]
+    with _state_lock:
+        if _closed:
+            raise ToolError("Host RPC channel closed", code="rpc_closed", tool=tool_label)
+        req_id = _next_id
+        _next_id += 1
+        _pending[req_id] = slot
+    frame["id"] = req_id
+    _send(frame)
+    ev.wait()
+    resp = slot[1] or {"ok": False, "error": "No response from host", "errorCode": "rpc_closed"}
+    if not resp.get("ok"):
+        raise ToolError(
+            message=resp.get("errorMessage") or resp.get("error") or "RPC request failed",
+            code=resp.get("errorCode") or "tool_error",
+            hint=resp.get("hint"),
+            data=resp.get("data"),
+            tool=resp.get("tool") or tool_label,
+        )
+    if "json" in resp:
+        return resp["json"]
+    return resp.get("text", "")
+
 def _reader_loop():
     global _closed
     try:
@@ -721,13 +1504,19 @@ def _reader_loop():
                 msg = json.loads(line)
             except Exception:
                 continue
-            if msg.get("type") == "response":
+            mtype = msg.get("type")
+            if mtype == "response":
                 req_id = msg.get("id")
                 with _state_lock:
                     slot = _pending.pop(req_id, None)
                 if slot is not None:
                     slot[1] = msg
                     slot[0].set()
+            elif mtype == "exec":
+                _exec_queue.put(msg)
+            elif mtype == "shutdown":
+                _exec_queue.put(None)
+                break
     finally:
         with _state_lock:
             _closed = True
@@ -737,12 +1526,11 @@ def _reader_loop():
         for slot in leftover:
             slot[1] = {"ok": False, "error": "Host RPC channel closed", "errorCode": "rpc_closed"}
             slot[0].set()
-        # 宿主断开管道（取消/超时/SSH 断线）时立即退出，避免远端残留孤儿脚本
+        _exec_queue.put(None)
         if not done_already:
             os._exit(137)
 
-def call_tool(name, args=None, /, **kwargs):
-    global _next_id
+def call_tool(name, args=None, /, _timeout=None, _retries=0, **kwargs):
     if args is None:
         payload = {}
     elif isinstance(args, dict):
@@ -751,28 +1539,13 @@ def call_tool(name, args=None, /, **kwargs):
         raise TypeError("call_tool args must be a dict")
     if kwargs:
         payload.update(kwargs)
-    ev = threading.Event()
-    slot = [ev, None]
-    with _state_lock:
-        if _closed:
-            raise ToolError("Host RPC channel closed", code="rpc_closed", tool=str(name))
-        req_id = _next_id
-        _next_id += 1
-        _pending[req_id] = slot
-    _send({"type": "call", "id": req_id, "name": str(name), "args": payload})
-    ev.wait()
-    resp = slot[1] or {"ok": False, "error": "No response from host", "errorCode": "rpc_closed"}
-    if not resp.get("ok"):
-        raise ToolError(
-            message=resp.get("errorMessage") or resp.get("error") or "Tool call failed",
-            code=resp.get("errorCode") or "tool_error",
-            hint=resp.get("hint"),
-            data=resp.get("data"),
-            tool=resp.get("tool") or str(name),
-        )
-    if "json" in resp:
-        return resp["json"]
-    return resp.get("text", "")
+    frame = {"type": "call", "name": str(name), "args": payload}
+    if _timeout is not None:
+        t = float(_timeout)
+        frame["timeoutMs"] = int(t * 1000) if t <= 300 else int(t)
+    if _retries:
+        frame["retries"] = int(_retries)
+    return _rpc_request(frame, tool_label=str(name))
 
 def call_tools_parallel(calls, max_workers=8, return_errors=False):
     items = list(calls)
@@ -781,12 +1554,17 @@ def call_tools_parallel(calls, max_workers=8, return_errors=False):
     def _run(item):
         try:
             if isinstance(item, dict):
-                val = call_tool(item["name"], item.get("args") or item.get("arguments") or {})
+                val = call_tool(
+                    item["name"],
+                    item.get("args") or item.get("arguments") or {},
+                    _timeout=item.get("timeoutMs") or item.get("timeout"),
+                    _retries=item.get("retries", 0),
+                )
             elif isinstance(item, (list, tuple)):
                 if len(item) == 1:
                     val = call_tool(item[0], {})
                 else:
-                    name, args = item
+                    name, args = item[0], item[1]
                     val = call_tool(name, args)
             else:
                 raise TypeError("Each call item must be (name, args_dict) or {'name': ..., 'args': ...}")
@@ -799,14 +1577,81 @@ def call_tools_parallel(calls, max_workers=8, return_errors=False):
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
         return list(ex.map(_run, items))
 
+def search_tools(query="", names=None, servers=None, read_only=False, detail="compact", limit=15, include_dependencies=None):
+    frame = {
+        "type": "inspect",
+        "op": "search",
+        "query": str(query or ""),
+        "readOnly": bool(read_only),
+        "detail": str(detail or "compact"),
+        "limit": int(limit),
+    }
+    if names is not None:
+        frame["names"] = [names] if isinstance(names, str) else list(names)
+    if servers is not None:
+        frame["servers"] = [servers] if isinstance(servers, str) else list(servers)
+    if include_dependencies is not None:
+        frame["includeDependencies"] = bool(include_dependencies)
+    return _rpc_request(frame, tool_label="search_tools")
+
+def describe_tool(name, include_dependencies=True, detail="compact"):
+    names = [name] if isinstance(name, str) else list(name)
+    frame = {
+        "type": "inspect",
+        "op": "describe",
+        "names": names,
+        "includeDependencies": bool(include_dependencies),
+        "detail": str(detail or "compact"),
+    }
+    return _rpc_request(frame, tool_label="describe_tool")
+
+def list_tools(server=None, read_only=False, limit=50):
+    servers = [server] if isinstance(server, str) and server else (list(server) if server else None)
+    return search_tools(query="", servers=servers, read_only=read_only, detail="summary", limit=limit)
+
+def progress(message, current=None, total=None):
+    frame = {"type": "progress", "message": str(message or "")}
+    if current is not None:
+        frame["current"] = int(current)
+    if total is not None:
+        frame["total"] = int(total)
+    _send(frame)
+
+def show_image(path, caption=None):
+    frame = {"type": "emit", "kind": "image", "path": str(path)}
+    if caption is not None:
+        frame["caption"] = str(caption)
+    return _rpc_request(frame, tool_label="show_image")
+
+def emit_file(path, caption=None):
+    frame = {"type": "emit", "kind": "file", "path": str(path)}
+    if caption is not None:
+        frame["caption"] = str(caption)
+    return _rpc_request(frame, tool_label="emit_file")
+
+def stage_action(name, args=None, summary=""):
+    if args is None:
+        payload = {}
+    elif isinstance(args, dict):
+        payload = dict(args)
+    else:
+        raise TypeError("stage_action args must be a dict")
+    return _rpc_request(
+        {"type": "stage", "name": str(name), "args": payload, "summary": str(summary or "")},
+        tool_label=str(name),
+    )
+
 def _make_tool_fn(tool_name):
-    def _invoke(_args=None, /, **kwargs):
+    def _invoke(_args=None, /, _timeout=None, _retries=0, **kwargs):
         if _args is not None and not isinstance(_args, dict):
             raise TypeError(f"{tool_name} positional args must be a dict")
         payload = dict(_args) if isinstance(_args, dict) else {}
         payload.update(kwargs)
-        return call_tool(tool_name, payload)
+        return call_tool(tool_name, payload, _timeout=_timeout, _retries=_retries)
+    def _schema(include_dependencies=True, detail="compact"):
+        return describe_tool(tool_name, include_dependencies=include_dependencies, detail=detail)
     _invoke.__name__ = str(tool_name)
+    _invoke.schema = _schema
     return _invoke
 
 class _McpServerProxy:
@@ -863,7 +1708,6 @@ def pip_install(*packages, upgrade=False, extra_args=None):
 
     pkg_dir = os.environ.get("RIKKAHUB_PY_PACKAGES") or os.path.abspath(".py_packages")
     os.makedirs(pkg_dir, exist_ok=True)
-    # 清理前次被超时 SIGKILL 中断遗留的暂存目录，保证工作区包目录可自愈
     for entry in os.listdir(pkg_dir):
         if entry.startswith(".staging-"):
             shutil.rmtree(os.path.join(pkg_dir, entry), ignore_errors=True)
@@ -873,7 +1717,6 @@ def pip_install(*packages, upgrade=False, extra_args=None):
     os.makedirs(backup_dir, exist_ok=True)
 
     proc_env = dict(os.environ)
-    # 仅在显式 --target 指向工作区隔离目录的子进程中启用，避免污染系统 Python 与用户 ~/.local
     proc_env["PIP_BREAK_SYSTEM_PACKAGES"] = "1"
     proc_env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
     proc_env["PIP_NO_CACHE_DIR"] = "1"
@@ -1083,6 +1926,25 @@ def load_artifact(source, headers=None, timeout=30, as_text=False, max_bytes=_DE
                 raise
     return text
 
+def _sample_large_value(value, depth=0):
+    if depth >= 4:
+        return repr(value)[:120]
+    if isinstance(value, str) and len(value) > 1000:
+        return value[:1000] + f"... [truncated {len(value) - 1000} chars]"
+    if isinstance(value, list) and len(value) > 8:
+        return {
+            "_truncatedList": True,
+            "totalCount": len(value),
+            "sample": [_sample_large_value(x, depth + 1) for x in (value[:5] + value[-1:])],
+        }
+    if isinstance(value, dict):
+        items = list(value.items())
+        out = {str(k): _sample_large_value(v, depth + 1) for k, v in items[:40]}
+        if len(items) > 40:
+            out["_omittedKeys"] = len(items) - 40
+        return out
+    return value
+
 def _serialize_result(value):
     if value is None:
         return None
@@ -1090,11 +1952,28 @@ def _serialize_result(value):
         sanitized = _sanitize_json(value)
         encoded = json.dumps(sanitized, ensure_ascii=False, allow_nan=False)
         if len(encoded) > 65536:
+            sampled = _sample_large_value(sanitized)
+            sampled_encoded = json.dumps(sampled, ensure_ascii=False, allow_nan=False)
+            if len(sampled_encoded) <= 65536:
+                return json.loads(sampled_encoded)
             return encoded[:65536] + "... [result truncated]"
         return json.loads(encoded)
     except Exception:
         s = repr(value)
         return s[:65536] + ("... [result truncated]" if len(s) > 65536 else "")
+
+def _reset_stdout():
+    sys.stdout.flush()
+    try:
+        os.ftruncate(1, 0)
+        os.lseek(1, 0, os.SEEK_SET)
+    except OSError:
+        pass
+    if _out_reader is not None:
+        try:
+            _out_reader.seek(0)
+        except OSError:
+            pass
 
 def _read_stdout(limit):
     sys.stdout.flush()
@@ -1106,12 +1985,31 @@ def _read_stdout(limit):
         return data[:limit] + "\n[stdout truncated]"
     return data
 
+def _summarize_env_vars(env_dict, base_keys):
+    summary = {}
+    for k, v in env_dict.items():
+        if k.startswith("_") or k in base_keys:
+            continue
+        tname = type(v).__name__
+        if tname == "module":
+            continue
+        if hasattr(v, "shape") and isinstance(getattr(v, "shape", None), tuple):
+            summary[k] = f"{tname}{getattr(v, 'shape')}"
+        elif isinstance(v, (list, tuple, set, dict)):
+            summary[k] = f"{tname}[{len(v)}]"
+        elif isinstance(v, str):
+            summary[k] = f"str[{len(v)}]"
+        else:
+            summary[k] = tname
+        if len(summary) >= 20:
+            break
+    return summary
+
 init_line = _rpc_in.readline()
 if not init_line:
     sys.exit(1)
 init_msg = json.loads(init_line)
-code = init_msg.get("code", "")
-max_stdout = int(init_msg.get("maxStdoutChars", 65536))
+persistent = bool(init_msg.get("persistent", False))
 
 threading.Thread(target=_reader_loop, daemon=True).start()
 
@@ -1120,6 +2018,20 @@ env = {
     "call_tool": call_tool,
     "callTool": call_tool,
     "call_tools_parallel": call_tools_parallel,
+    "callToolsParallel": call_tools_parallel,
+    "search_tools": search_tools,
+    "searchTools": search_tools,
+    "describe_tool": describe_tool,
+    "describeTool": describe_tool,
+    "list_tools": list_tools,
+    "listTools": list_tools,
+    "progress": progress,
+    "show_image": show_image,
+    "showImage": show_image,
+    "emit_file": emit_file,
+    "emitFile": emit_file,
+    "stage_action": stage_action,
+    "stageAction": stage_action,
     "load_artifact": load_artifact,
     "loadArtifact": load_artifact,
     "pip_install": pip_install,
@@ -1128,7 +2040,6 @@ env = {
     "ToolError": ToolError,
 }
 
-# 将非交互内置工具直接注入脚本顶层命名空间（与 tools.<name> / call_tool("<name>", ...) 等价）
 for _tname in (init_msg.get("builtinTools") or []):
     if (
         isinstance(_tname, str)
@@ -1139,30 +2050,72 @@ for _tname in (init_msg.get("builtinTools") or []):
     ):
         env[_tname] = _make_tool_fn(_tname)
 
-try:
-    tree = ast.parse(code, "<code_mode>", "exec")
-    last_expr = None
-    if tree.body and isinstance(tree.body[-1], ast.Expr):
-        last_expr = ast.Expression(tree.body.pop().value)
-    exec(compile(tree, "<code_mode>", "exec"), env)
-    ret = eval(compile(last_expr, "<code_mode>", "eval"), env) if last_expr is not None else env.get("result", None)
+_base_env_keys = set(env.keys())
+
+def _run_code_once(code_str, max_stdout, exec_id=None, include_vars=False):
+    _reset_stdout()
+    prev_result = env.get("result", _UNSET)
+    try:
+        tree = ast.parse(code_str, "<code_mode>", "exec")
+        last_expr = None
+        if tree.body and isinstance(tree.body[-1], ast.Expr):
+            last_expr = ast.Expression(tree.body.pop().value)
+        exec(compile(tree, "<code_mode>", "exec"), env)
+        if last_expr is not None:
+            ret = eval(compile(last_expr, "<code_mode>", "eval"), env)
+        else:
+            cur_result = env.get("result", _UNSET)
+            ret = cur_result if (cur_result is not _UNSET and cur_result is not prev_result) else None
+        payload = {
+            "type": "done",
+            "ok": True,
+            "stdout": _read_stdout(max_stdout),
+            "result": _serialize_result(ret),
+        }
+        if exec_id is not None:
+            payload["execId"] = exec_id
+        if include_vars:
+            payload["variables"] = _summarize_env_vars(env, _base_env_keys)
+        _send(payload)
+    except BaseException:
+        payload = {
+            "type": "done",
+            "ok": False,
+            "stdout": _read_stdout(max_stdout),
+            "error": traceback.format_exc(),
+        }
+        if exec_id is not None:
+            payload["execId"] = exec_id
+        if include_vars:
+            payload["variables"] = _summarize_env_vars(env, _base_env_keys)
+        _send(payload)
+
+if not persistent:
+    code = init_msg.get("code", "")
+    max_stdout = int(init_msg.get("maxStdoutChars", 65536))
+    _run_code_once(code, max_stdout, exec_id=init_msg.get("execId"), include_vars=False)
     with _state_lock:
         _finished = True
-    _send({
-        "type": "done",
-        "ok": True,
-        "stdout": _read_stdout(max_stdout),
-        "result": _serialize_result(ret),
-    })
-except BaseException:
+else:
+    if init_msg.get("code"):
+        _run_code_once(
+            init_msg.get("code", ""),
+            int(init_msg.get("maxStdoutChars", 65536)),
+            exec_id=init_msg.get("execId"),
+            include_vars=True,
+        )
+    while True:
+        exec_msg = _exec_queue.get()
+        if exec_msg is None:
+            break
+        _run_code_once(
+            exec_msg.get("code", ""),
+            int(exec_msg.get("maxStdoutChars", 65536)),
+            exec_id=exec_msg.get("execId"),
+            include_vars=True,
+        )
     with _state_lock:
         _finished = True
-    _send({
-        "type": "done",
-        "ok": False,
-        "stdout": _read_stdout(max_stdout),
-        "error": traceback.format_exc(),
-    })
 """
 
     private const val NODE_BOOTSTRAP = """
@@ -1170,13 +2123,14 @@ const fs = require("fs");
 const http = require("http");
 const https = require("https");
 const readline = require("readline");
+const vm = require("vm");
 const zlib = require("zlib");
 
 const PREFIX = "$RPC_FRAME_PREFIX";
 const outPath = process.env.RIKKAHUB_CODE_OUT || "";
 let outFd = null;
+let stdoutReadPos = 0;
 if (outPath && fs.existsSync(outPath)) {
-  // 打开只读 fd 后立即 unlink，SIGKILL 时不留临时文件
   outFd = fs.openSync(outPath, "r");
   try { fs.unlinkSync(outPath); } catch (_) {}
 }
@@ -1207,22 +2161,22 @@ function sendFrame(obj) {
   fs.writeSync(3, PREFIX + JSON.stringify(obj) + "\n", "utf8");
 }
 
-function readStdout(limit) {
+function readNewStdout(limit) {
   if (outFd === null) return "";
-  // 按有界缓冲区读取，防止脚本打印超大输出时全量读入导致 OOM
+  const stat = fs.fstatSync(outFd);
+  const available = Math.max(0, stat.size - stdoutReadPos);
+  if (available === 0) return "";
   const maxBytes = Math.min(limit * 4 + 16, 1024 * 1024);
-  const buf = Buffer.allocUnsafe(maxBytes);
+  const toRead = Math.min(available, maxBytes);
+  const buf = Buffer.allocUnsafe(toRead);
   let total = 0;
-  let truncatedByBytes = false;
-  while (total < maxBytes) {
-    const n = fs.readSync(outFd, buf, total, maxBytes - total, total);
+  while (total < toRead) {
+    const n = fs.readSync(outFd, buf, total, toRead - total, stdoutReadPos + total);
     if (n <= 0) break;
     total += n;
   }
-  if (total === maxBytes) {
-    const probe = Buffer.allocUnsafe(1);
-    if (fs.readSync(outFd, probe, 0, 1, total) > 0) truncatedByBytes = true;
-  }
+  const truncatedByBytes = available > maxBytes;
+  stdoutReadPos = stat.size;
   const text = buf.toString("utf8", 0, total);
   if (text.length > limit || truncatedByBytes) {
     return text.slice(0, limit) + "\n[stdout truncated]";
@@ -1230,12 +2184,41 @@ function readStdout(limit) {
   return text;
 }
 
+function sampleLargeValue(value, depth = 0) {
+  if (depth >= 4) return String(value).slice(0, 120);
+  if (typeof value === "string" && value.length > 1000) {
+    return value.slice(0, 1000) + "... [truncated " + (value.length - 1000) + " chars]";
+  }
+  if (Array.isArray(value) && value.length > 8) {
+    return {
+      _truncatedArray: true,
+      totalCount: value.length,
+      sample: value.slice(0, 5).concat(value.slice(-1)).map((x) => sampleLargeValue(x, depth + 1)),
+    };
+  }
+  if (value && typeof value === "object") {
+    const keys = Object.keys(value);
+    const out = {};
+    for (let i = 0; i < Math.min(keys.length, 40); i++) {
+      out[keys[i]] = sampleLargeValue(value[keys[i]], depth + 1);
+    }
+    if (keys.length > 40) out._omittedKeys = keys.length - 40;
+    return out;
+  }
+  return value;
+}
+
 function serializeResult(value) {
   if (value === undefined || value === null) return null;
   try {
     const text = JSON.stringify(value);
     if (text === undefined) return String(value);
-    if (text.length > 65536) return text.slice(0, 65536) + "... [result truncated]";
+    if (text.length > 65536) {
+      const sampled = sampleLargeValue(value);
+      const sampledText = JSON.stringify(sampled);
+      if (sampledText && sampledText.length <= 65536) return JSON.parse(sampledText);
+      return text.slice(0, 65536) + "... [result truncated]";
+    }
     return JSON.parse(text);
   } catch (_) {
     const s = String(value);
@@ -1249,14 +2232,17 @@ const rl = readline.createInterface({ input: rpcIn, crlfDelay: Infinity });
 let nextId = 1;
 const pending = new Map();
 let initialized = false;
+let persistent = false;
 let finished = false;
+let baseGlobalKeys = new Set();
+let execQueue = Promise.resolve();
 
-function callTool(name, args = {}) {
+function rpcRequest(frame) {
   return new Promise((resolve, reject) => {
     const id = nextId++;
     pending.set(id, { resolve, reject });
     try {
-      sendFrame({ type: "call", id, name: String(name), args: args && typeof args === "object" ? args : {} });
+      sendFrame(Object.assign({}, frame, { id }));
     } catch (e) {
       pending.delete(id);
       reject(e);
@@ -1264,11 +2250,156 @@ function callTool(name, args = {}) {
   });
 }
 
+function callTool(name, args = {}, options = {}) {
+  const frame = {
+    type: "call",
+    name: String(name),
+    args: args && typeof args === "object" ? args : {},
+  };
+  if (options && typeof options === "object") {
+    if (options.timeoutMs !== undefined && options.timeoutMs !== null) {
+      frame.timeoutMs = Number(options.timeoutMs);
+    } else if (options.timeout !== undefined && options.timeout !== null) {
+      const t = Number(options.timeout);
+      frame.timeoutMs = t <= 300 ? Math.round(t * 1000) : Math.round(t);
+    }
+    if (options.retries !== undefined && options.retries !== null) {
+      frame.retries = Number(options.retries);
+    }
+  }
+  return rpcRequest(frame);
+}
+
+async function callToolsParallel(calls, options = {}) {
+  const items = Array.from(calls || []);
+  if (items.length === 0) return [];
+  const rawConc = Number((options && (options.concurrency || options.maxWorkers || options.max_workers)) || 8);
+  const concurrency = Math.max(1, Math.min(Number.isFinite(rawConc) ? Math.floor(rawConc) : 8, 16, items.length));
+  const returnErrors = Boolean(options && (options.returnErrors || options.return_errors));
+  const results = new Array(items.length);
+  let nextIdx = 0;
+
+  async function worker() {
+    while (true) {
+      const idx = nextIdx++;
+      if (idx >= items.length) return;
+      const item = items[idx];
+      try {
+        let val;
+        if (Array.isArray(item)) {
+          val = await callTool(item[0], item[1] || {});
+        } else if (item && typeof item === "object") {
+          val = await callTool(item.name, item.args || item.arguments || {}, {
+            timeoutMs: item.timeoutMs,
+            timeout: item.timeout,
+            retries: item.retries,
+          });
+        } else {
+          throw new TypeError("Each call item must be [name, args] or { name, args }");
+        }
+        results[idx] = returnErrors ? { ok: true, result: val } : val;
+      } catch (err) {
+        if (returnErrors && err instanceof ToolError) {
+          results[idx] = { ok: false, error: err.toJSON().error };
+        } else if (returnErrors) {
+          results[idx] = { ok: false, error: { code: "tool_error", message: err && err.message ? err.message : String(err) } };
+        } else {
+          throw err;
+        }
+      }
+    }
+  }
+
+  const workers = [];
+  for (let i = 0; i < concurrency; i++) workers.push(worker());
+  await Promise.all(workers);
+  return results;
+}
+
+function searchTools(opts = {}) {
+  const o = typeof opts === "string" ? { query: opts } : (opts || {});
+  const frame = {
+    type: "inspect",
+    op: "search",
+    query: String(o.query || ""),
+    readOnly: Boolean(o.readOnly || o.read_only || false),
+    detail: String(o.detail || "compact"),
+    limit: Number(o.limit || 15),
+  };
+  if (o.names !== undefined && o.names !== null) {
+    frame.names = Array.isArray(o.names) ? o.names : [String(o.names)];
+  }
+  if (o.servers !== undefined && o.servers !== null) {
+    frame.servers = Array.isArray(o.servers) ? o.servers : [String(o.servers)];
+  }
+  if (o.includeDependencies !== undefined || o.include_dependencies !== undefined) {
+    frame.includeDependencies = Boolean(o.includeDependencies !== undefined ? o.includeDependencies : o.include_dependencies);
+  }
+  return rpcRequest(frame);
+}
+
+function describeTool(name, opts = {}) {
+  const names = Array.isArray(name) ? name : [String(name)];
+  const o = opts || {};
+  return rpcRequest({
+    type: "inspect",
+    op: "describe",
+    names,
+    includeDependencies: o.includeDependencies !== undefined ? Boolean(o.includeDependencies) : (o.include_dependencies !== undefined ? Boolean(o.include_dependencies) : true),
+    detail: String(o.detail || "compact"),
+  });
+}
+
+function listTools(opts = {}) {
+  const o = opts || {};
+  return searchTools({
+    query: "",
+    servers: o.server ? (Array.isArray(o.server) ? o.server : [o.server]) : o.servers,
+    readOnly: Boolean(o.readOnly || o.read_only || false),
+    detail: "summary",
+    limit: Number(o.limit || 50),
+  });
+}
+
+function progress(message, current = null, total = null) {
+  const frame = { type: "progress", message: String(message || "") };
+  if (current !== null && current !== undefined) frame.current = Number(current);
+  if (total !== null && total !== undefined) frame.total = Number(total);
+  sendFrame(frame);
+}
+
+function showImage(filePath, caption = null) {
+  const frame = { type: "emit", kind: "image", path: String(filePath) };
+  if (caption !== null && caption !== undefined) frame.caption = String(caption);
+  return rpcRequest(frame);
+}
+
+function emitFile(filePath, caption = null) {
+  const frame = { type: "emit", kind: "file", path: String(filePath) };
+  if (caption !== null && caption !== undefined) frame.caption = String(caption);
+  return rpcRequest(frame);
+}
+
+function stageAction(name, args = {}, summary = "") {
+  return rpcRequest({
+    type: "stage",
+    name: String(name),
+    args: args && typeof args === "object" ? args : {},
+    summary: String(summary || ""),
+  });
+}
+
+function makeToolFn(fullName) {
+  const fn = (args = {}, options = {}) => callTool(fullName, args, options);
+  fn.schema = (opts = {}) => describeTool(fullName, opts);
+  return fn;
+}
+
 const mcp = new Proxy({}, {
   get(_, server) {
     return new Proxy({}, {
       get(__, tool) {
-        return (args = {}) => callTool("mcp__" + String(server) + "__" + String(tool), args);
+        return makeToolFn("mcp__" + String(server) + "__" + String(tool));
       },
     });
   },
@@ -1276,7 +2407,7 @@ const mcp = new Proxy({}, {
 
 const tools = new Proxy({}, {
   get(_, tool) {
-    return (args = {}) => callTool(String(tool), args);
+    return makeToolFn(String(tool));
   },
 });
 
@@ -1498,7 +2629,6 @@ rl.on("close", () => {
   }
 });
 
-const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const JS_RESERVED = new Set([
   "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete",
   "do", "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "import",
@@ -1506,7 +2636,105 @@ const JS_RESERVED = new Set([
   "true", "try", "typeof", "var", "void", "while", "with", "yield", "arguments", "eval",
 ]);
 
-rl.on("line", async (line) => {
+function initGlobalContext(builtinTools) {
+  const sdk = {
+    require,
+    callTool,
+    call_tool: callTool,
+    callToolsParallel,
+    call_tools_parallel: callToolsParallel,
+    searchTools,
+    search_tools: searchTools,
+    describeTool,
+    describe_tool: describeTool,
+    listTools,
+    list_tools: listTools,
+    progress,
+    showImage,
+    show_image: showImage,
+    emitFile,
+    emit_file: emitFile,
+    stageAction,
+    stage_action: stageAction,
+    loadArtifact,
+    load_artifact: loadArtifact,
+    mcp,
+    tools,
+    ToolError,
+    state: {},
+  };
+  Object.assign(globalThis, sdk);
+  if (Array.isArray(builtinTools)) {
+    for (const name of builtinTools) {
+      if (
+        typeof name === "string" &&
+        /^[A-Za-z_${'$'}][A-Za-z0-9_${'$'}]*${'$'}/.test(name) &&
+        !JS_RESERVED.has(name) &&
+        !Object.prototype.hasOwnProperty.call(globalThis, name)
+      ) {
+        globalThis[name] = makeToolFn(name);
+      }
+    }
+  }
+  baseGlobalKeys = new Set(Object.keys(globalThis));
+}
+
+function summarizeGlobalVars() {
+  const out = {};
+  let count = 0;
+  for (const k of Object.keys(globalThis)) {
+    if (baseGlobalKeys.has(k) || k.startsWith("_")) continue;
+    const v = globalThis[k];
+    if (Array.isArray(v)) out[k] = "Array[" + v.length + "]";
+    else if (v === null) out[k] = "null";
+    else if (typeof v === "object") out[k] = "Object[" + Object.keys(v).length + "]";
+    else out[k] = typeof v;
+    if (++count >= 20) break;
+  }
+  if (globalThis.state && typeof globalThis.state === "object") {
+    for (const k of Object.keys(globalThis.state)) {
+      if (count >= 20) break;
+      const v = globalThis.state[k];
+      const key = "state." + k;
+      if (Array.isArray(v)) out[key] = "Array[" + v.length + "]";
+      else if (v === null) out[key] = "null";
+      else if (typeof v === "object") out[key] = "Object[" + Object.keys(v).length + "]";
+      else out[key] = typeof v;
+      count++;
+    }
+  }
+  return out;
+}
+
+async function runExec(codeStr, maxStdout, execId, includeVars) {
+  try {
+    const wrapped = "(async () => {\n" + (codeStr || "") + "\n})()";
+    const ret = await vm.runInThisContext(wrapped, { filename: "<code_mode>" });
+    await new Promise((r) => process.stdout.write("", r));
+    const frame = {
+      type: "done",
+      ok: true,
+      stdout: readNewStdout(maxStdout),
+      result: serializeResult(ret),
+    };
+    if (execId !== undefined && execId !== null) frame.execId = execId;
+    if (includeVars) frame.variables = summarizeGlobalVars();
+    sendFrame(frame);
+  } catch (err) {
+    await new Promise((r) => process.stdout.write("", r));
+    const frame = {
+      type: "done",
+      ok: false,
+      stdout: readNewStdout(maxStdout),
+      error: err && err.stack ? String(err.stack) : String(err),
+    };
+    if (execId !== undefined && execId !== null) frame.execId = execId;
+    if (includeVars) frame.variables = summarizeGlobalVars();
+    sendFrame(frame);
+  }
+}
+
+rl.on("line", (line) => {
   const trimmed = line.trim();
   if (!trimmed) return;
   let msg;
@@ -1517,48 +2745,28 @@ rl.on("line", async (line) => {
   }
   if (!initialized && msg.type === "init") {
     initialized = true;
-    const maxStdout = Number(msg.maxStdoutChars || 65536);
-    try {
-      const argNames = ["callTool", "call_tool", "loadArtifact", "load_artifact", "mcp", "tools", "ToolError"];
-      const argValues = [callTool, callTool, loadArtifact, loadArtifact, mcp, tools, ToolError];
-      const usedNames = new Set(argNames);
-      if (Array.isArray(msg.builtinTools)) {
-        for (const name of msg.builtinTools) {
-          if (
-            typeof name === "string" &&
-            /^[A-Za-z_${'$'}][A-Za-z0-9_${'$'}]*${'$'}/.test(name) &&
-            !JS_RESERVED.has(name) &&
-            !usedNames.has(name)
-          ) {
-            usedNames.add(name);
-            argNames.push(name);
-            argValues.push((args = {}) => callTool(name, args));
-          }
-        }
-      }
-      const fn = new AsyncFunction(...argNames, msg.code || "");
-      const ret = await fn(...argValues);
-      await new Promise((r) => process.stdout.write("", r));
-      finished = true;
-      sendFrame({
-        type: "done",
-        ok: true,
-        stdout: readStdout(maxStdout),
-        result: serializeResult(ret),
+    persistent = Boolean(msg.persistent);
+    initGlobalContext(msg.builtinTools);
+    if (!persistent) {
+      execQueue = execQueue.then(async () => {
+        await runExec(msg.code || "", Number(msg.maxStdoutChars || 65536), msg.execId, false);
+        finished = true;
+        rl.close();
+        process.exit(0);
       });
-    } catch (err) {
-      await new Promise((r) => process.stdout.write("", r));
-      finished = true;
-      sendFrame({
-        type: "done",
-        ok: false,
-        stdout: readStdout(maxStdout),
-        error: err && err.stack ? String(err.stack) : String(err),
-      });
-    } finally {
-      rl.close();
-      process.exit(0);
+    } else if (msg.code) {
+      execQueue = execQueue.then(() => runExec(msg.code, Number(msg.maxStdoutChars || 65536), msg.execId, true));
     }
+    return;
+  }
+  if (msg.type === "exec" && persistent) {
+    execQueue = execQueue.then(() => runExec(msg.code || "", Number(msg.maxStdoutChars || 65536), msg.execId, true));
+    return;
+  }
+  if (msg.type === "shutdown") {
+    finished = true;
+    rl.close();
+    process.exit(0);
     return;
   }
   if (msg.type === "response") {

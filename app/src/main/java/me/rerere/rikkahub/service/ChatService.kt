@@ -54,6 +54,7 @@ import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkahub.data.ai.TranslationHandler
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.prompts.buildCompressPrompt
+import me.rerere.rikkahub.data.ai.tools.CodeModeSessionManager
 import me.rerere.rikkahub.data.ai.tools.InvalidMcpServerNamesException
 import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -135,6 +136,7 @@ class ChatService(
     private val folderRepository: FolderRepository,
     private val backgroundShellManager: BackgroundShellManager,
     private val draftStore: ChatDraftStore,
+    private val codeModeSessionManager: CodeModeSessionManager,
 ) {
     /** 一次 agent 运行发给模型的消息，和回复要写进的节点 */
     private class ReplyTarget(val history: List<UIMessage>, val nodeId: Uuid) {
@@ -232,7 +234,10 @@ class ChatService(
     private val _conversationDeletedFlow = MutableSharedFlow<Uuid>(extraBufferCapacity = 16)
     val conversationDeletedFlow: SharedFlow<Uuid> = _conversationDeletedFlow.asSharedFlow()
 
-    fun cleanup() = runCatching { sessionManager.cleanup() }
+    fun cleanup() = runCatching {
+        sessionManager.cleanup()
+        codeModeSessionManager.closeAll()
+    }
 
     init {
         appScope.launch {
@@ -1580,8 +1585,11 @@ class ChatService(
         sessionManager.removeIfIdle(session)
         draftStore.discard(conversationId)
         _conversationDeletedFlow.emit(conversationId)
-        // 后台命令随会话一起终止, 撤销删除也不会恢复; 终止要等宽限期, 不阻塞删除
-        appScope.launch { backgroundShellManager.killConversation(conversationId) }
+        // 后台命令与常驻代码模式 Worker 随会话一起终止, 撤销删除也不会恢复; 终止不阻塞删除
+        appScope.launch {
+            backgroundShellManager.killConversation(conversationId)
+            codeModeSessionManager.releaseConversation(conversationId)
+        }
     }
 
     suspend fun deleteConversationsOfAssistant(assistantId: Uuid) {

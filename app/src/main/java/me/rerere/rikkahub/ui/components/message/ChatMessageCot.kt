@@ -1,10 +1,12 @@
 package me.rerere.rikkahub.ui.components.message
 
 import androidx.compose.ui.util.fastForEachIndexed
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.tools.CODE_EXECUTE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.WORKSPACE_SEND_FILE_TOOL_NAME
 import me.rerere.rikkahub.utils.JsonInstant
 
@@ -43,6 +45,9 @@ sealed interface MessagePartBlock {
 
     /** 成功执行的 workspace_send_file 工具调用, 在正文中以文件卡片或图片预览展示 */
     data class FileBlock(val tool: UIMessagePart.Tool, val index: Int) : MessagePartBlock
+
+    /** 代码模式直出的富媒体（show_image / emit_file）或批量写操作提案（stage_action），内联展示在正文中 */
+    data class CodeModeDeliverablesBlock(val tool: UIMessagePart.Tool, val index: Int) : MessagePartBlock
 }
 
 /**
@@ -78,6 +83,11 @@ fun List<UIMessagePart>.groupMessageParts(): List<MessagePartBlock> {
                     part.isSuccessfulWorkspaceSendFile() -> {
                         flushThinkingSteps()
                         result.add(MessagePartBlock.FileBlock(part, index))
+                    }
+
+                    part.hasCodeModeDeliverables() -> {
+                        flushThinkingSteps()
+                        result.add(MessagePartBlock.CodeModeDeliverablesBlock(part, index))
                     }
 
                     else -> {
@@ -120,4 +130,13 @@ private fun UIMessagePart.Tool.isSuccessfulWorkspaceSendFile(): Boolean {
     val outputText = output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
     val result = runCatching { JsonInstant.parseToJsonElement(outputText) }.getOrNull() as? JsonObject
     return (result?.get("success") as? JsonPrimitive)?.booleanOrNull == true
+}
+
+private fun UIMessagePart.Tool.hasCodeModeDeliverables(): Boolean {
+    if (toolName != CODE_EXECUTE_TOOL_NAME || !isExecuted) return false
+    if (output.any { it is UIMessagePart.Image || it is UIMessagePart.Document }) return true
+    val outputText = output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+    val result = runCatching { JsonInstant.parseToJsonElement(outputText) }.getOrNull() as? JsonObject
+    val staged = result?.get("stagedActions") as? JsonArray
+    return staged != null && staged.isNotEmpty()
 }

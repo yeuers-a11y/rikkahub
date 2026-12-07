@@ -1,32 +1,56 @@
 package me.rerere.rikkahub.ui.components.message.tools
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastForEach
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -35,7 +59,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 import me.rerere.ai.ui.UIMessagePart
@@ -44,11 +67,21 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.hugeicons.stroke.QuillWrite01
 import me.rerere.hugeicons.stroke.Search01
+import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.Tools
 import me.rerere.rikkahub.data.ai.tools.ANNOTATE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.CALL_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.CODE_EXECUTE_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.CodeModeApprovalDecision
+import me.rerere.rikkahub.data.ai.tools.CodeModeLiveStateRegistry
+import me.rerere.rikkahub.data.ai.tools.CodeModeStagedActionExecutor
+import me.rerere.rikkahub.data.ai.tools.PendingCodeModeApproval
 import me.rerere.rikkahub.data.ai.tools.SEARCH_TOOLS_NAME
+import me.rerere.rikkahub.data.ai.tools.StagedActionExecutionItemState
+import me.rerere.rikkahub.data.ai.tools.StagedToolAction
+import me.rerere.rikkahub.ui.components.message.DeliveredWorkspaceFile
+import me.rerere.rikkahub.ui.components.message.DeliveredWorkspaceFileCard
+import me.rerere.rikkahub.ui.components.message.resolveMimeType
 import me.rerere.rikkahub.ui.components.richtext.HighlightCodeBlock
 import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkahub.ui.modifier.shimmer
@@ -57,6 +90,7 @@ import me.rerere.rikkahub.utils.JsonInstantPretty
 import me.rerere.rikkahub.utils.jsonPrimitiveOrNull
 import me.rerere.ui.components.FormItem
 import me.rerere.ui.richtext.DiffAddedColor
+import kotlin.uuid.Uuid
 
 private const val TRUNCATED_OUTPUT_MARKER = "[Tool output truncated:"
 
@@ -85,6 +119,22 @@ internal fun formatDisplayToolName(rawName: String): String {
         "${rest.substring(0, sep)} / ${rest.substring(sep + 2)}"
     } else {
         rawName
+    }
+}
+
+internal fun parseStagedActionsFromJson(content: JsonElement?): List<StagedToolAction> {
+    val arr = content?.jsonObjectOrNull?.get("stagedActions") as? JsonArray ?: return emptyList()
+    return arr.mapIndexedNotNull { idx, elem ->
+        val obj = elem as? JsonObject ?: return@mapIndexedNotNull null
+        val name = obj["name"]?.jsonPrimitiveOrNull?.contentOrNull?.trim().orEmpty()
+        if (name.isEmpty()) return@mapIndexedNotNull null
+        StagedToolAction(
+            index = obj["index"]?.jsonPrimitiveOrNull?.intOrNull ?: idx,
+            name = name,
+            arguments = obj["arguments"] as? JsonObject ?: JsonObject(emptyMap()),
+            summary = obj["summary"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty(),
+            requiresApproval = obj["requiresApproval"]?.jsonPrimitiveOrNull?.booleanOrNull == true,
+        )
     }
 }
 
@@ -130,7 +180,9 @@ object SearchToolsUI : ToolUIRenderer {
         ) {
             tools.take(maxShow).forEach { item ->
                 val name = item["name"]?.jsonPrimitiveOrNull?.contentOrNull ?: return@forEach
-                ToolTagChip(text = formatDisplayToolName(name))
+                val isDep = (item["includedAsDependencyOf"] as? JsonArray)?.isNotEmpty() == true
+                val label = if (isDep) "↳ ${formatDisplayToolName(name)}" else formatDisplayToolName(name)
+                ToolTagChip(text = label)
             }
             if (tools.size > maxShow) {
                 ToolTagChip(text = "+${tools.size - maxShow}")
@@ -149,6 +201,7 @@ object SearchToolsUI : ToolUIRenderer {
         val contentObj = context.content?.jsonObjectOrNull
         val totalDeferred = contentObj?.get("totalDeferred")?.jsonPrimitiveOrNull?.intOrNull
         val matchedTotal = contentObj?.get("matchedTotal")?.jsonPrimitiveOrNull?.intOrNull
+        val detailMode = contentObj?.get("detail")?.jsonPrimitiveOrNull?.contentOrNull
         val headerText = buildString {
             if (matchedTotal != null && matchedTotal > tools.size) {
                 append("显示 ${tools.size} / 匹配 $matchedTotal 个工具")
@@ -157,6 +210,9 @@ object SearchToolsUI : ToolUIRenderer {
             }
             if (totalDeferred != null) {
                 append("（共 $totalDeferred 个延迟工具）")
+            }
+            if (!detailMode.isNullOrBlank()) {
+                append(" · $detailMode")
             }
         }
         Column(
@@ -175,6 +231,8 @@ object SearchToolsUI : ToolUIRenderer {
                 val description = item["description"]?.jsonPrimitiveOrNull?.contentOrNull
                     ?.takeIf { it.isNotBlank() }
                     ?: item["summary"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
+                val signature = item["signature"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
+                val paramNotes = item["paramNotes"] as? JsonObject
                 val requiresApproval = item["requiresApproval"]?.jsonPrimitiveOrNull?.booleanOrNull == true
                 val mutating = item["mutating"]?.jsonPrimitiveOrNull?.booleanOrNull == true
                 val readOnly = item["readOnly"]?.jsonPrimitiveOrNull?.booleanOrNull == true
@@ -182,6 +240,9 @@ object SearchToolsUI : ToolUIRenderer {
                     ?.mapNotNull { it.jsonPrimitiveOrNull?.contentOrNull }
                     .orEmpty()
                 val dependencies = (item["dependencies"] as? JsonArray)
+                    ?.mapNotNull { it.jsonPrimitiveOrNull?.contentOrNull }
+                    .orEmpty()
+                val depOf = (item["includedAsDependencyOf"] as? JsonArray)
                     ?.mapNotNull { it.jsonPrimitiveOrNull?.contentOrNull }
                     .orEmpty()
                 val note = item["note"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
@@ -205,6 +266,9 @@ object SearchToolsUI : ToolUIRenderer {
                                 style = MaterialTheme.typography.titleSmall,
                                 modifier = Modifier.weight(1f),
                             )
+                            if (depOf.isNotEmpty()) {
+                                ToolTagChip(text = "自动展开依赖")
+                            }
                             if (mutating) {
                                 ToolTagChip(text = "写操作")
                             } else if (readOnly) {
@@ -214,12 +278,31 @@ object SearchToolsUI : ToolUIRenderer {
                                 ToolTagChip(text = "需审批")
                             }
                         }
+                        if (signature.isNotBlank()) {
+                            Text(
+                                text = signature,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
                         if (description.isNotBlank()) {
                             Text(
                                 text = description,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                        }
+                        if (paramNotes != null && paramNotes.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                paramNotes.forEach { (k, v) ->
+                                    val desc = v.jsonPrimitiveOrNull?.contentOrNull ?: v.toString()
+                                    Text(
+                                        text = "• $k: $desc",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
                         }
                         if (tags.isNotEmpty()) {
                             FlowRow(
@@ -388,22 +471,139 @@ object AnnotateToolUI : ToolUIRenderer {
 }
 
 /**
- * 代理调用延迟工具（call_tool）渲染器
+ * 代理调用延迟工具（call_tool）渲染器，支持单次与批量并发调用展示
  */
 object CallToolUI : ToolUIRenderer {
     override val toolName: String = CALL_TOOL_NAME
 
     override fun icon(context: ToolUIContext): ImageVector = HugeIcons.Tools
 
+    private fun batchCallsOf(args: JsonElement): List<JsonObject> =
+        (args.jsonObjectOrNull?.get("calls") as? JsonArray)
+            ?.mapNotNull { it as? JsonObject }
+            .orEmpty()
+
+    private fun batchResultsOf(content: JsonElement?): List<JsonObject> =
+        (content?.jsonObjectOrNull?.get("results") as? JsonArray)
+            ?.mapNotNull { it as? JsonObject }
+            .orEmpty()
+
     @Composable
     override fun title(context: ToolUIContext): String {
+        val batchCalls = batchCallsOf(context.arguments)
+        if (batchCalls.isNotEmpty()) {
+            return "批量调用工具 (${batchCalls.size})"
+        }
         val targetName = context.arguments.getStringContent("name")?.trim()?.takeIf { it.isNotEmpty() }
             ?: return "调用工具"
         return formatDisplayToolName(targetName)
     }
 
+    override fun hasSummary(context: ToolUIContext): Boolean =
+        batchCallsOf(context.arguments).isNotEmpty()
+
+    @OptIn(ExperimentalLayoutApi::class)
+    @Composable
+    override fun Summary(context: ToolUIContext) {
+        val batchCalls = remember(context.arguments) { batchCallsOf(context.arguments) }
+        val batchResults = remember(context.content) { batchResultsOf(context.content) }
+        if (batchCalls.isEmpty()) return
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            batchCalls.forEachIndexed { idx, item ->
+                val name = item["name"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
+                val res = batchResults.getOrNull(idx)
+                val ok = res?.get("ok")?.jsonPrimitiveOrNull?.booleanOrNull
+                val suffix = when (ok) {
+                    true -> " ✓"
+                    false -> " ✕"
+                    null -> ""
+                }
+                ToolTagChip(
+                    text = "${formatDisplayToolName(name)}$suffix",
+                    isError = ok == false,
+                )
+            }
+        }
+    }
+
     @Composable
     override fun Preview(context: ToolUIContext, onDismissRequest: () -> Unit) {
+        val batchCalls = remember(context.arguments) { batchCallsOf(context.arguments) }
+        val batchResults = remember(context.content) { batchResultsOf(context.content) }
+        if (batchCalls.isNotEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxHeight(0.85f)
+                    .padding(16.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "批量调用工具 (${batchCalls.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                batchCalls.forEachIndexed { idx, callObj ->
+                    val name = callObj["name"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
+                    val callArgs = parseDisplayArguments(callObj["arguments"])
+                    val resObj = batchResults.getOrNull(idx)
+                    val ok = resObj?.get("ok")?.jsonPrimitiveOrNull?.booleanOrNull
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "${idx + 1}. ${formatDisplayToolName(name)}",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (ok != null) {
+                                    Text(
+                                        text = if (ok) "成功 ✓" else "失败 ✕",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (ok) DiffAddedColor else MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            }
+                            HighlightCodeBlock(
+                                code = JsonInstantPretty.encodeToString(callArgs),
+                                language = "json",
+                                style = TextStyle(fontSize = 10.sp, lineHeight = 13.sp),
+                            )
+                            val resultElem = resObj?.get("result")
+                            val errorText = resObj?.get("error")?.jsonPrimitiveOrNull?.contentOrNull
+                            if (resultElem != null) {
+                                HighlightCodeBlock(
+                                    code = JsonInstantPretty.encodeToString(resultElem),
+                                    language = "json",
+                                    style = TextStyle(fontSize = 10.sp, lineHeight = 13.sp),
+                                )
+                            } else if (!errorText.isNullOrBlank()) {
+                                Text(
+                                    text = errorText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
+
         val targetName = context.arguments.getStringContent("name").orEmpty()
         val targetArgs = remember(context.arguments) {
             parseDisplayArguments(context.arguments.jsonObjectOrNull?.get("arguments"))
@@ -456,7 +656,7 @@ object CallToolUI : ToolUIRenderer {
 }
 
 /**
- * 工作区代码模式（code_execute）渲染器：展示语言、代码、内部工具调用链与输出
+ * 工作区代码模式（code_execute）渲染器：展示实时进度、语言、常驻会话状态、内部工具调用链、批量提案与输出
  */
 object CodeExecuteToolUI : ToolUIRenderer {
     private const val SUMMARY_MAX_LINES = 6
@@ -487,15 +687,78 @@ object CodeExecuteToolUI : ToolUIRenderer {
     }
 
     override fun hasSummary(context: ToolUIContext): Boolean =
-        context.content != null || !context.arguments.getStringContent("code").isNullOrBlank()
+        context.loading ||
+            context.content != null ||
+            !context.arguments.getStringContent("code").isNullOrBlank()
 
     @OptIn(ExperimentalLayoutApi::class)
     @Composable
     override fun Summary(context: ToolUIContext) {
+        val liveStates by CodeModeLiveStateRegistry.states.collectAsState()
+        val activeLive = if (context.loading) {
+            context.conversationId?.let { liveStates[it] } ?: liveStates.values.singleOrNull()
+        } else {
+            null
+        }
+
+        if (context.loading && activeLive != null) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                val statusLine = buildString {
+                    when {
+                        activeLive.awaitingApprovalTool != null ->
+                            append("等待审批: ${formatDisplayToolName(activeLive.awaitingApprovalTool)}")
+                        activeLive.progressMessage != null -> {
+                            append(activeLive.progressMessage)
+                            if (activeLive.progressCurrent != null && activeLive.progressTotal != null && activeLive.progressTotal > 0) {
+                                append(" (${activeLive.progressCurrent}/${activeLive.progressTotal})")
+                            }
+                        }
+                        activeLive.currentTool != null ->
+                            append("正在调用 ${formatDisplayToolName(activeLive.currentTool)}")
+                        else -> append("正在运行脚本")
+                    }
+                    if (activeLive.completedCalls.isNotEmpty()) {
+                        append(" · 已执行 ${activeLive.completedCalls.size} 次工具")
+                    }
+                }
+                Text(
+                    text = statusLine,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.shimmer(isLoading = true),
+                )
+                val cur = activeLive.progressCurrent
+                val tot = activeLive.progressTotal
+                if (cur != null && tot != null && tot > 0) {
+                    LinearProgressIndicator(
+                        progress = { (cur.toFloat() / tot.toFloat()).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (activeLive.completedCalls.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        activeLive.completedCalls.takeLast(6).forEach { call ->
+                            ToolTagChip(
+                                text = "${formatDisplayToolName(call.name)} ${call.durationMs}ms ${if (call.ok) "✓" else "✕"}",
+                                isError = !call.ok,
+                            )
+                        }
+                    }
+                }
+            }
+            return
+        }
+
         val content = context.content
         val calls = remember(content) { toolCallsOf(content) }
+        val stagedActions = remember(content) { parseStagedActionsFromJson(content) }
         val ok = content?.jsonObjectOrNull?.get("ok")?.jsonPrimitiveOrNull?.booleanOrNull
         val timedOut = content?.jsonObjectOrNull?.get("timedOut")?.jsonPrimitiveOrNull?.booleanOrNull == true
+        val reusedSession = content?.jsonObjectOrNull?.get("reusedSession")?.jsonPrimitiveOrNull?.booleanOrNull == true
+        val sessionReset = content?.jsonObjectOrNull?.get("sessionReset")?.jsonPrimitiveOrNull?.booleanOrNull == true
         val truncated = remember(context.tool) { isTruncatedToolOutput(context.tool) }
         val previewText = remember(content, context.arguments, context.tool) {
             if (content != null && ok != null) {
@@ -542,6 +805,18 @@ object CodeExecuteToolUI : ToolUIRenderer {
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+                    if (stagedActions.isNotEmpty()) {
+                        Text(
+                            text = "· ${stagedActions.size} 项待确认操作",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    if (reusedSession) {
+                        ToolTagChip(text = "复用会话")
+                    } else if (sessionReset) {
+                        ToolTagChip(text = "会话已重置")
                     }
                 }
             }
@@ -592,12 +867,15 @@ object CodeExecuteToolUI : ToolUIRenderer {
         }
     }
 
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     override fun Preview(context: ToolUIContext, onDismissRequest: () -> Unit) {
         val code = context.arguments.getStringContent("code").orEmpty()
         val language = languageOf(context)
         val content = context.content
         val calls = remember(content) { toolCallsOf(content) }
+        val stagedActions = remember(content) { parseStagedActionsFromJson(content) }
+        val variables = content?.jsonObjectOrNull?.get("variables") as? JsonObject
         val stdout = content?.getStringContent("stdout").orEmpty()
         val stderr = content?.getStringContent("stderr").orEmpty()
         val error = content?.getStringContent("error").orEmpty()
@@ -635,6 +913,26 @@ object CodeExecuteToolUI : ToolUIRenderer {
                     code = code,
                     language = language,
                     modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            if (variables != null && variables.isNotEmpty()) {
+                Text(text = "常驻会话变量 (${variables.size})", style = MaterialTheme.typography.labelMedium)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    variables.forEach { (k, v) ->
+                        ToolTagChip(text = "$k: ${v.jsonPrimitiveOrNull?.contentOrNull ?: v}")
+                    }
+                }
+            }
+
+            if (stagedActions.isNotEmpty()) {
+                StagedActionsPanel(
+                    batchKey = context.tool.toolCallId.ifBlank { "staged-${context.tool.hashCode()}" },
+                    conversationId = context.conversationId,
+                    actions = stagedActions,
                 )
             }
 
@@ -738,6 +1036,352 @@ object CodeExecuteToolUI : ToolUIRenderer {
             }
         }
     }
+}
+
+/**
+ * 代码模式直出的富媒体（`show_image` / `emit_file`）与批量写操作提案（`stage_action`）的内联卡片区。
+ */
+@Composable
+internal fun CodeModeDeliverablesSection(
+    tool: UIMessagePart.Tool,
+    workspaceId: String?,
+    conversationId: Uuid?,
+    modifier: Modifier = Modifier,
+) {
+    val outputJson = remember(tool) {
+        val text = tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+        runCatching { JsonInstant.parseToJsonElement(text) }.getOrNull()
+    }
+    val images = remember(tool) { tool.output.filterIsInstance<UIMessagePart.Image>() }
+    val documents = remember(tool) { tool.output.filterIsInstance<UIMessagePart.Document>() }
+    val emittedMeta = remember(outputJson) {
+        (outputJson?.jsonObjectOrNull?.get("emittedFiles") as? JsonArray)
+            ?.mapNotNull { it as? JsonObject }
+            .orEmpty()
+    }
+    val imageCaptions = remember(emittedMeta) {
+        emittedMeta
+            .filter { it["kind"]?.jsonPrimitiveOrNull?.contentOrNull == "image" }
+            .map { it["caption"]?.jsonPrimitiveOrNull?.contentOrNull }
+    }
+    val filePathsByName = remember(emittedMeta) {
+        emittedMeta
+            .filter { it["kind"]?.jsonPrimitiveOrNull?.contentOrNull == "file" }
+            .associate {
+                it["fileName"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty() to
+                    it["path"]?.jsonPrimitiveOrNull?.contentOrNull
+            }
+    }
+    val stagedActions = remember(outputJson) { parseStagedActionsFromJson(outputJson) }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        images.forEachIndexed { idx, img ->
+            val caption = imageCaptions.getOrNull(idx)
+            Surface(
+                shape = MaterialTheme.shapes.large,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 360.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    ZoomableAsyncImage(
+                        model = img.url,
+                        contentDescription = caption,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 120.dp, max = 280.dp)
+                            .clip(MaterialTheme.shapes.medium),
+                    )
+                    if (!caption.isNullOrBlank()) {
+                        Text(
+                            text = caption,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+
+        documents.forEach { doc ->
+            val fileName = doc.fileName.ifBlank { "file" }
+            val info = DeliveredWorkspaceFile(
+                fileName = fileName,
+                mimeType = resolveMimeType(fileName, doc.mime),
+                sizeBytes = null,
+                localUri = doc.url.takeIf { it.isNotBlank() },
+                workspacePath = filePathsByName[fileName],
+            )
+            DeliveredWorkspaceFileCard(
+                fileInfo = info,
+                workspaceId = workspaceId,
+            )
+        }
+
+        if (stagedActions.isNotEmpty()) {
+            StagedActionsPanel(
+                batchKey = tool.toolCallId.ifBlank { "staged-${tool.hashCode()}" },
+                conversationId = conversationId,
+                actions = stagedActions,
+            )
+        }
+    }
+}
+
+/**
+ * 模式 B：`stage_action` 批量确认面板，支持单独取消勾选、展开 JSON 参数与一键顺序执行。
+ */
+@Composable
+internal fun StagedActionsPanel(
+    batchKey: String,
+    conversationId: Uuid?,
+    actions: List<StagedToolAction>,
+    modifier: Modifier = Modifier,
+) {
+    val scope = rememberCoroutineScope()
+    val execStates by remember(batchKey) {
+        CodeModeStagedActionExecutor.stateFlowFor(batchKey)
+    }.collectAsState(initial = emptyMap())
+
+    val checkedMap = remember(batchKey, actions) {
+        mutableStateMapOf<Int, Boolean>().apply {
+            actions.forEach { put(it.index, true) }
+        }
+    }
+    val expandedMap = remember(batchKey) { mutableStateMapOf<Int, Boolean>() }
+    var running by remember(batchKey) { mutableStateOf(false) }
+
+    val remainingPending = actions.filter {
+        execStates[it.index]?.status != StagedActionExecutionItemState.Status.SUCCEEDED
+    }
+    val selectedPendingCount = remainingPending.count { checkedMap[it.index] == true }
+
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = modifier
+            .fillMaxWidth()
+            .widthIn(max = 420.dp),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "待确认批量操作 (${actions.size})",
+                    style = MaterialTheme.typography.titleSmallEmphasized,
+                )
+                val doneCount = actions.count {
+                    execStates[it.index]?.status == StagedActionExecutionItemState.Status.SUCCEEDED
+                }
+                if (doneCount > 0) {
+                    Text(
+                        text = "已完成 $doneCount/${actions.size}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = DiffAddedColor,
+                    )
+                }
+            }
+
+            actions.forEachIndexed { listIdx, action ->
+                if (listIdx > 0) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+                }
+                val itemState = execStates[action.index]
+                val isSucceeded = itemState?.status == StagedActionExecutionItemState.Status.SUCCEEDED
+                val isRunning = itemState?.status == StagedActionExecutionItemState.Status.RUNNING
+                val isExpanded = expandedMap[action.index] == true
+
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { expandedMap[action.index] = !isExpanded },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Checkbox(
+                            checked = checkedMap[action.index] == true,
+                            onCheckedChange = { checkedMap[action.index] = it },
+                            enabled = !running && !isSucceeded,
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = action.summary.ifBlank { formatDisplayToolName(action.name) },
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = formatDisplayToolName(action.name),
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        when (itemState?.status) {
+                            StagedActionExecutionItemState.Status.RUNNING ->
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            StagedActionExecutionItemState.Status.SUCCEEDED ->
+                                ToolTagChip(text = "✓ 已完成")
+                            StagedActionExecutionItemState.Status.FAILED ->
+                                ToolTagChip(text = "✕ 失败", isError = true)
+                            StagedActionExecutionItemState.Status.SKIPPED ->
+                                ToolTagChip(text = "已跳过")
+                            null -> if (action.requiresApproval) {
+                                ToolTagChip(text = "需审批")
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = isExpanded) {
+                        HighlightCodeBlock(
+                            code = JsonInstantPretty.encodeToString(action.arguments),
+                            language = "json",
+                            style = TextStyle(fontSize = 10.sp, lineHeight = 13.sp),
+                            modifier = Modifier.padding(start = 12.dp),
+                        )
+                    }
+
+                    val itemError = itemState?.error
+                    val itemPreview = itemState?.outputPreview
+                    if (!itemError.isNullOrBlank()) {
+                        Text(
+                            text = itemError,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(start = 12.dp),
+                        )
+                    } else if (!itemPreview.isNullOrBlank() && isSucceeded) {
+                        Text(
+                            text = itemPreview,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(start = 12.dp),
+                        )
+                    }
+                }
+            }
+
+            if (remainingPending.isNotEmpty()) {
+                FilledTonalButton(
+                    onClick = {
+                        if (running) return@FilledTonalButton
+                        val selected = remainingPending
+                            .filter { checkedMap[it.index] == true }
+                            .mapTo(HashSet()) { it.index }
+                        scope.launch {
+                            running = true
+                            try {
+                                CodeModeStagedActionExecutor.executeSelected(
+                                    batchKey = batchKey,
+                                    conversationId = conversationId,
+                                    actions = actions,
+                                    selectedIndices = selected,
+                                )
+                            } finally {
+                                running = false
+                            }
+                        }
+                    },
+                    enabled = !running && selectedPendingCount > 0,
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    if (running) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(
+                            imageVector = HugeIcons.Tick01,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (running) "正在执行…" else "确认执行已选（$selectedPendingCount 项）",
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 模式 A：代码模式脚本中途触发需审批工具时的实时审批弹窗（执行预算自动暂停）。
+ */
+@Composable
+internal fun CodeModeLiveApprovalDialog(
+    approval: PendingCodeModeApproval,
+    onDecision: (CodeModeApprovalDecision) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = { /* 明确要求用户点击拒绝或允许，避免误触外部意外中断脚本 */ },
+        title = {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "代码模式请求执行工具",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                Text(
+                    text = formatDisplayToolName(approval.toolName),
+                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .heightIn(max = 280.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = "当前脚本已暂停（超时倒计时已冻结），确认参数无误后再放行：",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                HighlightCodeBlock(
+                    code = JsonInstantPretty.encodeToString(approval.arguments),
+                    language = "json",
+                    style = TextStyle(fontSize = 10.sp, lineHeight = 13.sp),
+                )
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                FilledTonalButton(onClick = { onDecision(CodeModeApprovalDecision.ALLOW_ONCE) }) {
+                    Text("仅本次允许")
+                }
+                FilledTonalButton(onClick = { onDecision(CodeModeApprovalDecision.ALLOW_FOR_SCRIPT) }) {
+                    Text("本脚本允许")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { onDecision(CodeModeApprovalDecision.DENY) }) {
+                Text("拒绝", color = MaterialTheme.colorScheme.error)
+            }
+        },
+    )
 }
 
 @Composable

@@ -703,6 +703,21 @@ private fun ExportedChatMessage(
                         }
                     }
 
+                    is MessagePartBlock.CodeModeDeliverablesBlock -> {
+                        block.tool.output.filterIsInstance<UIMessagePart.Document>().forEach { doc ->
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            ) {
+                                Text(
+                                    text = doc.fileName.ifBlank { "file" },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                )
+                            }
+                        }
+                    }
+
                     is MessagePartBlock.ContentBlock -> {
                         when (val part = block.part) {
                             is UIMessagePart.Text -> {

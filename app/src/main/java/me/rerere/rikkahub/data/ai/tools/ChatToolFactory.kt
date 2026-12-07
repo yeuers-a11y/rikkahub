@@ -2,7 +2,6 @@ package me.rerere.rikkahub.data.ai.tools
 
 import android.content.Context
 import android.util.Log
-import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.ToolExecutionException
 import me.rerere.ai.core.toErrorMessageParts
@@ -17,6 +16,7 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.ToolHarnessConfig
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.files.FileFolders
+import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.MemoryRepository
@@ -30,8 +30,6 @@ import java.io.File
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatToolFactory"
-private const val MAX_TOOL_OUTPUT_CHARS = 32 * 1024
-private const val TOOL_OUTPUT_PREVIEW_CHARS = 4 * 1024
 
 // 搜索结果的体积由用户设置的结果数决定，且结果列表 UI 与引用跳转都依赖完整的 JSON 结构，不参与截断
 private val TOOLS_WITHOUT_OUTPUT_TRUNCATION = setOf("search_web")
@@ -53,6 +51,8 @@ class ChatToolFactory(
     private val skillManager: SkillManager,
     private val workspaceRepository: WorkspaceRepository,
     private val backgroundShellManager: BackgroundShellManager,
+    private val filesManager: FilesManager,
+    internal val codeModeSessionManager: CodeModeSessionManager,
 ) {
     suspend fun createTools(
         settings: Settings,
@@ -106,6 +106,14 @@ class ChatToolFactory(
         }
 
         val uniqueMcpTools = disambiguateMcpServerNames(mcpTools)
+        val shouldBuildCodeMode = settings.toolHarnessConfig.codeMode &&
+            readyWorkspace != null &&
+            workspaceTools.isNotEmpty()
+        val runtimeCapabilities = if (shouldBuildCodeMode) {
+            workspaceRepository.probeRuntimeCapabilities(readyWorkspace.entity.id)
+        } else {
+            null
+        }
         val tools = assembleChatTools(
             baseTools = baseTools,
             mcpTools = uniqueMcpTools,
@@ -115,16 +123,23 @@ class ChatToolFactory(
                 mcpManager.updateToolMetadata(serverId, toolName, metadata)
             },
             codeModeBuilder = if (readyWorkspace != null && workspaceTools.isNotEmpty()) {
-                { callableTools ->
+                { callableTools, catalogState ->
+                    CodeModeStagedActionExecutor.registerTools(conversationId, callableTools)
                     val approvalOverrides = readyWorkspace.entity.toolApprovalOverrides()
                     val defaultCwd = workspaceCwd?.let(readyWorkspace.layout::relativeToWorkspace)
                     createCodeModeTool(
                         workspaceId = readyWorkspace.entity.id,
+                        conversationId = conversationId,
                         layout = readyWorkspace.layout,
                         defaultCwd = defaultCwd,
                         needsShellApproval = { resolveWorkspaceToolApproval("workspace_shell", approvalOverrides) },
                         workspaceRepository = workspaceRepository,
                         callableTools = callableTools,
+                        catalogState = catalogState,
+                        runtimeCapabilities = runtimeCapabilities,
+                        sessionManager = codeModeSessionManager,
+                        filesManager = filesManager,
+                        approvalCoordinator = CodeModeApprovalCoordinator.global,
                     )
                 }
             } else {
@@ -132,50 +147,127 @@ class ChatToolFactory(
             },
         )
 
-        // 过长的输出存成文件让模型用 shell 按需读取；没有 shell 时模型读不到文件，只能原样返回。
-        // 文件放在本机, 只有本地 Rootfs 挂载了 /tool_outputs, 远程工作区同样读不到
-        val canReadToolOutputs = workspaceTools.isNotEmpty() &&
-            readyWorkspace?.entity?.capabilities()?.rootfs == true
-        return if (canReadToolOutputs) tools.map(::withOutputTruncation) else tools
+        val codeModeActive =
+            settings.toolHarnessConfig.codeMode && readyWorkspace != null && workspaceTools.isNotEmpty()
+        val outputTruncationMode = when {
+            readyWorkspace != null && workspaceTools.isNotEmpty() && readyWorkspace.entity.capabilities().rootfs ->
+                OutputTruncationMode.LocalRootfs(codeModeEnabled = codeModeActive)
+            readyWorkspace != null && workspaceTools.isNotEmpty() ->
+                OutputTruncationMode.RemoteSsh(
+                    workspaceId = readyWorkspace.entity.id,
+                    workspaceDir = readyWorkspace.layout.workspaceDir,
+                    codeModeEnabled = codeModeActive,
+                )
+            else -> OutputTruncationMode.NoWorkspace
+        }
+        return tools.map { withOutputTruncation(it, outputTruncationMode) }
     }
 
-    private fun withOutputTruncation(tool: Tool): Tool {
+    private sealed interface OutputTruncationMode {
+        data class LocalRootfs(val codeModeEnabled: Boolean) : OutputTruncationMode
+        data class RemoteSsh(
+            val workspaceId: String,
+            val workspaceDir: String,
+            val codeModeEnabled: Boolean,
+        ) : OutputTruncationMode
+        data object NoWorkspace : OutputTruncationMode
+    }
+
+    private fun withOutputTruncation(tool: Tool, mode: OutputTruncationMode): Tool {
         if (tool.name in TOOLS_WITHOUT_OUTPUT_TRUNCATION) return tool
         val execute = tool.execute
         return tool.copy(execute = { input ->
             val output = try {
                 execute(input)
             } catch (e: ToolExecutionException) {
-                // MCP/工具主动上报的错误同样纳入 32KB 落盘截断，防止超大错误体绕过保护撑爆上下文与数据库
+                // MCP/工具主动上报的错误同样纳入 32KB 落盘/结构化截断，防止超大错误体绕过保护撑爆上下文与数据库
                 e.toErrorMessageParts()
             }
-            truncateOutput(output)
+            truncateOutput(output, mode)
         })
     }
 
-    private fun truncateOutput(output: List<UIMessagePart>): List<UIMessagePart> {
+    private suspend fun truncateOutput(
+        output: List<UIMessagePart>,
+        mode: OutputTruncationMode,
+    ): List<UIMessagePart> {
         val textParts = output.filterIsInstance<UIMessagePart.Text>()
         val totalChars = textParts.sumOf { it.text.length }
         if (totalChars <= MAX_TOOL_OUTPUT_CHARS) return output
 
-        val fileName = "${Uuid.random()}.txt"
-        Log.i(TAG, "truncateOutput: saving $totalChars chars to $fileName")
         val fullText = textParts.joinToString("\n") { it.text }
-        val outputDir = File(context.filesDir, FileFolders.TOOL_OUTPUTS).apply { mkdirs() }
-        File(outputDir, fileName).writeText(fullText)
+        val nonTextParts = output.filter { it !is UIMessagePart.Text }
 
-        return listOf(
-            UIMessagePart.Text(
-                buildString {
-                    appendLine("[Tool output truncated: $totalChars characters total]")
-                    appendLine("Full output saved to: /tool_outputs/$fileName")
-                    appendLine("Use shell to read: `cat /tool_outputs/$fileName`")
-                    appendLine("Use shell to search: `grep \"pattern\" /tool_outputs/$fileName`")
-                    appendLine()
-                    append(fullText.take(TOOL_OUTPUT_PREVIEW_CHARS))
+        return when (mode) {
+            is OutputTruncationMode.LocalRootfs -> {
+                val fileName = "${Uuid.random()}.txt"
+                Log.i(TAG, "truncateOutput(local): saving $totalChars chars to /tool_outputs/$fileName")
+                val outputDir = File(context.filesDir, FileFolders.TOOL_OUTPUTS).apply { mkdirs() }
+                File(outputDir, fileName).writeText(fullText)
+                listOf(
+                    UIMessagePart.Text(
+                        buildString {
+                            appendLine("[Tool output truncated: $totalChars characters total]")
+                            appendLine("Full output saved to: /tool_outputs/$fileName")
+                            appendLine(
+                                "Use shell to read: `cat /tool_outputs/$fileName` or `grep \"pattern\" /tool_outputs/$fileName`"
+                            )
+                            if (mode.codeModeEnabled) {
+                                appendLine("Or in `$CODE_EXECUTE_TOOL_NAME`: `open('/tool_outputs/$fileName').read()`")
+                            }
+                            appendLine()
+                            append(fullText.take(TOOL_OUTPUT_PREVIEW_CHARS))
+                        }
+                    )
+                ) + nonTextParts
+            }
+
+            is OutputTruncationMode.RemoteSsh -> {
+                val fileName = "${Uuid.random()}.txt"
+                val remotePath = "${mode.workspaceDir.trimEnd('/')}/.code_mode_cache/tool_outputs/$fileName"
+                val saved = runCatching {
+                    workspaceRepository.writeAbsoluteText(
+                        id = mode.workspaceId,
+                        path = remotePath,
+                        text = fullText,
+                        overwrite = true,
+                    )
+                    true
+                }.onFailure { err ->
+                    Log.w(
+                        TAG,
+                        "truncateOutput(ssh): failed to write $remotePath, falling back to inline structured truncation",
+                        err
+                    )
+                }.getOrDefault(false)
+
+                if (saved) {
+                    Log.i(TAG, "truncateOutput(ssh): saved $totalChars chars to $remotePath")
+                    listOf(
+                        UIMessagePart.Text(
+                            buildString {
+                                appendLine("[Tool output truncated: $totalChars characters total]")
+                                appendLine("Full output saved to remote workspace: $remotePath")
+                                if (mode.codeModeEnabled) {
+                                    appendLine(
+                                        "In `$CODE_EXECUTE_TOOL_NAME`, read & filter it directly: `open('$remotePath').read()` (or `json.load(open('$remotePath'))`)"
+                                    )
+                                }
+                                appendLine(
+                                    "Or use shell: `head -n 80 '$remotePath'` / `grep \"pattern\" '$remotePath'`"
+                                )
+                                appendLine()
+                                append(fullText.take(TOOL_OUTPUT_PREVIEW_CHARS))
+                            }
+                        )
+                    ) + nonTextParts
+                } else {
+                    truncateToolOutputForNoWorkspace(output)
                 }
-            )
-        ) + output.filter { it !is UIMessagePart.Text }
+            }
+
+            OutputTruncationMode.NoWorkspace -> truncateToolOutputForNoWorkspace(output)
+        }
     }
 
     private data class ReadyWorkspace(
@@ -238,7 +330,7 @@ internal fun assembleChatTools(
         toolName: String,
         args: kotlinx.serialization.json.JsonObject
     ) -> List<UIMessagePart>,
-    codeModeBuilder: ((callableTools: Map<String, Tool>) -> Tool)?,
+    codeModeBuilder: ((callableTools: Map<String, Tool>, catalogState: SharedToolCatalogState) -> Tool)?,
     onUpdateToolMetadata: (
         suspend (
             serverId: Uuid,
@@ -255,13 +347,22 @@ internal fun assembleChatTools(
     val shouldEnableCodeMode = harness.codeMode && codeModeBuilder != null
 
     val mcpCatalogEntries = mcpTools.map { (serverId, serverName, tool) ->
-        CatalogToolEntry(
+        val fullToolName = "mcp__${serverName}__${tool.name}"
+        val rawEntry = CatalogToolEntry(
             tool = Tool(
-                name = "mcp__${serverName}__${tool.name}",
+                name = fullToolName,
                 description = tool.description ?: "",
                 parameters = { tool.inputSchema },
                 needsApproval = { tool.needsApproval },
-                execute = { callMcpTool(serverId, tool.name, it.jsonObject) },
+                execute = { rawInput ->
+                    val rawArgs = coerceArgumentsObject(rawInput)
+                    val normalized = normalizeArgumentsForSchema(tool.inputSchema, rawArgs)
+                    if (normalized.coercions.isNotEmpty()) {
+                        ToolHarnessMetrics.global.recordArgumentCoercions(fullToolName, normalized.coercions)
+                        logArgumentCoercions("mcp_direct", fullToolName, normalized.coercions)
+                    }
+                    callMcpTool(serverId, tool.name, normalized.arguments)
+                },
             ),
             server = serverName,
             serverId = serverId,
@@ -270,27 +371,43 @@ internal fun assembleChatTools(
             annotations = tool.annotations,
             initialMetadata = tool.localMetadata,
         )
+        val isPinned = shouldDeferMcp && matchesPinnedToolPattern(rawEntry, harness.pinnedTools)
+        if (isPinned) rawEntry.copy(deferred = false) else rawEntry
     }
+
+    val fullCatalog = mcpCatalogEntries + baseTools
+        .filter(::isCallableInCodeMode)
+        .map { tool ->
+            CatalogToolEntry(
+                tool = tool,
+                server = null,
+                shortName = tool.name,
+                deferred = false,
+            )
+        }
+    val sharedCatalogState = createSharedToolCatalogState(
+        catalog = fullCatalog,
+        synonymMap = harness.synonymMap,
+    )
 
     return buildList {
         addAll(baseTools)
 
         if (shouldDeferMcp) {
-            // 延迟加载模式：MCP 工具不直接进入顶层 tools 数组，改由固定元工具 search_tools / call_tool / annotate_tool 代理以保持 Prompt Cache
-            val catalog = mcpCatalogEntries + baseTools
-                .filter(::isCallableInCodeMode)
-                .map { tool ->
-                    CatalogToolEntry(
-                        tool = tool,
-                        server = null,
-                        shortName = tool.name,
-                        deferred = false,
-                    )
-                }
+            // Pinned 高频核心工具按名称升序直出顶层 tools 数组，保证 Prompt Cache 稳定性
+            val pinnedDirectTools = mcpCatalogEntries
+                .filter { !it.deferred }
+                .map { it.tool }
+                .sortedBy { it.name }
+            addAll(pinnedDirectTools)
+
+            // 剩余延迟加载的 MCP 工具由固定元工具 search_tools / call_tool / annotate_tool 代理
             addAll(
                 createOnDemandTools(
-                    catalog = catalog,
+                    catalog = fullCatalog,
                     codeModeEnabled = shouldEnableCodeMode,
+                    synonymMap = harness.synonymMap,
+                    sharedState = sharedCatalogState,
                     onUpdateToolMetadata = onUpdateToolMetadata,
                 )
             )
@@ -302,7 +419,7 @@ internal fun assembleChatTools(
             val callableTools = (mcpCatalogEntries.map { it.tool } + baseTools)
                 .filter(::isCallableInCodeMode)
                 .associateBy { it.name }
-            add(codeModeBuilder(callableTools))
+            add(codeModeBuilder(callableTools, sharedCatalogState))
         }
     }
 }

@@ -53,6 +53,7 @@ class WorkspaceRepository(
     private val rootfsInstaller: RootfsInstaller,
     private val settingsStore: SettingsStore,
     private val sshPool: SshConnectionPool,
+    private val onWorkspaceReset: (workspaceId: String) -> Unit = {},
 ) {
     private data class UploadedFileCacheKey(
         val workspaceId: String,
@@ -64,6 +65,42 @@ class WorkspaceRepository(
 
     // 同一轮多步工具调用或后续轮次重复触发输入转换时，已上传过的附件直接命中缓存，避免重复走 SFTP
     private val sshUploadCache = ConcurrentHashMap<UploadedFileCacheKey, String>()
+
+    // 工作区运行时能力预探测缓存（python3 / node / 已装常见包），避免每次对话重复探测
+    private val runtimeCapabilitiesCache = ConcurrentHashMap<String, WorkspaceRuntimeCapabilities>()
+
+    fun invalidateRuntimeCapabilities(workspaceId: String) {
+        runtimeCapabilitiesCache.remove(workspaceId)
+    }
+
+    /**
+     * 轻量探测并缓存工作区运行时环境（python3 / node 版本与常见数据分析包，含 `.py_packages` 隔离目录）。
+     * 探测限时 5 秒，失败时不抛异常且不缓存瞬时错误，保证聊天启动平滑降级。
+     */
+    suspend fun probeRuntimeCapabilities(
+        workspaceId: String,
+        forceRefresh: Boolean = false,
+    ): WorkspaceRuntimeCapabilities? {
+        if (!forceRefresh) {
+            runtimeCapabilitiesCache[workspaceId]?.let { return it }
+        }
+        val workspace = dao.getById(workspaceId) ?: return null
+        if (workspace.shellStatus != WorkspaceShellStatus.READY.name) return null
+        val workspaceLayout = layout(workspaceId) ?: return null
+        val probeCmd = buildRuntimeProbeCommand(workspaceLayout.workspaceDir)
+        val result = runCatching {
+            executeCommand(
+                id = workspaceId,
+                command = probeCmd,
+                cwd = "",
+                timeoutMillis = RUNTIME_PROBE_TIMEOUT_MS,
+            )
+        }.getOrNull() ?: return null
+        if (result.timedOut) return null
+        val parsed = parseRuntimeCapabilitiesOutput(result.stdout) ?: return null
+        runtimeCapabilitiesCache[workspaceId] = parsed
+        return parsed
+    }
 
     fun listFlow(): Flow<List<WorkspaceEntity>> = dao.listFlow()
 
@@ -150,6 +187,8 @@ class WorkspaceRepository(
             )
         }
         dao.upsert(workspace)
+        runtimeCapabilitiesCache.remove(workspace.id)
+        onWorkspaceReset(workspace.id)
         withContext(Dispatchers.IO) { sshPool.close(workspace.id) }
         return workspace
     }
@@ -231,6 +270,8 @@ class WorkspaceRepository(
                 rootfsInstaller.install(workspace.root, url, onProgress)
             }
             updateShellState(workspace, WorkspaceShellStatus.READY.name)
+            runtimeCapabilitiesCache.remove(workspace.id)
+            onWorkspaceReset(workspace.id)
             return true
         } catch (e: CancellationException) {
             withContext(NonCancellable) {
@@ -439,6 +480,8 @@ class WorkspaceRepository(
     suspend fun delete(id: String): Boolean {
         val workspace = dao.getById(id) ?: return false
         dao.deleteById(id)
+        runtimeCapabilitiesCache.remove(id)
+        onWorkspaceReset(id)
         withContext(Dispatchers.IO) {
             sshPool.close(id)
             manager.deleteWorkspace(workspace.root)
@@ -643,5 +686,101 @@ class WorkspaceRepository(
     companion object {
         private const val TAG = "WorkspaceRepository"
         private const val MAX_PREVIEW_BYTES = 512L * 1024
+        private const val RUNTIME_PROBE_TIMEOUT_MS = 5_000L
     }
+}
+
+data class WorkspaceRuntimeCapabilities(
+    val hasPython3: Boolean,
+    val pythonVersion: String? = null,
+    val hasNode: Boolean,
+    val nodeVersion: String? = null,
+    val installedPyPackages: Set<String> = emptySet(),
+)
+
+private val PROBED_PY_PACKAGES = listOf(
+    "pandas",
+    "numpy",
+    "openpyxl",
+    "matplotlib",
+    "PIL",
+    "requests",
+    "scipy",
+    "bs4",
+    "yaml",
+    "docx",
+    "pypdf",
+    "fitz",
+    "xlsxwriter",
+)
+
+internal fun buildRuntimeProbeCommand(workspaceDir: String): String {
+    val quotedWs = "'" + workspaceDir.trim().trimEnd('/').replace("'", "'\\''") + "'"
+    val pkgListLiteral = PROBED_PY_PACKAGES.joinToString(",") { "\"$it\"" }
+    return """
+        _ws=$quotedWs
+        _pypkg="${'$'}_ws/.py_packages"
+        if [ -d "${'$'}_pypkg" ]; then PYTHONPATH="${'$'}{PYTHONPATH:+${'$'}PYTHONPATH:}${'$'}_pypkg"; export PYTHONPATH; fi
+        if command -v python3 >/dev/null 2>&1; then
+            python3 -c 'import sys, importlib.util; print("PY:" + ".".join(map(str, sys.version_info[:3]))); pkgs=[$pkgListLiteral]; found=[p for p in pkgs if importlib.util.find_spec(p) is not None]; print("PKGS:" + ",".join(sorted(found)))' 2>/dev/null || echo "PY:yes"
+        else
+            echo "PY:no"
+        fi
+        if command -v node >/dev/null 2>&1; then
+            echo "NODE:${'$'}(node -v 2>/dev/null || echo yes)"
+        else
+            echo "NODE:no"
+        fi
+    """.trimIndent()
+}
+
+internal fun parseRuntimeCapabilitiesOutput(stdout: String): WorkspaceRuntimeCapabilities? {
+    var sawMarker = false
+    var hasPython3 = false
+    var pythonVersion: String? = null
+    var hasNode = false
+    var nodeVersion: String? = null
+    val packages = LinkedHashSet<String>()
+
+    stdout.lineSequence().forEach { rawLine ->
+        val line = rawLine.trim()
+        when {
+            line.startsWith("PY:") -> {
+                sawMarker = true
+                val value = line.removePrefix("PY:").trim()
+                if (value.isNotEmpty() && !value.equals("no", ignoreCase = true)) {
+                    hasPython3 = true
+                    if (!value.equals("yes", ignoreCase = true)) {
+                        pythonVersion = value
+                    }
+                }
+            }
+            line.startsWith("PKGS:") -> {
+                sawMarker = true
+                line.removePrefix("PKGS:")
+                    .split(',')
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() }
+                    .forEach { packages += it }
+            }
+            line.startsWith("NODE:") -> {
+                sawMarker = true
+                val value = line.removePrefix("NODE:").trim()
+                if (value.isNotEmpty() && !value.equals("no", ignoreCase = true)) {
+                    hasNode = true
+                    if (!value.equals("yes", ignoreCase = true)) {
+                        nodeVersion = value
+                    }
+                }
+            }
+        }
+    }
+    if (!sawMarker) return null
+    return WorkspaceRuntimeCapabilities(
+        hasPython3 = hasPython3,
+        pythonVersion = pythonVersion,
+        hasNode = hasNode,
+        nodeVersion = nodeVersion,
+        installedPyPackages = packages.toSortedSet(),
+    )
 }

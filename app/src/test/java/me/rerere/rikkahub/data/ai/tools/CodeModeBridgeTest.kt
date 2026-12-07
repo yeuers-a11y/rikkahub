@@ -8,6 +8,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
@@ -1052,4 +1053,366 @@ class CodeModeBridgeTest {
         assertEquals(ocrSearch, CodeModeBridge.resolveAllowedTool("ocr.search", allowed))
         assertNull(CodeModeBridge.resolveAllowedTool("   ", allowed))
     }
+
+    @Test
+    fun `rpc v2 inspect works without consuming maxToolCalls quota and streams progress frames`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+
+        val searchVouchers = Tool(
+            name = "mcp__Finance__search_vouchers",
+            description = "查询凭证列表",
+            parameters = {
+                InputSchema.Obj(
+                    properties = buildJsonObject {
+                        put("book_id", buildJsonObject { put("type", "string") })
+                        put("limit", buildJsonObject { put("type", "integer") })
+                    },
+                    required = listOf("book_id"),
+                )
+            },
+            execute = { listOf(UIMessagePart.Text("""{"items":[1,2]}""")) },
+        )
+        val catalogState = createSharedToolCatalogState(
+            listOf(
+                CatalogToolEntry(
+                    tool = searchVouchers,
+                    server = "Finance",
+                    shortName = "search_vouchers",
+                    deferred = true,
+                )
+            )
+        )
+        val liveSnapshots = java.util.Collections.synchronizedList(mutableListOf<CodeModeLiveState>())
+
+        val execResult = CodeModeBridge.execute(
+            code = """
+                progress("正在检索工具", 1, 3)
+                found = search_tools(query="凭证", detail="compact")
+                schema_info = mcp.Finance.search_vouchers.schema()
+                progress("正在查询数据", 2, 3)
+                # maxToolCalls=1: 两次 inspect 不得消耗配额，真正调用 1 次应当成功
+                res = mcp.Finance.search_vouchers(book_id="b1")
+                progress("完成", 3, 3)
+                {
+                    "foundCount": len(found["tools"]),
+                    "sig": schema_info["tools"][0]["signature"],
+                    "items": res["items"],
+                }
+            """.trimIndent(),
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+            timeoutMillis = 15_000L,
+            allowedTools = mapOf(searchVouchers.name to searchVouchers),
+            maxToolCalls = 1,
+            catalogState = catalogState,
+            onLiveState = { liveSnapshots += it },
+            startProcess = ::startHostProcess,
+        )
+
+        assertTrue("Expected ok=true, error=${execResult.error}", execResult.ok)
+        val obj = execResult.result.jsonObject
+        assertEquals(1, obj["foundCount"]!!.jsonPrimitive.int)
+        assertEquals("(book_id: string, limit?: int)", obj["sig"]!!.jsonPrimitive.content)
+        assertEquals(listOf(1, 2), obj["items"]!!.jsonArray.map { it.jsonPrimitive.int })
+        assertEquals(1, execResult.toolCalls.size)
+        assertTrue(
+            "Expected progress frames in live snapshots, got $liveSnapshots",
+            liveSnapshots.any { it.progressMessage == "正在核对" || it.progressMessage == "正在查询数据" && it.progressCurrent == 2 && it.progressTotal == 3 }
+        )
+    }
+
+    @Test
+    fun `rpc v2 emit blocks path traversal and bad image extensions while delivering valid artifacts`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+        val wsDir = tempFolder.root.absolutePath
+        val chartFile = File(tempFolder.root, "charts/cashflow.png").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
+        }
+
+        val execResult = CodeModeBridge.execute(
+            code = """
+                traversal_code = None
+                try:
+                    show_image("../../etc/passwd")
+                except ToolError as e:
+                    traversal_code = e.code
+
+                bad_ext_code = None
+                try:
+                    show_image("charts/report.exe")
+                except ToolError as e:
+                    bad_ext_code = e.code
+
+                ok_emit = show_image("charts/cashflow.png", caption="现金流趋势")
+                {"traversalCode": traversal_code, "badExtCode": bad_ext_code, "emitted": ok_emit["emitted"]}
+            """.trimIndent(),
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+            timeoutMillis = 15_000L,
+            allowedTools = emptyMap(),
+            workspaceDir = wsDir,
+            onEmit = { kind, resolvedPath, _ ->
+                assertEquals("image", kind)
+                assertEquals(chartFile.canonicalPath, File(resolvedPath).canonicalPath)
+                CodeModeEmitOutcome(
+                    part = UIMessagePart.Image(url = "file://$resolvedPath"),
+                    fileName = "cashflow.png",
+                    mimeType = "image/png",
+                    sizeBytes = chartFile.length(),
+                )
+            },
+            startProcess = ::startHostProcess,
+        )
+
+        assertTrue("Expected ok=true, error=${execResult.error}", execResult.ok)
+        val obj = execResult.result.jsonObject
+        assertEquals("security_error", obj["traversalCode"]!!.jsonPrimitive.content)
+        assertEquals("invalid_arguments", obj["badExtCode"]!!.jsonPrimitive.content)
+        assertTrue(obj["emitted"]!!.jsonPrimitive.boolean)
+        assertEquals(1, execResult.extraParts.filterIsInstance<UIMessagePart.Image>().size)
+        assertEquals(1, execResult.emittedFiles.size)
+        assertEquals("现金流趋势", execResult.emittedFiles.single().caption)
+    }
+
+    @Test
+    fun `js callToolsParallel enforces bounded concurrency and preserves order with returnErrors`() = runBlocking {
+        assumeTrue("node not installed", hasCommand("node"))
+        val inFlight = AtomicInteger(0)
+        val peakInFlight = AtomicInteger(0)
+
+        val slowEcho = Tool(
+            name = "mcp__Demo__get_item",
+            description = "Slow read",
+            execute = { args ->
+                val idx = args.jsonObject["idx"]?.jsonPrimitive?.int ?: 0
+                val cur = inFlight.incrementAndGet()
+                peakInFlight.accumulateAndGet(cur) { prev, next -> maxOf(prev, next) }
+                try {
+                    delay(60)
+                    if (idx == 3) throw ToolExecutionException("not found", code = "not_found")
+                    listOf(UIMessagePart.Text("""{"idx":$idx}"""))
+                } finally {
+                    inFlight.decrementAndGet()
+                }
+            },
+        )
+
+        val execResult = CodeModeBridge.execute(
+            code = """
+                const calls = [0, 1, 2, 3, 4, 5].map((i) => ["mcp__Demo__get_item", { idx: i }]);
+                const results = await callToolsParallel(calls, { concurrency: 2, returnErrors: true });
+                return results;
+            """.trimIndent(),
+            language = CodeModeLanguage.JAVASCRIPT,
+            cwd = "",
+            timeoutMillis = 15_000L,
+            allowedTools = mapOf(slowEcho.name to slowEcho),
+            startProcess = ::startHostProcess,
+        )
+
+        assertTrue("JS failed: ${execResult.error}", execResult.ok)
+        assertTrue("Expected peak concurrency <= 2, got ${peakInFlight.get()}", peakInFlight.get() <= 2)
+        val arr = execResult.result.jsonArray
+        assertEquals(6, arr.size)
+        assertTrue(arr[0].jsonObject["ok"]!!.jsonPrimitive.boolean)
+        assertEquals(0, arr[0].jsonObject["result"]!!.jsonObject["idx"]!!.jsonPrimitive.int)
+        assertFalse(arr[3].jsonObject["ok"]!!.jsonPrimitive.boolean)
+        assertEquals("not_found", arr[3].jsonObject["error"]!!.jsonObject["code"]!!.jsonPrimitive.content)
+        assertEquals(5, arr[5].jsonObject["result"]!!.jsonObject["idx"]!!.jsonPrimitive.int)
+    }
+
+    @Test
+    fun `read-only tool retries on timeout while mutating tool never retries`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+        val readAttempts = AtomicInteger(0)
+        val writeAttempts = AtomicInteger(0)
+
+        val flakyRead = Tool(
+            name = "mcp__Finance__get_balance",
+            description = "Read balance",
+            execute = {
+                val n = readAttempts.incrementAndGet()
+                if (n == 1) throw ToolExecutionException("upstream timeout", code = "timeout")
+                listOf(UIMessagePart.Text("""{"balance":100,"attempt":$n}"""))
+            },
+        )
+        val flakyWrite = Tool(
+            name = "mcp__Finance__create_voucher",
+            description = "Create voucher",
+            execute = {
+                writeAttempts.incrementAndGet()
+                throw ToolExecutionException("upstream timeout", code = "timeout")
+            },
+        )
+
+        val execResult = CodeModeBridge.execute(
+            code = """
+                read_res = mcp.Finance.get_balance(_retries=2)
+                write_err = None
+                try:
+                    mcp.Finance.create_voucher(_retries=2)
+                except ToolError as e:
+                    write_err = e.code
+                {"attempt": read_res["attempt"], "writeErr": write_err}
+            """.trimIndent(),
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+            timeoutMillis = 15_000L,
+            allowedTools = mapOf(flakyRead.name to flakyRead, flakyWrite.name to flakyWrite),
+            startProcess = ::startHostProcess,
+        )
+
+        assertTrue("Expected ok=true, error=${execResult.error}", execResult.ok)
+        assertEquals(2, readAttempts.get())
+        assertEquals(1, writeAttempts.get())
+        val obj = execResult.result.jsonObject
+        assertEquals(2, obj["attempt"]!!.jsonPrimitive.int)
+        assertEquals("timeout", obj["writeErr"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `live approval pauses deadline, supports ALLOW_ONCE, ALLOW_FOR_SCRIPT, DENY, and stage_action validates schema`() =
+        runBlocking {
+            assumeTrue("python3 not installed", hasCommand("python3"))
+            val approvalPrompts = AtomicInteger(0)
+            val approvedTool = Tool(
+                name = "mcp__Finance__post_voucher",
+                description = "Post voucher",
+                parameters = {
+                    InputSchema.Obj(
+                        properties = buildJsonObject {
+                            put("voucher_id", buildJsonObject { put("type", "string") })
+                        },
+                        required = listOf("voucher_id"),
+                    )
+                },
+                needsApproval = { true },
+                execute = { args ->
+                    val id = args.jsonObject["voucher_id"]!!.jsonPrimitive.content
+                    listOf(UIMessagePart.Text("""{"posted":"$id"}"""))
+                },
+            )
+            val denyTool = Tool(
+                name = "mcp__Finance__delete_voucher",
+                description = "Delete voucher",
+                needsApproval = { true },
+                execute = { listOf(UIMessagePart.Text("deleted")) },
+            )
+
+            val execResult = CodeModeBridge.execute(
+                code = """
+                    # First call triggers ALLOW_FOR_SCRIPT (pausing deadline longer than script timeout!)
+                    r1 = mcp.Finance.post_voucher(voucher_id="v1")
+                    # Second call reuses ALLOW_FOR_SCRIPT without prompting again
+                    r2 = mcp.Finance.post_voucher(voucher_id="v2")
+                    # Denied call raises ToolError(code="user_rejected")
+                    denied_code = None
+                    try:
+                        mcp.Finance.delete_voucher()
+                    except ToolError as e:
+                        denied_code = e.code
+
+                    # stage_action validates required args immediately
+                    bad_stage_code = None
+                    try:
+                        stage_action("mcp__Finance__post_voucher", {}, summary="missing id")
+                    except ToolError as e:
+                        bad_stage_code = e.code
+
+                    staged = stage_action("mcp__Finance__post_voucher", {"voucher_id": "v3"}, summary="过账凭证 v3")
+                    {"r1": r1["posted"], "r2": r2["posted"], "deniedCode": denied_code, "badStageCode": bad_stage_code, "stagedIdx": staged["index"]}
+                """.trimIndent(),
+                language = CodeModeLanguage.PYTHON,
+                cwd = "",
+                timeoutMillis = 1_500L,
+                allowedTools = mapOf(approvedTool.name to approvedTool, denyTool.name to denyTool),
+                requestApproval = { name, _ ->
+                    approvalPrompts.incrementAndGet()
+                    // 模拟用户思考审批 1.6s（超过脚本总超时 1.5s），验证 PausableDeadline 冻结预算不误超时
+                    if (name == approvedTool.name) {
+                        delay(1_600L)
+                        CodeModeApprovalDecision.ALLOW_FOR_SCRIPT
+                    } else {
+                        CodeModeApprovalDecision.DENY
+                    }
+                },
+                startProcess = ::startHostProcess,
+            )
+
+            assertTrue("Expected ok=true despite approval pause, error=${execResult.error}", execResult.ok)
+            assertFalse(execResult.timedOut)
+            // post_voucher 仅提示 1 次（第二次走本脚本白名单）+ delete_voucher 提示 1 次 = 2 次
+            assertEquals(2, approvalPrompts.get())
+            val obj = execResult.result.jsonObject
+            assertEquals("v1", obj["r1"]!!.jsonPrimitive.content)
+            assertEquals("v2", obj["r2"]!!.jsonPrimitive.content)
+            assertEquals("user_rejected", obj["deniedCode"]!!.jsonPrimitive.content)
+            assertEquals("invalid_arguments", obj["badStageCode"]!!.jsonPrimitive.content)
+            assertEquals(0, obj["stagedIdx"]!!.jsonPrimitive.int)
+            assertEquals(1, execResult.stagedActions.size)
+            assertEquals("过账凭证 v3", execResult.stagedActions.single().summary)
+            assertTrue(execResult.stagedActions.single().requiresApproval)
+        }
+
+    @Test
+    fun `code_execute call_tool and stage_action normalize drifted primitive types while rejecting invalid ones`() =
+        runBlocking {
+            assumeTrue("python3 not installed", hasCommand("python3"))
+            val ledgerTool = Tool(
+                name = "mcp__Finance__query_ledger_detail",
+                description = "Query ledger detail",
+                parameters = {
+                    InputSchema.Obj(
+                        properties = buildJsonObject {
+                            put("book", buildJsonObject { put("type", "integer") })
+                            put("subject_code", buildJsonObject {
+                                put("anyOf", buildJsonArray {
+                                    add(buildJsonObject { put("type", "string") })
+                                    add(buildJsonObject { put("type", "null") })
+                                })
+                            })
+                        },
+                        required = listOf("book"),
+                    )
+                },
+                execute = { args ->
+                    val obj = args.jsonObject
+                    val codeElem = obj["subject_code"]!!.jsonPrimitive
+                    val bookElem = obj["book"]!!.jsonPrimitive
+                    assertTrue(codeElem.isString)
+                    assertFalse(bookElem.isString)
+                    listOf(UIMessagePart.Text("""{"book":${bookElem.int},"subject_code":"${codeElem.content}"}"""))
+                },
+            )
+
+            val execResult = CodeModeBridge.execute(
+                code = """
+                    ok = mcp.Finance.query_ledger_detail(book="30", subject_code=122114)
+                    staged = stage_action("mcp__Finance__query_ledger_detail", {"book": "30", "subject_code": 2202}, summary="query 2202")
+                    bad_code = None
+                    try:
+                        mcp.Finance.query_ledger_detail(book="not_int", subject_code=122114)
+                    except ToolError as e:
+                        bad_code = e.code
+                    {"book": ok["book"], "code": ok["subject_code"], "stagedIdx": staged["index"], "badCode": bad_code}
+                """.trimIndent(),
+                language = CodeModeLanguage.PYTHON,
+                cwd = "",
+                timeoutMillis = 15_000L,
+                allowedTools = mapOf(ledgerTool.name to ledgerTool),
+                startProcess = ::startHostProcess,
+            )
+
+            assertTrue("Expected ok=true, error=${execResult.error}", execResult.ok)
+            val obj = execResult.result.jsonObject
+            assertEquals(30, obj["book"]!!.jsonPrimitive.int)
+            assertEquals("122114", obj["code"]!!.jsonPrimitive.content)
+            assertEquals(0, obj["stagedIdx"]!!.jsonPrimitive.int)
+            assertEquals("invalid_arguments", obj["badCode"]!!.jsonPrimitive.content)
+            val stagedArgs = execResult.stagedActions.single().arguments
+            assertEquals(30, stagedArgs["book"]!!.jsonPrimitive.int)
+            assertEquals("2202", stagedArgs["subject_code"]!!.jsonPrimitive.content)
+            assertTrue(stagedArgs["subject_code"]!!.jsonPrimitive.isString)
+        }
 }

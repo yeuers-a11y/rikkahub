@@ -123,6 +123,10 @@ data class ToolHarnessConfig(
     val onDemandThreshold: Int = 8,
     /** 开启后，当助手绑定就绪的工作区时注入 code_execute 工具，用 Python/Node.js 编排 MCP 与内置工具 */
     val codeMode: Boolean = true,
+    // 高频核心工具直出清单：命中规则的 MCP 工具直接放顶层 tools 数组，无需按需搜索；支持 "mcp__server__tool" / "server/tool" / "server/*"
+    val pinnedTools: List<String> = emptyList(),
+    /** 跨语言/领域检索扩展词典（如 {"发票": ["invoice", "receipt"]}），合并进内置词典 */
+    val synonymMap: Map<String, List<String>> = emptyMap(),
 )
 
 @Serializable

@@ -60,6 +60,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import me.rerere.rikkahub.data.ai.tools.CodeModeApprovalCoordinator
+import me.rerere.rikkahub.ui.components.message.tools.CodeModeLiveApprovalDialog
 import me.rerere.ui.components.RikkaConfirmDialog
 import me.rerere.ui.toast.ToastType
 import dev.chrisbanes.haze.HazeState
@@ -490,6 +492,19 @@ private fun ChatPageContent(
                 },
                 onConversationSystemPromptChange = { newPrompt ->
                     vm.updateConversationSystemPrompt(newPrompt)
+                },
+            )
+        }
+
+        val pendingCodeModeApproval by remember(conversation.id) {
+            CodeModeApprovalCoordinator.global.flowFor(conversation.id)
+        }.collectAsStateWithLifecycle(initialValue = null)
+
+        pendingCodeModeApproval?.let { approval ->
+            CodeModeLiveApprovalDialog(
+                approval = approval,
+                onDecision = { decision ->
+                    CodeModeApprovalCoordinator.global.respond(approval.id, decision)
                 },
             )
         }

@@ -2,13 +2,16 @@ package me.rerere.rikkahub.data.ai.tools
 
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
@@ -19,6 +22,13 @@ import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlin.math.floor
+
+private const val MAX_NORMALIZATION_DEPTH = 16
+private const val MAX_VALUE_PREVIEW_CHARS = 40
+private const val MAX_SAFE_IEEE754_INT = 9_007_199_254_740_991.0
+private val STRICT_INTEGER_REGEX = Regex("^[+-]?\\d+$")
+private val STRICT_NUMBER_REGEX = Regex("^[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?$")
 
 private val LOCAL_TIME_FORMATTER: DateTimeFormatter =
     DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", Locale.US)
@@ -203,7 +213,653 @@ internal fun findMissingRequiredParameters(schema: InputSchema?, args: JsonObjec
         val defaultVal = propSchema["default"]
         if (defaultVal != null && defaultVal.toString() != "null") return@filter false
         val value = args[key]
-        value == null || value.toString() == "null"
+        value == null || value is JsonNull || value.toString() == "null"
+    }
+}
+
+internal enum class ArgumentIssueKind {
+    MISSING_REQUIRED,
+    UNKNOWN_PARAMETER,
+    INVALID_ENUM,
+    TYPE_MISMATCH,
+}
+
+internal data class ArgumentIssue(
+    val kind: ArgumentIssueKind,
+    val parameter: String,
+    val message: String,
+    val suggestion: String? = null,
+)
+
+internal data class ArgumentCoercion(
+    val path: String,
+    val fromType: String,
+    val toType: String,
+    val originalPreview: String,
+    val normalizedPreview: String,
+)
+
+internal data class ArgumentNormalizationResult(
+    val arguments: JsonObject,
+    val coercions: List<ArgumentCoercion>,
+)
+
+/**
+ * 基于目标工具的 JSON Schema 对入参执行无损、确定性的类型归一化，并在 [ArgumentNormalizationResult.coercions]
+ * 中记录每一处「原始类型 -> 目标类型」转换供日志与指标追踪。
+ *
+ * 解决代理工具（如 `call_tool` 的无类型 `arguments: object`）或上游网关/XML 解析器/模型造成的类型漂移：
+ * - 编码型数字样字符串被误转为整数/浮点/布尔（如 `subject_code=122114` -> `"122114"`）；
+ * - 数值/布尔字段被序列化为字符串（如 `book="30"` -> `30`、`include_zero="true"` -> `true`）；
+ * - Protobuf Struct / JS Number 将整数表示成 `.0` 浮点（如 `book=30.0` -> `30`）；
+ * - 可空非字符串字段收到字面 `"null"` -> `JsonNull`；
+ * - 嵌套对象/数组字段被整体序列化为 JSON 字符串（如 `entries="[...]"` -> `[...]`），并递归归一化其子元素与子属性。
+ *
+ * 严格保守边界：
+ * - 若入参已符合 schema 允许类型（含联合类型如 `string|integer`），绝不改写其标量类型；
+ * - 仅当非 null 允许类型唯一且转换无损时执行（拒绝 `"yes"`->bool、`"3.5"`->int、`null`->`"null"`、`{}`->string 等）；
+ * - 若属性声明了 `enum`/`const`，仅在归一化后的候选值命中该集合时生效，避免掩盖真实入参错误。
+ */
+internal fun normalizeArgumentsForSchema(
+    schema: InputSchema?,
+    args: JsonObject,
+): ArgumentNormalizationResult {
+    val objSchema = schema as? InputSchema.Obj ?: return ArgumentNormalizationResult(args, emptyList())
+    if (args.isEmpty() || objSchema.properties.isEmpty()) {
+        return ArgumentNormalizationResult(args, emptyList())
+    }
+    val coercions = mutableListOf<ArgumentCoercion>()
+    var changed = false
+    val normalizedMap = LinkedHashMap<String, JsonElement>(args.size)
+    for ((key, value) in args) {
+        val propSchema = objSchema.properties[key] as? JsonObject
+        val normalized = if (propSchema != null) {
+            normalizeValueForSchema(
+                propSchema = propSchema,
+                value = value,
+                path = key,
+                depth = 0,
+                coercions = coercions,
+            )
+        } else {
+            value
+        }
+        if (normalized !== value) changed = true
+        normalizedMap[key] = normalized
+    }
+    return if (changed) {
+        ArgumentNormalizationResult(JsonObject(normalizedMap), coercions)
+    } else {
+        ArgumentNormalizationResult(args, coercions)
+    }
+}
+
+internal fun logArgumentCoercions(
+    channel: String,
+    toolName: String,
+    coercions: List<ArgumentCoercion>,
+) {
+    if (coercions.isEmpty()) return
+    val summary = coercions.joinToString(", ") { c ->
+        "${c.path}: ${c.fromType}(${c.originalPreview}) -> ${c.toType}(${c.normalizedPreview})"
+    }
+    runCatching {
+        android.util.Log.i("ToolArgs", "[$channel] Normalized args for $toolName: $summary")
+    }
+}
+
+private fun normalizeValueForSchema(
+    propSchema: JsonObject,
+    value: JsonElement,
+    path: String,
+    depth: Int,
+    coercions: MutableList<ArgumentCoercion>,
+): JsonElement {
+    if (depth >= MAX_NORMALIZATION_DEPTH) return value
+    if (value is JsonNull) return value
+
+    val allowedTypes = extractAllowedSchemaTypes(propSchema)
+    val nonNullAllowed = allowedTypes - "null"
+    val enumValues = propSchema["enum"] as? JsonArray
+    val hasConst = "const" in propSchema
+    val constValue = propSchema["const"]
+
+    fun passesEnumAndConst(candidate: JsonElement): Boolean {
+        if (hasConst && constValue != null && !jsonValuesEqual(candidate, constValue)) return false
+        if (enumValues != null && enumValues.isNotEmpty() && !matchesAnyEnumValue(candidate, enumValues)) return false
+        return true
+    }
+
+    fun recordAndReturn(fromType: String, toType: String, candidate: JsonElement): JsonElement {
+        coercions += ArgumentCoercion(
+            path = path,
+            fromType = fromType,
+            toType = toType,
+            originalPreview = previewJsonValue(value),
+            normalizedPreview = previewJsonValue(candidate),
+        )
+        return candidate
+    }
+
+    when (value) {
+        is JsonPrimitive -> {
+            // 1. 仅期望 integer（不允许 number）时，把来自 Protobuf Struct / JS Number 的精确整数浮点（如 30.0）规范化为整数 30
+            if ("integer" in allowedTypes && "number" !in allowedTypes &&
+                !value.isString && value.booleanOrNull == null && value.longOrNull == null &&
+                isSafeIntegralDouble(value)
+            ) {
+                val candidate = JsonPrimitive(value.doubleOrNull!!.toLong())
+                if (passesEnumAndConst(candidate)) {
+                    return recordAndReturn("number", "integer", candidate)
+                }
+            }
+
+            // 2. 已满足 schema 允许的标量类型（例如联合类型 string|integer）时原样透传
+            if (allowedTypes.isNotEmpty() && matchesAnyAllowedType(value, allowedTypes)) {
+                return value
+            }
+
+            // 3. 可空且不允许 string 的字段收到字面 "null" 时转为 JsonNull
+            if (value.isString && "null" in allowedTypes && "string" !in allowedTypes &&
+                value.content.trim().equals("null", ignoreCase = true)
+            ) {
+                if (passesEnumAndConst(JsonNull)) {
+                    return recordAndReturn("string", "null", JsonNull)
+                }
+            }
+
+            // 4. 仅当非 null 目标类型明确唯一时执行无损归一化
+            val expectsNumber = nonNullAllowed == setOf("number") ||
+                nonNullAllowed == setOf("integer", "number")
+            when {
+                nonNullAllowed == setOf("string") && !value.isString -> {
+                    val candidate = JsonPrimitive(value.content)
+                    if (passesEnumAndConst(candidate)) {
+                        return recordAndReturn(describeJsonValueType(value), "string", candidate)
+                    }
+                }
+
+                nonNullAllowed == setOf("integer") && value.isString -> {
+                    val trimmed = value.content.trim()
+                    if (STRICT_INTEGER_REGEX.matches(trimmed)) {
+                        val longVal = trimmed.toLongOrNull()
+                        if (longVal != null) {
+                            val candidate = JsonPrimitive(longVal)
+                            if (passesEnumAndConst(candidate)) {
+                                return recordAndReturn("string", "integer", candidate)
+                            }
+                        }
+                    }
+                }
+
+                expectsNumber && value.isString -> {
+                    val trimmed = value.content.trim()
+                    if (STRICT_NUMBER_REGEX.matches(trimmed)) {
+                        val candidate = trimmed.toLongOrNull()?.let(::JsonPrimitive)
+                            ?: trimmed.toDoubleOrNull()?.takeIf { it.isFinite() }?.let(::JsonPrimitive)
+                        if (candidate != null && passesEnumAndConst(candidate)) {
+                            return recordAndReturn("string", "number", candidate)
+                        }
+                    }
+                }
+
+                nonNullAllowed == setOf("boolean") && value.isString -> {
+                    val boolVal = when (value.content.trim().lowercase(Locale.ROOT)) {
+                        "true" -> true
+                        "false" -> false
+                        else -> null
+                    }
+                    if (boolVal != null) {
+                        val candidate = JsonPrimitive(boolVal)
+                        if (passesEnumAndConst(candidate)) {
+                            return recordAndReturn("string", "boolean", candidate)
+                        }
+                    }
+                }
+
+                nonNullAllowed == setOf("array") && value.isString -> {
+                    val trimmed = value.content.trim()
+                    if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+                        val parsed = runCatching { JsonInstant.parseToJsonElement(trimmed) as? JsonArray }.getOrNull()
+                        if (parsed != null) {
+                            coercions += ArgumentCoercion(
+                                path = path,
+                                fromType = "string",
+                                toType = "array",
+                                originalPreview = previewJsonValue(value),
+                                normalizedPreview = previewJsonValue(parsed),
+                            )
+                            return normalizeArrayForSchema(propSchema, parsed, path, depth + 1, coercions)
+                        }
+                    }
+                }
+
+                nonNullAllowed == setOf("object") && value.isString -> {
+                    val trimmed = value.content.trim()
+                    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+                        val parsed = runCatching { JsonInstant.parseToJsonElement(trimmed) as? JsonObject }.getOrNull()
+                        if (parsed != null) {
+                            coercions += ArgumentCoercion(
+                                path = path,
+                                fromType = "string",
+                                toType = "object",
+                                originalPreview = previewJsonValue(value),
+                                normalizedPreview = previewJsonValue(parsed),
+                            )
+                            return normalizeObjectForSchema(propSchema, parsed, path, depth + 1, coercions)
+                        }
+                    }
+                }
+            }
+            return value
+        }
+
+        is JsonObject -> return normalizeObjectForSchema(propSchema, value, path, depth + 1, coercions)
+        is JsonArray -> return normalizeArrayForSchema(propSchema, value, path, depth + 1, coercions)
+    }
+}
+
+private data class ResolvedObjectSchema(
+    val properties: Map<String, JsonObject>,
+    val additionalProperties: JsonObject?,
+)
+
+private data class ResolvedArraySchema(
+    val items: JsonObject?,
+    val prefixItems: List<JsonObject>?,
+)
+
+private fun normalizeObjectForSchema(
+    schema: JsonObject,
+    obj: JsonObject,
+    path: String,
+    depth: Int,
+    coercions: MutableList<ArgumentCoercion>,
+): JsonObject {
+    if (obj.isEmpty() || depth >= MAX_NORMALIZATION_DEPTH) return obj
+    val resolved = resolveNestedObjectSchema(schema, depth = 0) ?: return obj
+    var changed = false
+    val updated = LinkedHashMap<String, JsonElement>(obj.size)
+    for ((key, childValue) in obj) {
+        val childSchema = resolved.properties[key] ?: resolved.additionalProperties
+        val normalizedChild = if (childSchema != null) {
+            normalizeValueForSchema(
+                propSchema = childSchema,
+                value = childValue,
+                path = "$path.$key",
+                depth = depth,
+                coercions = coercions,
+            )
+        } else {
+            childValue
+        }
+        if (normalizedChild !== childValue) changed = true
+        updated[key] = normalizedChild
+    }
+    return if (changed) JsonObject(updated) else obj
+}
+
+private fun normalizeArrayForSchema(
+    schema: JsonObject,
+    array: JsonArray,
+    path: String,
+    depth: Int,
+    coercions: MutableList<ArgumentCoercion>,
+): JsonArray {
+    if (array.isEmpty() || depth >= MAX_NORMALIZATION_DEPTH) return array
+    val resolved = resolveNestedArraySchema(schema, depth = 0) ?: return array
+    var changed = false
+    val updated = ArrayList<JsonElement>(array.size)
+    array.forEachIndexed { index, elem ->
+        val itemSchema = resolved.prefixItems?.getOrNull(index) ?: resolved.items
+        val normalizedElem = if (itemSchema != null) {
+            normalizeValueForSchema(
+                propSchema = itemSchema,
+                value = elem,
+                path = "$path[$index]",
+                depth = depth,
+                coercions = coercions,
+            )
+        } else {
+            elem
+        }
+        if (normalizedElem !== elem) changed = true
+        updated += normalizedElem
+    }
+    return if (changed) JsonArray(updated) else array
+}
+
+private fun resolveNestedObjectSchema(schema: JsonObject, depth: Int): ResolvedObjectSchema? {
+    if (depth >= 4) return null
+    val props = LinkedHashMap<String, JsonObject>()
+    (schema["properties"] as? JsonObject)?.forEach { (k, v) ->
+        if (v is JsonObject) props[k] = v
+    }
+    var additionalProps = schema["additionalProperties"] as? JsonObject
+
+    (schema["allOf"] as? JsonArray)?.forEach { branch ->
+        val branchObj = branch as? JsonObject ?: return@forEach
+        val nested = resolveNestedObjectSchema(branchObj, depth + 1) ?: return@forEach
+        props.putAll(nested.properties)
+        if (additionalProps == null) additionalProps = nested.additionalProperties
+    }
+
+    if (props.isNotEmpty() || additionalProps != null) {
+        return ResolvedObjectSchema(props, additionalProps)
+    }
+
+    // 兼容 Optional[Model] 等联合结构：仅当存在唯一 object 分支时安全解包
+    val unionBranches = (schema["anyOf"] as? JsonArray) ?: (schema["oneOf"] as? JsonArray)
+    if (unionBranches != null) {
+        val objectBranches = unionBranches.mapNotNull { branch ->
+            val branchObj = branch as? JsonObject ?: return@mapNotNull null
+            resolveNestedObjectSchema(branchObj, depth + 1)
+        }
+        if (objectBranches.size == 1) return objectBranches.single()
+    }
+    return null
+}
+
+private fun resolveNestedArraySchema(schema: JsonObject, depth: Int): ResolvedArraySchema? {
+    if (depth >= 4) return null
+    var items = schema["items"] as? JsonObject
+    var prefixItems = (schema["prefixItems"] as? JsonArray)
+        ?.mapNotNull { it as? JsonObject }
+        ?.takeIf { it.isNotEmpty() }
+
+    (schema["allOf"] as? JsonArray)?.forEach { branch ->
+        val branchObj = branch as? JsonObject ?: return@forEach
+        val nested = resolveNestedArraySchema(branchObj, depth + 1) ?: return@forEach
+        if (items == null) items = nested.items
+        if (prefixItems == null) prefixItems = nested.prefixItems
+    }
+
+    if (items != null || prefixItems != null) {
+        return ResolvedArraySchema(items, prefixItems)
+    }
+
+    val unionBranches = (schema["anyOf"] as? JsonArray) ?: (schema["oneOf"] as? JsonArray)
+    if (unionBranches != null) {
+        val arrayBranches = unionBranches.mapNotNull { branch ->
+            val branchObj = branch as? JsonObject ?: return@mapNotNull null
+            resolveNestedArraySchema(branchObj, depth + 1)
+        }
+        if (arrayBranches.size == 1) return arrayBranches.single()
+    }
+    return null
+}
+
+/**
+ * 顶层参数前置校验，覆盖四类高频错误：
+ * 1. 缺失必填字段（在 `properties` 中声明且无非 null `default`）；
+ * 2. 未知字段名及拼写/命名风格纠错建议（Levenshtein <= 2 或忽略大小写与 `_`/`-` 匹配）；
+ * 3. 枚举值非法（不在 `enum` 集合中）；
+ * 4. 明显的基础类型冲突（integer / number / boolean / string / array / object）。
+ */
+internal fun validateTopLevelArguments(schema: InputSchema?, args: JsonObject): List<ArgumentIssue> {
+    val objSchema = schema as? InputSchema.Obj ?: return emptyList()
+    val properties = objSchema.properties
+    val issues = mutableListOf<ArgumentIssue>()
+
+    // 1. 缺失必填参数
+    val missingRequired = findMissingRequiredParameters(objSchema, args)
+    for (key in missingRequired) {
+        issues += ArgumentIssue(
+            kind = ArgumentIssueKind.MISSING_REQUIRED,
+            parameter = key,
+            message = "Missing required parameter '$key'.",
+        )
+    }
+
+    if (properties.isEmpty()) return issues
+
+    val declaredKeys = properties.keys
+    val sortedDeclared = declaredKeys.sorted()
+
+    // 2. 未知字段检测 + 拼写纠错建议
+    for (key in args.keys) {
+        if (key in properties) continue
+        val suggestion = findClosestParameterName(key, declaredKeys)
+        val msg = if (suggestion != null) {
+            "Unknown parameter '$key'. Did you mean '$suggestion'?"
+        } else {
+            "Unknown parameter '$key'. Valid parameters: ${sortedDeclared.joinToString(", ")}."
+        }
+        issues += ArgumentIssue(
+            kind = ArgumentIssueKind.UNKNOWN_PARAMETER,
+            parameter = key,
+            message = msg,
+            suggestion = suggestion,
+        )
+    }
+
+    // 3. 枚举与基础类型校验
+    val requiredSet = objSchema.required.orEmpty().toSet()
+    for ((key, value) in args) {
+        val propSchema = properties[key] as? JsonObject ?: continue
+        val allowedTypes = extractAllowedSchemaTypes(propSchema)
+
+        if (value is JsonNull) {
+            // 可选字段传 null 或 schema 显式允许 null 时放行；必填字段为 null 已由步骤 1 拦截
+            if (key !in requiredSet || "null" in allowedTypes) continue
+        }
+
+        val enumValues = propSchema["enum"] as? JsonArray
+        if (enumValues != null && enumValues.isNotEmpty() && !matchesAnyEnumValue(value, enumValues)) {
+            val allowedDisplay = enumValues.joinToString(", ") { it.toString() }
+            issues += ArgumentIssue(
+                kind = ArgumentIssueKind.INVALID_ENUM,
+                parameter = key,
+                message = "Invalid value for '$key': $value. Expected one of: [$allowedDisplay].",
+            )
+            continue
+        }
+
+        if (allowedTypes.isNotEmpty() && !matchesAnyAllowedType(value, allowedTypes)) {
+            issues += ArgumentIssue(
+                kind = ArgumentIssueKind.TYPE_MISMATCH,
+                parameter = key,
+                message = "Invalid type for '$key': expected ${allowedTypes.joinToString(
+                    "|"
+                )}, got ${describeJsonValueType(value)} (${previewJsonValue(value)}).",
+            )
+        }
+    }
+
+    return issues
+}
+
+internal fun formatArgumentValidationError(tool: Tool, issues: List<ArgumentIssue>): String {
+    val schema = tool.parameters()
+    val example = buildMinimalParameterExample(schema)
+    val required = (schema as? InputSchema.Obj)?.required.orEmpty()
+    return buildString {
+        append("Invalid arguments for '${tool.name}': ")
+        append(issues.joinToString(" ") { it.message })
+        if (required.isNotEmpty()) {
+            append(" Required: [${required.joinToString(", ")}].")
+        }
+        append(" Minimal example arguments: $example")
+    }
+}
+
+internal fun findClosestParameterName(unknown: String, candidates: Set<String>): String? {
+    if (unknown.isBlank() || candidates.isEmpty()) return null
+    val normUnknown = normalizeIdentifier(unknown)
+    if (normUnknown.isNotEmpty()) {
+        val exactNorm = candidates.filter { normalizeIdentifier(it) == normUnknown }
+        if (exactNorm.size == 1) return exactNorm.single()
+    }
+    val lowerUnknown = unknown.lowercase(Locale.ROOT)
+    val maxDist = if (lowerUnknown.length <= 2) 1 else 2
+    var best: String? = null
+    var bestDist = Int.MAX_VALUE
+    for (candidate in candidates.sorted()) {
+        val dist = levenshteinDistance(lowerUnknown, candidate.lowercase(Locale.ROOT))
+        if (dist <= maxDist && dist < bestDist) {
+            bestDist = dist
+            best = candidate
+        }
+    }
+    return best
+}
+
+internal fun normalizeIdentifier(raw: String): String = buildString(raw.length) {
+    for (c in raw) {
+        if (c.isLetterOrDigit()) append(c.lowercaseChar())
+    }
+}
+
+internal fun levenshteinDistance(a: String, b: String): Int {
+    if (a == b) return 0
+    if (a.isEmpty()) return b.length
+    if (b.isEmpty()) return a.length
+    val prev = IntArray(b.length + 1) { it }
+    val curr = IntArray(b.length + 1)
+    for (i in 1..a.length) {
+        curr[0] = i
+        val ca = a[i - 1]
+        for (j in 1..b.length) {
+            val cost = if (ca == b[j - 1]) 0 else 1
+            curr[j] = minOf(
+                curr[j - 1] + 1,
+                prev[j] + 1,
+                prev[j - 1] + cost,
+            )
+        }
+        System.arraycopy(curr, 0, prev, 0, prev.size)
+    }
+    return prev[b.length]
+}
+
+private fun extractAllowedSchemaTypes(propSchema: JsonObject): Set<String> {
+    val result = LinkedHashSet<String>()
+    when (val rawType = propSchema["type"]) {
+        is JsonPrimitive -> rawType.contentOrNull?.trim()?.lowercase(Locale.ROOT)
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { result += it }
+        is JsonArray -> rawType.forEach { elem ->
+            (elem as? JsonPrimitive)?.contentOrNull?.trim()?.lowercase(Locale.ROOT)
+                ?.takeIf { it.isNotEmpty() }
+                ?.let { result += it }
+        }
+        else -> Unit
+    }
+    if (result.isNotEmpty()) return result
+
+    // 兼容 anyOf / oneOf（如 Pydantic Optional[str] 生成的 anyOf: [{type: "string"}, {type: "null"}]）
+    val unionBranches = (propSchema["anyOf"] as? JsonArray) ?: (propSchema["oneOf"] as? JsonArray)
+    if (unionBranches != null && unionBranches.isNotEmpty()) {
+        val unionTypes = LinkedHashSet<String>()
+        for (branch in unionBranches) {
+            val branchObj = branch as? JsonObject ?: return emptySet()
+            val branchTypes = extractAllowedSchemaTypes(branchObj)
+            if (branchTypes.isEmpty()) {
+                // 存在无类型约束的分支时放弃严格类型拦截，避免误杀
+                return emptySet()
+            }
+            unionTypes += branchTypes
+        }
+        return unionTypes
+    }
+
+    // 兼容 allOf（如 Pydantic/OpenAPI 包装 $ref 与 description 产生的 allOf: [{type: "string"}]）
+    val allOfBranches = propSchema["allOf"] as? JsonArray
+    if (allOfBranches != null && allOfBranches.isNotEmpty()) {
+        val typedBranches = allOfBranches.mapNotNull { branch ->
+            (branch as? JsonObject)?.let(::extractAllowedSchemaTypes)?.takeIf { it.isNotEmpty() }
+        }
+        if (typedBranches.isNotEmpty()) {
+            val intersection = LinkedHashSet(typedBranches.first())
+            for (i in 1 until typedBranches.size) {
+                intersection.retainAll(typedBranches[i])
+            }
+            if (intersection.isNotEmpty()) return intersection
+        }
+    }
+
+    // 兼容未显式声明 type 但声明了 const 或同构 enum 的 schema
+    if ("const" in propSchema) {
+        val constType = describeJsonValueType(propSchema["const"]!!)
+        if (constType != "unknown") return setOf(constType)
+    }
+    val enumValues = propSchema["enum"] as? JsonArray
+    if (enumValues != null && enumValues.isNotEmpty()) {
+        val inferred = LinkedHashSet<String>()
+        for (item in enumValues) {
+            val t = describeJsonValueType(item)
+            if (t == "unknown") return emptySet()
+            inferred += t
+        }
+        if (inferred.isNotEmpty()) return inferred
+    }
+
+    return emptySet()
+}
+
+private fun matchesAnyAllowedType(value: JsonElement, allowedTypes: Set<String>): Boolean =
+    allowedTypes.any { expected ->
+        when (expected) {
+            "string" -> value is JsonPrimitive && value.isString
+            "boolean" -> value is JsonPrimitive && !value.isString && value.booleanOrNull != null
+            "integer" -> value is JsonPrimitive && !value.isString && value.booleanOrNull == null &&
+                isIntegralPrimitive(value)
+            "number" -> value is JsonPrimitive && !value.isString && value.booleanOrNull == null &&
+                value.doubleOrNull != null
+            "array" -> value is JsonArray
+            "object" -> value is JsonObject
+            "null" -> value is JsonNull
+            else -> true
+        }
+    }
+
+private fun isIntegralPrimitive(value: JsonPrimitive): Boolean {
+    if (value.longOrNull != null) return true
+    val d = value.doubleOrNull ?: return false
+    return d.isFinite() && d == floor(d) && d >= Long.MIN_VALUE.toDouble() && d <= Long.MAX_VALUE.toDouble()
+}
+
+private fun isSafeIntegralDouble(value: JsonPrimitive): Boolean {
+    val d = value.doubleOrNull ?: return false
+    return d.isFinite() && d == floor(d) && d >= -MAX_SAFE_IEEE754_INT && d <= MAX_SAFE_IEEE754_INT
+}
+
+private fun jsonValuesEqual(a: JsonElement, b: JsonElement): Boolean =
+    if (a == b) {
+        true
+    } else if (a is JsonPrimitive && b is JsonPrimitive &&
+        !a.isString && !b.isString &&
+        a.booleanOrNull == null && b.booleanOrNull == null
+    ) {
+        val ad = a.doubleOrNull
+        val bd = b.doubleOrNull
+        ad != null && bd != null && ad == bd
+    } else {
+        false
+    }
+
+private fun matchesAnyEnumValue(value: JsonElement, enumValues: JsonArray): Boolean =
+    enumValues.any { candidate -> jsonValuesEqual(candidate, value) }
+
+private fun previewJsonValue(value: JsonElement): String {
+    val raw = value.toString()
+    return if (raw.length <= MAX_VALUE_PREVIEW_CHARS) {
+        raw
+    } else {
+        raw.take(MAX_VALUE_PREVIEW_CHARS - 1) + "…"
+    }
+}
+
+private fun describeJsonValueType(value: JsonElement): String = when (value) {
+    is JsonNull -> "null"
+    is JsonArray -> "array"
+    is JsonObject -> "object"
+    is JsonPrimitive -> when {
+        value.isString -> "string"
+        value.booleanOrNull != null -> "boolean"
+        isIntegralPrimitive(value) -> "integer"
+        value.doubleOrNull != null -> "number"
+        else -> "unknown"
     }
 }
 
@@ -245,7 +901,17 @@ private fun sampleValueForSchema(key: String, schema: JsonObject?, depth: Int): 
         is JsonPrimitive -> t.contentOrNull
         is JsonArray -> t.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
             .firstOrNull { it != "null" }
-        else -> null
+        else -> {
+            // 兼容 anyOf / oneOf / allOf（如 Pydantic Optional[int]）
+            val branches = (schema["anyOf"] as? JsonArray)
+                ?: (schema["oneOf"] as? JsonArray)
+                ?: (schema["allOf"] as? JsonArray)
+            branches?.mapNotNull { it as? JsonObject }
+                ?.firstNotNullOfOrNull { branch ->
+                    val branchTypes = extractAllowedSchemaTypes(branch) - "null"
+                    branchTypes.firstOrNull()
+                }
+        }
     }
 
     return when (rawType) {

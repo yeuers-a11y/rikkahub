@@ -58,6 +58,7 @@ import androidx.core.net.toUri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -70,6 +71,7 @@ import me.rerere.hugeicons.stroke.FileView
 import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.Share08
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.tools.CODE_EXECUTE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.WORKSPACE_SEND_FILE_TOOL_NAME
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -190,10 +192,23 @@ internal fun collectFallbackWorkspaceFilePaths(
     parts: List<UIMessagePart>,
     workspaceDir: String?,
 ): List<String> {
-    val deliveredPaths = parts.filterIsInstance<UIMessagePart.Tool>()
-        .filter { it.toolName == WORKSPACE_SEND_FILE_TOOL_NAME && it.isExecuted }
-        .mapNotNull { tool -> extractDeliveredWorkspaceFile(tool).workspacePath?.normalizeSlashes() }
-        .toSet()
+    val deliveredPaths = buildSet {
+        parts.filterIsInstance<UIMessagePart.Tool>()
+            .filter { it.toolName == WORKSPACE_SEND_FILE_TOOL_NAME && it.isExecuted }
+            .mapNotNull { tool -> extractDeliveredWorkspaceFile(tool).workspacePath?.normalizeSlashes() }
+            .forEach { add(it) }
+
+        parts.filterIsInstance<UIMessagePart.Tool>()
+            .filter { it.toolName == CODE_EXECUTE_TOOL_NAME && it.isExecuted }
+            .forEach { tool ->
+                val text = tool.output.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+                val root = runCatching { JsonInstant.parseToJsonElement(text) as? JsonObject }.getOrNull()
+                val emitted = root?.get("emittedFiles") as? JsonArray
+                emitted?.forEach { elem ->
+                    (elem as? JsonObject)?.get("path")?.jsonPrimitive?.contentOrNull?.normalizeSlashes()?.let { add(it) }
+                }
+            }
+    }
 
     val result = LinkedHashSet<String>()
 
@@ -310,6 +325,19 @@ internal fun DeliveredWorkspaceFileCard(
     modifier: Modifier = Modifier,
 ) {
     val fileInfo = remember(tool) { extractDeliveredWorkspaceFile(tool) }
+    DeliveredWorkspaceFileCard(
+        fileInfo = fileInfo,
+        workspaceId = workspaceId,
+        modifier = modifier,
+    )
+}
+
+@Composable
+internal fun DeliveredWorkspaceFileCard(
+    fileInfo: DeliveredWorkspaceFile,
+    workspaceId: String?,
+    modifier: Modifier = Modifier,
+) {
     val context = LocalContext.current
     val toaster = LocalToaster.current
     val scope = rememberCoroutineScope()

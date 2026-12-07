@@ -50,9 +50,14 @@ import kotlinx.coroutines.delay
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.tools.ANNOTATE_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.CODE_EXECUTE_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.CodeModeLiveState
 import me.rerere.rikkahub.data.ai.tools.MemoryToolNames
+import me.rerere.rikkahub.data.ai.tools.SEARCH_TOOLS_NAME
 import me.rerere.rikkahub.data.ai.tools.WORKSPACE_SEND_FILE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
+import me.rerere.rikkahub.ui.components.message.tools.formatDisplayToolName
 import me.rerere.rikkahub.ui.modifier.shimmer
 
 /**
@@ -106,6 +111,7 @@ internal fun deriveChatLoadingActivity(
     message: UIMessage?,
     compressing: Boolean,
     processingStatus: String?,
+    codeModeLiveState: CodeModeLiveState? = null,
 ): ChatLoadingActivity {
     if (compressing || !processingStatus.isNullOrBlank()) {
         return ChatLoadingActivity(
@@ -114,6 +120,42 @@ internal fun deriveChatLoadingActivity(
             completedSteps = 0,
             overrideStatus = processingStatus?.takeIf { it.isNotBlank() },
         )
+    }
+
+    if (codeModeLiveState != null) {
+        if (codeModeLiveState.awaitingApprovalTool != null) {
+            return ChatLoadingActivity(
+                stage = LoadingStage.WORKING,
+                kind = WorkingKind.WAITING_USER,
+                completedSteps = codeModeLiveState.completedCalls.size,
+                overrideStatus = "等待审批: ${formatDisplayToolName(codeModeLiveState.awaitingApprovalTool)}",
+            )
+        }
+        val liveHeadline = when {
+            !codeModeLiveState.progressMessage.isNullOrBlank() -> {
+                val cur = codeModeLiveState.progressCurrent
+                val tot = codeModeLiveState.progressTotal
+                if (cur != null && tot != null && tot > 0) {
+                    "${codeModeLiveState.progressMessage} ($cur/$tot)"
+                } else {
+                    codeModeLiveState.progressMessage
+                }
+            }
+            codeModeLiveState.currentTool != null -> {
+                val count = codeModeLiveState.completedCalls.size
+                val base = "正在调用 ${formatDisplayToolName(codeModeLiveState.currentTool)}"
+                if (count > 0) "$base · 已执行 $count 次" else base
+            }
+            else -> null
+        }
+        if (liveHeadline != null) {
+            return ChatLoadingActivity(
+                stage = LoadingStage.WORKING,
+                kind = WorkingKind.COMPUTING,
+                completedSteps = codeModeLiveState.completedCalls.size,
+                overrideStatus = liveHeadline,
+            )
+        }
     }
 
     if (message == null || message.role != MessageRole.ASSISTANT) {
@@ -234,9 +276,9 @@ internal fun deriveChatLoadingActivity(
 }
 
 private fun classifyClientToolKind(toolName: String): WorkingKind = when (toolName) {
-    "search_web", "scrape_web" -> WorkingKind.SEARCHING
+    "search_web", "scrape_web", SEARCH_TOOLS_NAME -> WorkingKind.SEARCHING
     "workspace_read_file", "workspace_write_file", "workspace_edit_file", WORKSPACE_SEND_FILE_TOOL_NAME -> WorkingKind.FILES
-    "workspace_shell", "workspace_shell_output", "workspace_shell_kill", "eval_javascript" -> WorkingKind.COMPUTING
+    "workspace_shell", "workspace_shell_output", "workspace_shell_kill", "eval_javascript", CODE_EXECUTE_TOOL_NAME -> WorkingKind.COMPUTING
     MemoryToolNames.READ,
     MemoryToolNames.WRITE,
     MemoryToolNames.STR_REPLACE,
@@ -246,6 +288,7 @@ private fun classifyClientToolKind(toolName: String): WorkingKind = when (toolNa
     "recent_chats",
     "conversation_search",
     "conversation_read",
+    ANNOTATE_TOOL_NAME,
     -> WorkingKind.RECALLING
     "calendar_query", "calendar_create", "get_time_info" -> WorkingKind.SCHEDULING
     "chart_display" -> WorkingKind.CHARTING

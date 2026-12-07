@@ -458,11 +458,26 @@ class RemoteConfigMergerTest {
         )
         assertEquals(updated.settings.toolHarnessConfig, kept.settings.toolHarnessConfig)
 
-        // 后台异常大数（超过 Int.MAX_VALUE）解码不崩溃并安全裁剪到上限
+        // 后台异常大数（超过 Int.MAX_VALUE）解码不崩溃并安全裁剪到上限，且缺省 pinnedTools/synonymMap 兼容老后台
         val hugeJson = """{"schemaVersion":1,"version":4,"toolHarness":{"onDemandTools":true,"onDemandThreshold":100000000000,"codeMode":false}}"""
         val decoded = JsonInstant.decodeFromString<RemoteConfig>(hugeJson)
         val clamped = RemoteConfigMerger.resolveToolHarness(decoded.toolHarness!!)
         assertEquals(10_000, clamped.onDemandThreshold)
         assertFalse(clamped.codeMode)
+        assertTrue(clamped.pinnedTools.isEmpty())
+        assertTrue(clamped.synonymMap.isEmpty())
+
+        // 下发 pinnedTools 与 synonymMap 时去重并裁剪空白
+        val enriched = RemoteConfigMerger.resolveToolHarness(
+            RemoteToolHarness(
+                pinnedTools = listOf(" Finance/list_books ", "Finance/list_books", "", "OCR/*"),
+                synonymMap = mapOf(
+                    " 报销 " to listOf(" expense ", "", "voucher"),
+                    " " to listOf("ignored"),
+                ),
+            )
+        )
+        assertEquals(listOf("Finance/list_books", "OCR/*"), enriched.pinnedTools)
+        assertEquals(mapOf("报销" to listOf("expense", "voucher")), enriched.synonymMap)
     }
 }

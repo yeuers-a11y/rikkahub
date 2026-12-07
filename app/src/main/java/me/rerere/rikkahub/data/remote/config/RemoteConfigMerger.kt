@@ -50,6 +50,17 @@ object RemoteConfigMerger {
         onDemandTools = remote.onDemandTools,
         onDemandThreshold = remote.onDemandThreshold.coerceIn(0L, MAX_ON_DEMAND_THRESHOLD).toInt(),
         codeMode = remote.codeMode,
+        pinnedTools = remote.pinnedTools
+            .mapNotNull { it.trim().takeIf(String::isNotEmpty) }
+            .distinct(),
+        synonymMap = buildMap {
+            remote.synonymMap.forEach { (rawKey, rawValues) ->
+                val key = rawKey.trim()
+                if (key.isEmpty()) return@forEach
+                val cleanValues = rawValues.mapNotNull { it.trim().takeIf(String::isNotEmpty) }.distinct()
+                if (cleanValues.isNotEmpty()) put(key, cleanValues)
+            }
+        },
     )
 
     fun merge(

@@ -96,7 +96,16 @@ val repositoryModule = module {
     } onClose { it?.close() }
 
     single {
-        WorkspaceRepository(get(), get(), get(), get(), get())
+        WorkspaceRepository(
+            dao = get(),
+            manager = get(),
+            rootfsInstaller = get(),
+            settingsStore = get(),
+            sshPool = get(),
+            onWorkspaceReset = { id ->
+                get<me.rerere.rikkahub.data.ai.tools.CodeModeSessionManager>().releaseWorkspace(id)
+            },
+        )
     }
 
     single {

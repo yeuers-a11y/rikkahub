@@ -1,19 +1,22 @@
 package me.rerere.rikkahub.data.ai.tools
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
@@ -25,6 +28,7 @@ import me.rerere.rikkahub.utils.JsonInstant
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.ceil
+import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
 const val SEARCH_TOOLS_NAME = "search_tools"
@@ -33,8 +37,19 @@ const val ANNOTATE_TOOL_NAME = "annotate_tool"
 
 private const val DEFAULT_SUMMARY_LIMIT = 20
 private const val MAX_SUMMARY_LIMIT = 50
+private const val DEFAULT_COMPACT_LIMIT = 15
+private const val MAX_COMPACT_LIMIT = 30
 private const val DEFAULT_FULL_LIMIT = 10
 private const val MAX_FULL_LIMIT = 25
+
+private const val MAX_BATCH_CALLS = 10
+private const val MAX_DEPENDENCY_BFS_DEPTH = 2
+private const val COMPACT_CATALOG_MAX_TOOLS = 100
+private const val COMPACT_CATALOG_MAX_CHARS = 4000
+private const val COMPACT_PARAM_NOTE_MAX_CHARS = 120
+
+private const val RECENT_MISS_RING_SIZE = 3
+private const val RECENT_MISS_TTL_MS = 3 * 60 * 1000L
 
 private const val MIN_BOILERPLATE_CHARS = 40
 private const val MIN_BOILERPLATE_GROUP_SIZE = 3
@@ -64,7 +79,7 @@ private val MUTATING_PREFIXES = setOf(
     "migrate", "rollback", "commit", "deploy", "install", "uninstall", "apply", "trigger",
     "dispatch", "schedule", "retry", "reconcile", "allocate", "settle", "pay", "refund",
     "charge", "sign", "seal", "upload", "append", "prepend", "replace", "overwrite",
-    "mkdir", "rmdir", "chmod", "chown",
+    "mkdir", "rmdir", "chmod", "chown", "propose",
 )
 
 private val READ_ONLY_PREFIXES = setOf(
@@ -73,7 +88,7 @@ private val READ_ONLY_PREFIXES = setOf(
     "summarize", "summarise", "ledger", "trial", "balance", "view", "show", "lookup",
     "resolve", "stat", "stats", "status", "health", "ping", "verify", "validate",
     "ocr", "paddleocr", "extract", "parse", "scrape", "crawl", "recall", "browse",
-    "diff", "audit",
+    "diff", "audit", "render", "income", "global",
 )
 
 /**
@@ -90,10 +105,11 @@ private val READ_ONLY_SUFFIXES = setOf(
     "list", "get", "search", "find", "query", "read", "fetch", "detail", "details",
     "info", "status", "count", "summary", "history", "log", "logs", "report",
     "preview", "check", "view", "lookup", "stat", "stats", "schema", "export",
+    "trend", "overview", "design", "links", "notes", "artifact",
 )
 
 /**
- * 极精简的高置信度中文业务/技术词 -> 英文检索扩展词典，用于在助手尚未手动贴标签前兜底跨语言召回。
+ * 高置信度中文业务/技术词 -> 英文检索扩展词典，用于在助手尚未手动贴标签前兜底跨语言召回。
  */
 private val CJK_CROSS_LINGUAL_SYNONYMS: List<Pair<String, List<String>>> = listOf(
     "扫描件" to listOf("ocr", "paddleocr", "image", "scan", "document"),
@@ -101,7 +117,7 @@ private val CJK_CROSS_LINGUAL_SYNONYMS: List<Pair<String, List<String>>> = listO
     "识别" to listOf("ocr", "paddleocr", "recognize", "extract", "parse"),
     "图片" to listOf("image", "ocr", "paddleocr", "vision", "photo"),
     "文字" to listOf("ocr", "text", "extract"),
-    "表格" to listOf("table", "ocr", "sheet", "excel", "csv"),
+    "表格" to listOf("table", "ocr", "sheet", "excel", "csv", "spreadsheet"),
     "发票" to listOf("invoice", "ocr", "receipt", "bill", "tax"),
     "凭证" to listOf("voucher", "journal", "entry", "accounting"),
     "记账" to listOf("voucher", "post", "book", "journal", "accounting"),
@@ -111,13 +127,18 @@ private val CJK_CROSS_LINGUAL_SYNONYMS: List<Pair<String, List<String>>> = listO
     "科目" to listOf("account", "subject", "ledger", "balance"),
     "余额" to listOf("balance", "ledger", "trial"),
     "试算" to listOf("trial", "balance", "ledger"),
+    "报表" to listOf("report", "render", "statement", "trend", "summary"),
+    "损益" to listOf("income", "expense", "profit", "loss", "report"),
+    "收支" to listOf("income", "expense", "trend", "cashflow"),
     "银行" to listOf("bank", "fund", "cash", "statement"),
     "流水" to listOf("fund", "line", "statement", "transaction", "flow", "bank"),
     "资金" to listOf("fund", "cash", "bank", "line"),
     "期间" to listOf("period", "periods", "fiscal"),
     "结账" to listOf("close", "period", "closing", "settle"),
     "锁定" to listOf("lock", "period", "freeze"),
-    "对账" to listOf("reconcile", "match", "link", "statement", "bank"),
+    "对账" to listOf("reconcile", "match", "link", "statement", "bank", "shared"),
+    "提案" to listOf("proposal", "propose", "change", "draft"),
+    "审批" to listOf("approve", "approval", "proposal", "review"),
     "网页" to listOf("web", "scrape", "crawl", "url", "page", "firecrawl"),
     "抓取" to listOf("scrape", "crawl", "fetch", "firecrawl"),
     "爬虫" to listOf("crawl", "scrape", "firecrawl"),
@@ -126,6 +147,12 @@ private val CJK_CROSS_LINGUAL_SYNONYMS: List<Pair<String, List<String>>> = listO
     "记忆" to listOf("memory", "remember", "recall"),
     "文档" to listOf("doc", "docs", "document", "file", "pdf"),
     "知识库" to listOf("knowledge", "wiki", "docs", "doc"),
+    "日历" to listOf("calendar", "event", "schedule", "meeting"),
+    "日程" to listOf("calendar", "schedule", "event"),
+    "邮件" to listOf("email", "mail", "gmail", "inbox", "message"),
+    "图表" to listOf("chart", "graph", "plot", "visual"),
+    "代码" to listOf("code", "repo", "git", "github", "issue", "pr"),
+    "数据库" to listOf("sql", "database", "db", "table", "query"),
 )
 
 internal enum class ToolAccessKind {
@@ -137,6 +164,7 @@ internal enum class ToolAccessKind {
 
 internal enum class SearchDetailMode(val wireName: String) {
     SUMMARY("summary"),
+    COMPACT("compact"),
     FULL("full"),
     ;
 
@@ -144,11 +172,17 @@ internal enum class SearchDetailMode(val wireName: String) {
         fun parse(raw: String?, hasExplicitNames: Boolean): SearchDetailMode =
             when (raw?.trim()?.lowercase(Locale.ROOT)) {
                 "full", "schema", "detailed" -> FULL
-                "summary", "brief", "compact" -> SUMMARY
-                else -> if (hasExplicitNames) FULL else SUMMARY
+                "compact", "signature" -> COMPACT
+                "summary", "brief" -> SUMMARY
+                else -> if (hasExplicitNames) COMPACT else SUMMARY
             }
     }
 }
+
+internal data class CompactSchemaView(
+    val signature: String,
+    val paramNotes: Map<String, String>,
+)
 
 /**
  * 供按需加载（[SEARCH_TOOLS_NAME] / [CALL_TOOL_NAME] / [ANNOTATE_TOOL_NAME]）与代码模式共用的工具目录条目。
@@ -178,10 +212,47 @@ internal data class SearchCatalogResult(
     val totalMatched: Int,
     val serverInstructions: Map<String, String>,
     val unmatchedNames: List<UnmatchedToolName> = emptyList(),
+    val dependencyOf: Map<String, List<String>> = emptyMap(),
 )
 
 /**
- * 预计算并缓存静态检索字段，避免每次 `search_tools` 或报错建议时重复执行样板剥离、大小写归一化与参数文本提取。
+ * 共享给按需加载元工具与代码模式内部只读自省的统一目录状态。
+ *
+ * 同一轮会话中仅构建一次 [IndexedCatalog] 与 [liveMetadata]，保证 `annotate_tool` 或零命中自动沉淀
+ * 写入的新标签立刻在 `search_tools` 与 `code_execute` 内部自省中同步生效。
+ */
+internal class SharedToolCatalogState(
+    val indexedCatalog: IndexedCatalog,
+    val deferredIndexed: IndexedCatalog,
+    val liveMetadata: ConcurrentHashMap<String, McpToolLocalMetadata>,
+    val synonymMap: Map<String, List<String>> = emptyMap(),
+)
+
+internal fun createSharedToolCatalogState(
+    catalog: List<CatalogToolEntry>,
+    synonymMap: Map<String, List<String>> = emptyMap(),
+): SharedToolCatalogState {
+    val indexedCatalog = IndexedCatalog(catalog)
+    val deferredEntries = catalog.filter { it.deferred }
+    val deferredIndexed = IndexedCatalog(
+        catalog = deferredEntries,
+        cleanedCatalog = indexedCatalog.cleanedCatalog,
+    )
+    val liveMetadata = ConcurrentHashMap<String, McpToolLocalMetadata>().apply {
+        catalog.forEach { entry ->
+            entry.initialMetadata?.takeUnless { it.isEmpty() }?.let { put(entry.tool.name, it) }
+        }
+    }
+    return SharedToolCatalogState(
+        indexedCatalog = indexedCatalog,
+        deferredIndexed = deferredIndexed,
+        liveMetadata = liveMetadata,
+        synonymMap = synonymMap,
+    )
+}
+
+/**
+ * 预计算并缓存静态检索字段与 L0 紧凑签名，避免每次 `search_tools` 或报错建议时重复计算。
  */
 internal class IndexedCatalog(
     val catalog: List<CatalogToolEntry>,
@@ -191,6 +262,8 @@ internal class IndexedCatalog(
         val entry: CatalogToolEntry,
         val fullNameLower: String,
         val shortNameLower: String,
+        val shortNameNormalized: String,
+        val shortNameWords: List<String>,
         val serverLower: String,
         val cleanedDescription: String,
         val cleanedDescriptionLower: String,
@@ -198,43 +271,74 @@ internal class IndexedCatalog(
         val accessKind: ToolAccessKind,
         val requiresApproval: Boolean,
         val defaultSummary: String,
+        val compactSignature: String,
+        val compactSignatureRequiredOnly: String,
+        val compactSchema: CompactSchemaView,
     )
 
     val byName: Map<String, CatalogToolEntry> = catalog.associateBy { it.tool.name }
     val indexedEntries: List<IndexedEntry> = catalog.map { entry ->
         val cleaned = cleanedCatalog.cleanedDescriptions[entry.tool.name] ?: entry.tool.description
         val requiresApproval = runCatching { entry.tool.needsApproval(JsonObject(emptyMap())) }.getOrDefault(false)
+        val accessKind = classifyToolAccess(entry, requiresApproval)
+        val schema = entry.tool.parameters()
         IndexedEntry(
             entry = entry,
             fullNameLower = entry.tool.name.lowercase(Locale.ROOT),
             shortNameLower = entry.shortName.lowercase(Locale.ROOT),
+            shortNameNormalized = normalizeIdentifier(entry.shortName),
+            shortNameWords = extractNameWords(entry.shortName),
             serverLower = entry.server?.lowercase(Locale.ROOT).orEmpty(),
             cleanedDescription = cleaned,
             cleanedDescriptionLower = cleaned.lowercase(Locale.ROOT),
-            paramSearchTextLower = extractParameterSearchText(entry.tool.parameters()).lowercase(Locale.ROOT),
-            accessKind = classifyToolAccess(entry, requiresApproval),
+            paramSearchTextLower = extractParameterSearchText(schema).lowercase(Locale.ROOT),
+            accessKind = accessKind,
             requiresApproval = requiresApproval,
             defaultSummary = resolveStaticSummary(entry, cleaned),
+            compactSignature = buildCatalogCompactSignature(
+                entry = entry,
+                schema = schema,
+                accessKind = accessKind,
+                requiresApproval = requiresApproval,
+                includeOptional = true,
+            ),
+            compactSignatureRequiredOnly = buildCatalogCompactSignature(
+                entry = entry,
+                schema = schema,
+                accessKind = accessKind,
+                requiresApproval = requiresApproval,
+                includeOptional = false,
+            ),
+            compactSchema = formatCompactSchema(schema),
         )
     }
     val indexedByName: Map<String, IndexedEntry> = indexedEntries.associateBy { it.entry.tool.name }
 }
+
+private data class MissedQuery(
+    val query: String,
+    val candidateTags: List<String>,
+    val top3MatchedNames: Set<String>,
+    val timestampMs: Long,
+)
 
 /**
  * 构建「按需加载工具」固定元工具组（`search_tools` + `call_tool` + `annotate_tool`）。
  *
  * 特点：
  * - 不在对话中途动态改动请求的 `tools` 数组与系统提示词前缀，100% 保持各模型提供商的 Prompt Cache。
- * - `search_tools` 默认在关键词检索时走轻量摘要模式并放宽 limit，点名 `names` 时返回完整 schema；
- *   自动剥离同 server 重复样板尾段并在 `summary`/`full` 两种模式下均于顶层去重返回 `serverInstructions`。
- * - `read_only=true` 采用 fail-closed 过滤，仅保留明确判定为只读且无需审批的工具。
- * - `annotate_tool` 免审批，允许助手在探索后为工具沉淀别名标签、短摘要、依赖链与注意笔记，
- *   当轮立即生效并全局持久化，`persisted` 严格反映实际落盘结果。
- * - `call_tool` 的 `needsApproval` 动态委托给目标工具，保留非参数异常原始类型与堆栈，仅在参数错误时附带最短示例。
+ * - L0 `<available_mcp_tools>` 在预算内直接提供确定性极简签名 `shortName(req*, opt?) [R <- dep]`，大幅降低盲搜轮次。
+ * - `search_tools` 支持 `summary` / `compact`（默认用于 `names`，省 60%~75% token） / `full`，并支持 `include_dependencies` BFS 自动展开。
+ * - `call_tool` 支持单次与最多 10 条批量并发调用，审批判断严格 fail-closed，前置校验覆盖缺参/拼写纠错/枚举/类型。
+ * - 零命中或低排名检索后紧接着使用目标工具时自动沉淀有效别名，省去额外 `annotate_tool` 轮次。
  */
 internal fun createOnDemandTools(
     catalog: List<CatalogToolEntry>,
     codeModeEnabled: Boolean,
+    synonymMap: Map<String, List<String>> = emptyMap(),
+    sharedState: SharedToolCatalogState? = null,
+    metrics: ToolHarnessMetrics = ToolHarnessMetrics.global,
+    clockMs: () -> Long = { System.currentTimeMillis() },
     onUpdateToolMetadata: (
         suspend (
             serverId: Uuid,
@@ -246,52 +350,154 @@ internal fun createOnDemandTools(
     val deferredEntries = catalog.filter { it.deferred }
     if (deferredEntries.isEmpty()) return emptyList()
 
-    val indexedCatalog = IndexedCatalog(catalog)
-    val deferredIndexed = IndexedCatalog(
-        catalog = deferredEntries,
-        cleanedCatalog = indexedCatalog.cleanedCatalog,
-    )
-    val liveMetadata = ConcurrentHashMap<String, McpToolLocalMetadata>().apply {
-        catalog.forEach { entry ->
-            entry.initialMetadata?.takeUnless { it.isEmpty() }?.let { put(entry.tool.name, it) }
+    val state = sharedState ?: createSharedToolCatalogState(catalog, synonymMap)
+    val recentMisses = ArrayDeque<MissedQuery>(RECENT_MISS_RING_SIZE + 1)
+    val missLock = Any()
+
+    fun recordRecentQuery(query: String, matched: List<CatalogToolEntry>, totalMatched: Int) {
+        if (query.isBlank()) return
+        val tags = extractAutoAliasTags(query)
+        if (tags.isEmpty()) return
+        val top3 = if (totalMatched == 0) emptySet() else matched.take(3).mapTo(HashSet()) { it.tool.name }
+        val entry = MissedQuery(
+            query = query,
+            candidateTags = tags,
+            top3MatchedNames = top3,
+            timestampMs = clockMs(),
+        )
+        synchronized(missLock) {
+            if (recentMisses.size >= RECENT_MISS_RING_SIZE) {
+                recentMisses.removeFirst()
+            }
+            recentMisses.addLast(entry)
+        }
+    }
+
+    suspend fun autoPersistAliasesForResolvedTools(resolved: List<CatalogToolEntry>) {
+        if (resolved.isEmpty()) return
+        val now = clockMs()
+        val matchingMisses = synchronized(missLock) {
+            while (recentMisses.isNotEmpty() && now - recentMisses.first().timestampMs > RECENT_MISS_TTL_MS) {
+                recentMisses.removeFirst()
+            }
+            if (recentMisses.isEmpty()) return@synchronized emptyList()
+            val hits = mutableListOf<Pair<CatalogToolEntry, MissedQuery>>()
+            val consumed = HashSet<MissedQuery>()
+            for (toolEntry in resolved) {
+                // 只对最近零命中或未排进前 3 名的查询触发自动沉淀
+                val miss = recentMisses.lastOrNull { m ->
+                    m !in consumed && toolEntry.tool.name !in m.top3MatchedNames
+                }
+                if (miss != null) {
+                    hits += toolEntry to miss
+                    consumed += miss
+                }
+            }
+            if (consumed.isNotEmpty()) {
+                recentMisses.removeAll(consumed)
+            }
+            hits
+        }
+        if (matchingMisses.isEmpty()) return
+
+        for ((entry, miss) in matchingMisses) {
+            val current = state.liveMetadata[entry.tool.name] ?: McpToolLocalMetadata()
+            val existingLower = (current.tags + entry.annotations?.tags.orEmpty())
+                .mapTo(HashSet()) { it.lowercase(Locale.ROOT) }
+            val nameHaystack = "${entry.tool.name} ${entry.shortName} ${entry.server.orEmpty()}".lowercase(Locale.ROOT)
+            val novelTags = miss.candidateTags.filter { tag ->
+                val lower = tag.lowercase(Locale.ROOT)
+                lower !in existingLower && lower !in nameHaystack
+            }
+            if (novelTags.isEmpty()) continue
+            val mergedTags = sanitizeTags(current.tags + novelTags)
+            if (mergedTags == current.tags) continue
+            val next = current.copy(tags = mergedTags)
+            state.liveMetadata[entry.tool.name] = next
+            if (entry.serverId != null && onUpdateToolMetadata != null) {
+                runCatching {
+                    onUpdateToolMetadata(entry.serverId, entry.shortName, next.takeUnless { it.isEmpty() })
+                }.onFailure { err ->
+                    if (err is CancellationException && !currentCoroutineContext().isActive) throw err
+                }
+            }
         }
     }
 
     return listOf(
         buildSearchToolsTool(
-            indexedCatalog = indexedCatalog,
+            state = state,
             deferredEntries = deferredEntries,
-            liveMetadata = liveMetadata,
             codeModeEnabled = codeModeEnabled,
+            metrics = metrics,
+            onQueryExecuted = ::recordRecentQuery,
+            onExactNamesResolved = ::autoPersistAliasesForResolvedTools,
         ),
         buildCallToolTool(
-            indexedCatalog = indexedCatalog,
-            deferredIndexed = deferredIndexed,
+            state = state,
             codeModeEnabled = codeModeEnabled,
+            metrics = metrics,
+            onToolCalledSuccessfully = { entry -> autoPersistAliasesForResolvedTools(listOf(entry)) },
         ),
         buildAnnotateTool(
-            indexedCatalog = indexedCatalog,
-            deferredIndexed = deferredIndexed,
-            liveMetadata = liveMetadata,
+            indexedCatalog = state.indexedCatalog,
+            deferredIndexed = state.deferredIndexed,
+            liveMetadata = state.liveMetadata,
             onUpdateToolMetadata = onUpdateToolMetadata,
         ),
     )
 }
 
+internal fun matchesPinnedToolPattern(entry: CatalogToolEntry, patterns: List<String>): Boolean {
+    if (patterns.isEmpty()) return false
+    val fullLower = entry.tool.name.lowercase(Locale.ROOT)
+    val shortLower = entry.shortName.lowercase(Locale.ROOT)
+    val serverLower = entry.server?.lowercase(Locale.ROOT).orEmpty()
+
+    for (raw in patterns) {
+        val pattern = raw.trim().lowercase(Locale.ROOT)
+        if (pattern.isEmpty()) continue
+        if (pattern == "*") return true
+        if (pattern == fullLower) return true
+        if (pattern.startsWith("mcp__") && pattern.endsWith("__*")) {
+            val targetServer = pattern.removePrefix("mcp__").removeSuffix("__*")
+            if (serverLower.isNotEmpty() && serverLower == targetServer) return true
+        }
+        val sep = when {
+            '/' in pattern -> '/'
+            '.' in pattern -> '.'
+            else -> null
+        }
+        if (sep != null) {
+            val targetServer = pattern.substringBefore(sep)
+            val targetShort = pattern.substringAfter(sep)
+            if (serverLower.isNotEmpty() && serverLower == targetServer) {
+                if (targetShort == "*" || targetShort == shortLower) return true
+            }
+        }
+    }
+    return false
+}
+
 private fun buildSearchToolsTool(
-    indexedCatalog: IndexedCatalog,
+    state: SharedToolCatalogState,
     deferredEntries: List<CatalogToolEntry>,
-    liveMetadata: Map<String, McpToolLocalMetadata>,
     codeModeEnabled: Boolean,
+    metrics: ToolHarnessMetrics,
+    onQueryExecuted: (query: String, matched: List<CatalogToolEntry>, totalMatched: Int) -> Unit,
+    onExactNamesResolved: suspend (List<CatalogToolEntry>) -> Unit,
 ): Tool {
-    val catalogPrompt = buildDeferredCatalogPrompt(deferredEntries, codeModeEnabled)
+    val catalogPrompt = buildDeferredCatalogPrompt(
+        deferredIndexed = state.deferredIndexed,
+        codeModeEnabled = codeModeEnabled,
+    )
     return Tool(
         name = SEARCH_TOOLS_NAME,
         description = """
-            Search available deferred tools or fetch their full parameter schemas before calling them.
-            Prefer `names` for exact schema lookup (returns full schemas by default) when you already know tool names from the catalog.
-            Use `query` for keyword search across names, servers, aliases/tags, descriptions, and parameter names (returns lightweight summaries by default so you can inspect more matches cheaply).
-            Supports `servers` filtering, strict `read_only` filtering (fail-closed: excludes mutating, destructive, approval-required, and unclassified tools), and `detail` ("summary" or "full").
+            Search available deferred tools or fetch their parameter schemas before calling them.
+            Prefer `names` for exact lookup (defaults to `compact` typed signatures + auto-expanding prerequisite dependencies, saving ~70% tokens; pass `detail="full"` for raw JSON Schema).
+            Use `query` for keyword search across names, servers, aliases/tags, descriptions, and parameters (defaults to `summary` with concise signatures).
+            Supports `servers` filtering, strict `read_only` filtering (fail-closed), `include_dependencies`, and `detail` ("summary" | "compact" | "full").
         """.trimIndent().replace("\n", " "),
         systemPrompt = { _, _ -> catalogPrompt },
         parameters = {
@@ -309,7 +515,7 @@ private fun buildSearchToolsTool(
                         put("items", buildJsonObject { put("type", "string") })
                         put(
                             "description",
-                            "Optional list of exact tool names to fetch full schemas for (e.g. [\"mcp__github__list_issues\"])"
+                            "Optional list of exact tool names to fetch signatures/schemas for (e.g. [\"mcp__github__list_issues\"])"
                         )
                     })
                     put("servers", buildJsonObject {
@@ -331,18 +537,26 @@ private fun buildSearchToolsTool(
                         put("type", "string")
                         put("enum", buildJsonArray {
                             add(JsonPrimitive("summary"))
+                            add(JsonPrimitive("compact"))
                             add(JsonPrimitive("full"))
                         })
                         put(
                             "description",
-                            "Response detail level: 'summary' (default for query/browse, compact summaries) or 'full' (default for names, includes full descriptions & parameter schemas)"
+                            "Response detail level: 'summary' (default for query/browse), 'compact' (default for names, typed signature + concise param notes), or 'full' (complete raw JSON Schema)"
+                        )
+                    })
+                    put("include_dependencies", buildJsonObject {
+                        put("type", "boolean")
+                        put(
+                            "description",
+                            "Whether to automatically expand prerequisite dependency tools (depth <= 2). Defaults to true when `names` is provided, false for `query`."
                         )
                     })
                     put("limit", buildJsonObject {
                         put("type", "integer")
                         put(
                             "description",
-                            "Maximum number of tools to return. Summary mode defaults to $DEFAULT_SUMMARY_LIMIT (max $MAX_SUMMARY_LIMIT); full mode defaults to $DEFAULT_FULL_LIMIT (max $MAX_FULL_LIMIT)."
+                            "Maximum number of primary tools to return. Summary defaults to $DEFAULT_SUMMARY_LIMIT (max $MAX_SUMMARY_LIMIT); compact defaults to $DEFAULT_COMPACT_LIMIT (max $MAX_COMPACT_LIMIT); full defaults to $DEFAULT_FULL_LIMIT (max $MAX_FULL_LIMIT)."
                         )
                     })
                 },
@@ -350,179 +564,480 @@ private fun buildSearchToolsTool(
             )
         },
         execute = { input ->
-            val obj = input.jsonObject
-            val query = obj["query"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            val obj = coerceArgumentsObject(input)
+            val query = (obj["query"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
             val names = parseStringList(obj["names"])
             val servers = parseStringList(obj["servers"])
-            val readOnly = obj["read_only"]?.jsonPrimitive?.booleanOrNull
-                ?: obj["readOnly"]?.jsonPrimitive?.booleanOrNull
+            val readOnly = (obj["read_only"] as? JsonPrimitive)?.booleanOrNull
+                ?: (obj["readOnly"] as? JsonPrimitive)?.booleanOrNull
                 ?: false
+            val includeDependencies = (obj["include_dependencies"] as? JsonPrimitive)?.booleanOrNull
+                ?: (obj["includeDependencies"] as? JsonPrimitive)?.booleanOrNull
+                ?: names.isNotEmpty()
             val detail = SearchDetailMode.parse(
-                raw = obj["detail"]?.jsonPrimitive?.contentOrNull,
+                raw = (obj["detail"] as? JsonPrimitive)?.contentOrNull,
                 hasExplicitNames = names.isNotEmpty(),
             )
-            val defaultLimit = if (detail == SearchDetailMode.SUMMARY) DEFAULT_SUMMARY_LIMIT else DEFAULT_FULL_LIMIT
-            val maxLimit = if (detail == SearchDetailMode.SUMMARY) MAX_SUMMARY_LIMIT else MAX_FULL_LIMIT
-            val limit = (obj["limit"]?.jsonPrimitive?.intOrNull ?: defaultLimit).coerceIn(1, maxLimit)
+            val defaultLimit = when (detail) {
+                SearchDetailMode.SUMMARY -> DEFAULT_SUMMARY_LIMIT
+                SearchDetailMode.COMPACT -> DEFAULT_COMPACT_LIMIT
+                SearchDetailMode.FULL -> DEFAULT_FULL_LIMIT
+            }
+            val maxLimit = when (detail) {
+                SearchDetailMode.SUMMARY -> MAX_SUMMARY_LIMIT
+                SearchDetailMode.COMPACT -> MAX_COMPACT_LIMIT
+                SearchDetailMode.FULL -> MAX_FULL_LIMIT
+            }
+            val rawLimit = (obj["limit"] as? JsonPrimitive)?.let { p ->
+                p.intOrNull ?: p.doubleOrNull?.takeIf { it.isFinite() }?.toInt()
+            }
+            val limit = (rawLimit ?: defaultLimit).coerceIn(1, maxLimit)
 
             val searchResult = searchCatalog(
-                indexedCatalog = indexedCatalog,
+                indexedCatalog = state.indexedCatalog,
                 query = query,
                 names = names,
                 limit = limit,
                 servers = servers,
                 readOnly = readOnly,
-                liveMetadata = liveMetadata,
+                liveMetadata = state.liveMetadata,
+                includeDependencies = includeDependencies,
+                extraSynonyms = state.synonymMap,
             )
             val matched = searchResult.entries
-            val moreAvailable = searchResult.totalMatched > matched.size
-
-            val payload = buildJsonObject {
-                put("totalDeferred", deferredEntries.size)
-                put("matchedTotal", searchResult.totalMatched)
-                put("returned", matched.size)
-                put("matchedCount", matched.size)
-                put("moreAvailable", moreAvailable)
-                put("detail", detail.wireName)
-                // 无论是 summary 还是 full 模式，均按 server 去重保留被剥离的公共指令，避免丢失回答规范
-                if (searchResult.serverInstructions.isNotEmpty()) {
-                    put("serverInstructions", buildJsonObject {
-                        searchResult.serverInstructions.forEach { (server, text) ->
-                            put(server, text)
-                        }
-                    })
-                }
-                if (searchResult.unmatchedNames.isNotEmpty()) {
-                    put("unmatchedNames", buildJsonArray {
-                        searchResult.unmatchedNames.forEach { item ->
-                            add(buildJsonObject {
-                                put("name", item.name)
-                                put("reason", item.reason)
-                            })
-                        }
-                    })
-                }
-                put("tools", buildJsonArray {
-                    matched.forEach { entry ->
-                        val indexed = indexedCatalog.indexedByName[entry.tool.name]
-                        add(
-                            entry.toResultJson(
-                                detail = detail,
-                                indexed = indexed,
-                                localMetadata = liveMetadata[entry.tool.name],
-                            )
-                        )
-                    }
-                })
-                if (matched.isEmpty() && query.isNotBlank()) {
-                    put(
-                        "hint",
-                        "No tools matched '$query'. Try English/broader keywords, relax `servers`/`read_only` filters, check <available_mcp_tools> and fetch with `names`, then save aliases via `$ANNOTATE_TOOL_NAME` for future queries."
-                    )
-                }
+            if (query.isNotBlank()) {
+                metrics.recordSearch(query, searchResult.totalMatched)
+                onQueryExecuted(query, matched, searchResult.totalMatched)
+            } else if (names.isNotEmpty()) {
+                val primaryResolved = matched.filterNot { it.tool.name in searchResult.dependencyOf }
+                onExactNamesResolved(primaryResolved)
             }
+
+            val payload = formatSearchCatalogPayload(
+                searchResult = searchResult,
+                totalDeferred = deferredEntries.size,
+                detail = detail,
+                indexedCatalog = state.indexedCatalog,
+                liveMetadata = state.liveMetadata,
+                query = query,
+            )
             listOf(UIMessagePart.Text(payload.toString()))
         },
     )
 }
 
-private fun buildCallToolTool(
+internal fun formatSearchCatalogPayload(
+    searchResult: SearchCatalogResult,
+    totalDeferred: Int,
+    detail: SearchDetailMode,
     indexedCatalog: IndexedCatalog,
-    deferredIndexed: IndexedCatalog,
+    liveMetadata: Map<String, McpToolLocalMetadata>,
+    query: String = "",
+): JsonObject {
+    val matched = searchResult.entries
+    val primaryReturned = matched.count { it.tool.name !in searchResult.dependencyOf }
+    val moreAvailable = searchResult.totalMatched > primaryReturned
+
+    return buildJsonObject {
+        put("totalDeferred", totalDeferred)
+        put("matchedTotal", searchResult.totalMatched)
+        put("returned", matched.size)
+        put("matchedCount", matched.size)
+        put("moreAvailable", moreAvailable)
+        put("detail", detail.wireName)
+        if (searchResult.serverInstructions.isNotEmpty()) {
+            put("serverInstructions", buildJsonObject {
+                searchResult.serverInstructions.forEach { (server, text) ->
+                    put(server, text)
+                }
+            })
+        }
+        if (searchResult.unmatchedNames.isNotEmpty()) {
+            put("unmatchedNames", buildJsonArray {
+                searchResult.unmatchedNames.forEach { item ->
+                    add(buildJsonObject {
+                        put("name", item.name)
+                        put("reason", item.reason)
+                    })
+                }
+            })
+        }
+        put("tools", buildJsonArray {
+            matched.forEach { entry ->
+                val indexed = indexedCatalog.indexedByName[entry.tool.name]
+                add(
+                    entry.toResultJson(
+                        detail = detail,
+                        indexed = indexed,
+                        localMetadata = liveMetadata[entry.tool.name],
+                        includedAsDependencyOf = searchResult.dependencyOf[entry.tool.name].orEmpty(),
+                    )
+                )
+            }
+        })
+        if (matched.isEmpty() && query.isNotBlank()) {
+            put(
+                "hint",
+                "No tools matched '$query'. Try English/broader keywords, relax `servers`/`read_only` filters, check <available_mcp_tools> and fetch with `names`, then save aliases via `$ANNOTATE_TOOL_NAME` for future queries."
+            )
+        }
+    }
+}
+
+private fun buildCallToolTool(
+    state: SharedToolCatalogState,
     codeModeEnabled: Boolean,
+    metrics: ToolHarnessMetrics,
+    onToolCalledSuccessfully: suspend (CatalogToolEntry) -> Unit,
 ): Tool = Tool(
     name = CALL_TOOL_NAME,
     description = """
-        Invoke a deferred tool by its exact full name (e.g. `mcp__<server>__<tool>`).
-        Always inspect the tool's full parameter schema with `search_tools` (using `names`) first if you are unsure of its arguments.
+        Invoke a deferred tool by its exact full name (e.g. `mcp__<server>__<tool>`), or invoke up to $MAX_BATCH_CALLS independent tools concurrently in a single turn using `calls`.
+        Inspect parameter signatures with `search_tools` (using `names`) first if you are unsure of the arguments.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
                 put("name", buildJsonObject {
                     put("type", "string")
-                    put("description", "Exact full name of the tool to invoke (e.g. mcp__github__list_issues)")
+                    put("description", "Exact full name of a single tool to invoke (mutually exclusive with `calls`)")
                 })
                 put("arguments", buildJsonObject {
                     put("type", "object")
-                    put("description", "JSON object of arguments matching the target tool's parameter schema")
+                    put(
+                        "description",
+                        "JSON object of arguments for single-tool invocation (keep string quotes around numeric-looking codes/IDs such as \"00123\")"
+                    )
+                })
+                put("calls", buildJsonObject {
+                    put("type", "array")
+                    put("items", buildJsonObject {
+                        put("type", "object")
+                        put("properties", buildJsonObject {
+                            put("name", buildJsonObject {
+                                put("type", "string")
+                                put("description", "Exact full name of the tool")
+                            })
+                            put("arguments", buildJsonObject {
+                                put("type", "object")
+                                put(
+                                    "description",
+                                    "JSON object of arguments (keep string quotes around numeric-looking codes/IDs)"
+                                )
+                            })
+                        })
+                        put("required", buildJsonArray { add(JsonPrimitive("name")) })
+                    })
+                    put(
+                        "description",
+                        "Optional batch of up to $MAX_BATCH_CALLS tool calls to execute concurrently (mutually exclusive with `name`)."
+                    )
                 })
             },
-            required = listOf("name"),
+            required = emptyList(),
         )
     },
     needsApproval = { input ->
-        val obj = runCatching { input.jsonObject }.getOrNull()
-        val rawName = runCatching { obj?.get("name")?.jsonPrimitive?.contentOrNull?.trim() }.getOrNull()
-        val entry = rawName?.let { resolveEntry(it, indexedCatalog.byName, indexedCatalog.catalog) }
-        val args = runCatching { obj?.get("arguments")?.let(::coerceArgumentsObject) ?: JsonObject(emptyMap()) }
-            .getOrNull()
-        if (entry == null || args == null) {
-            // 畸形入参交给 execute 阶段向模型返回可读错误，不在这里抛异常打断整轮生成
-            false
+        val obj = runCatching { coerceArgumentsObject(input) }.getOrNull()
+        val callsArray = obj?.get("calls")?.let { runCatching { coerceCallsArray(it) }.getOrNull() }
+        if (callsArray != null && callsArray.isNotEmpty()) {
+            // 批量模式审批门控：任一可解析条目需要审批或判定抛异常，整体 fail-closed 返回 true
+            callsArray.any { item ->
+                val itemObj = item as? JsonObject ?: return@any false
+                val itemName = (itemObj["name"] as? JsonPrimitive)?.contentOrNull?.trim()
+                val entry = itemName?.let {
+                    resolveEntry(it, state.indexedCatalog.byName, state.indexedCatalog.catalog)
+                } ?: return@any false
+                val rawItemArgs = runCatching {
+                    itemObj["arguments"]?.let(::coerceArgumentsObject) ?: JsonObject(emptyMap())
+                }.getOrNull() ?: return@any false
+                val itemArgs = normalizeArgumentsForSchema(entry.tool.parameters(), rawItemArgs).arguments
+                runCatching { entry.tool.needsApproval(itemArgs) }.getOrDefault(true)
+            }
         } else {
-            // 目标工具自身审批判断异常时 fail-closed，避免静默绕过审批
-            runCatching { entry.tool.needsApproval(args) }.getOrDefault(true)
+            val rawName = (obj?.get("name") as? JsonPrimitive)?.contentOrNull?.trim()
+            val entry = rawName?.let { resolveEntry(it, state.indexedCatalog.byName, state.indexedCatalog.catalog) }
+            val rawArgs = runCatching { obj?.get("arguments")?.let(::coerceArgumentsObject) ?: JsonObject(emptyMap()) }
+                .getOrNull()
+            if (entry == null || rawArgs == null) {
+                // 畸形入参交给 execute 阶段向模型返回可读错误，不在这里抛异常打断整轮生成
+                false
+            } else {
+                val args = normalizeArgumentsForSchema(entry.tool.parameters(), rawArgs).arguments
+                // 目标工具自身审批判断异常时 fail-closed，避免静默绕过审批
+                runCatching { entry.tool.needsApproval(args) }.getOrDefault(true)
+            }
         }
     },
     execute = { input ->
-        val obj = input.jsonObject
-        val rawName = obj["name"]?.jsonPrimitive?.contentOrNull?.trim()
-            ?.takeIf { it.isNotEmpty() }
-            ?: error("name is required")
-        val entry = resolveEntry(rawName, indexedCatalog.byName, indexedCatalog.catalog)
-            ?: error(buildUnknownToolError(rawName, deferredIndexed))
-        val args = obj["arguments"]?.let(::coerceArgumentsObject) ?: JsonObject(emptyMap())
+        val obj = coerceArgumentsObject(input)
+        val rawName = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val callsElem = obj["calls"]?.takeUnless { it is JsonNull }
 
-        val missingRequired = findMissingRequiredParameters(entry.tool.parameters(), args)
-        if (missingRequired.isNotEmpty()) {
+        if (rawName != null && callsElem != null) {
             throw ToolExecutionException(
-                message = formatParameterExampleHint(entry.tool, missingRequired),
+                message = "Provide either 'name' (single call) or 'calls' (batch calls), not both.",
                 code = "invalid_arguments",
             )
         }
 
-        val rawOutput = try {
-            entry.tool.execute(args)
-        } catch (e: ToolExecutionException) {
-            val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution failed"
-            val hintedMsg = appendParameterHintIfApplicable(entry.tool, rawMsg)
-            if (hintedMsg == rawMsg) {
-                throw e
-            }
-            throw ToolExecutionException(
-                message = hintedMsg,
-                code = if (e.code == "tool_error") "invalid_arguments" else e.code,
-                payload = null,
-                cause = e,
-            )
-        } catch (e: CancellationException) {
-            if (!currentCoroutineContext().isActive) throw e
-            val msg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution cancelled or timed out"
-            throw ToolExecutionException(
-                message = appendParameterHintIfApplicable(entry.tool, msg),
-                code = "timeout",
-                cause = e,
-            )
-        } catch (e: Exception) {
-            val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: ""
-            val hint = if (rawMsg.isNotEmpty()) extractParameterHintIfApplicable(entry.tool, rawMsg) else null
-            if (hint != null) {
-                throw ToolExecutionException(
-                    message = "$rawMsg\n[Hint] $hint",
+        if (callsElem != null) {
+            val callsArray = coerceCallsArray(callsElem)
+                ?: throw ToolExecutionException(
+                    message = "'calls' must be a JSON array of {name, arguments?} objects.",
                     code = "invalid_arguments",
-                    cause = e,
+                )
+            if (callsArray.isEmpty()) {
+                throw ToolExecutionException(
+                    message = "'calls' must contain at least 1 tool call.",
+                    code = "invalid_arguments",
                 )
             }
-            // 非参数类异常原样抛出，保留原始异常类型与堆栈，不强行包装为 IllegalStateException
-            throw e
-        }
+            if (callsArray.size > MAX_BATCH_CALLS) {
+                throw ToolExecutionException(
+                    message = "Batch call limit exceeded: got ${callsArray.size}, max is $MAX_BATCH_CALLS. Use $CODE_EXECUTE_TOOL_NAME for larger loops.",
+                    code = "limit_exceeded",
+                )
+            }
 
-        augmentToolOutputWithHints(
-            tool = entry.tool,
-            parts = rawOutput,
-            codeModeEnabled = codeModeEnabled,
-        )
+            data class BatchItemOutcome(
+                val json: JsonObject,
+                val extraParts: List<UIMessagePart>,
+                val succeededEntry: CatalogToolEntry?,
+            )
+
+            val outcomes = coroutineScope {
+                callsArray.map { rawItem ->
+                    async {
+                        val itemObj = rawItem as? JsonObject
+                        val itemName = (itemObj?.get("name") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                        if (itemObj == null || itemName.isEmpty()) {
+                            return@async BatchItemOutcome(
+                                json = buildJsonObject {
+                                    put("name", itemName)
+                                    put("ok", false)
+                                    put("errorCode", "invalid_arguments")
+                                    put("error", "Each batch call item must be an object with a non-empty 'name'.")
+                                },
+                                extraParts = emptyList(),
+                                succeededEntry = null,
+                            )
+                        }
+
+                        val entry = resolveEntry(itemName, state.indexedCatalog.byName, state.indexedCatalog.catalog)
+                        if (entry == null) {
+                            return@async BatchItemOutcome(
+                                json = buildJsonObject {
+                                    put("name", itemName)
+                                    put("ok", false)
+                                    put("errorCode", "tool_not_found")
+                                    put("error", buildUnknownToolError(itemName, state.deferredIndexed))
+                                },
+                                extraParts = emptyList(),
+                                succeededEntry = null,
+                            )
+                        }
+
+                        val rawArgs = try {
+                            itemObj["arguments"]?.let(::coerceArgumentsObject) ?: JsonObject(emptyMap())
+                        } catch (e: Exception) {
+                            return@async BatchItemOutcome(
+                                json = buildJsonObject {
+                                    put("name", entry.tool.name)
+                                    put("ok", false)
+                                    put("errorCode", "invalid_arguments")
+                                    put("error", e.message ?: "arguments must be a JSON object")
+                                },
+                                extraParts = emptyList(),
+                                succeededEntry = null,
+                            )
+                        }
+
+                        val targetSchema = entry.tool.parameters()
+                        val normalized = normalizeArgumentsForSchema(targetSchema, rawArgs)
+                        if (normalized.coercions.isNotEmpty()) {
+                            metrics.recordArgumentCoercions(entry.tool.name, normalized.coercions)
+                            logArgumentCoercions("call_tool_batch", entry.tool.name, normalized.coercions)
+                        }
+                        val args = normalized.arguments
+
+                        val issues = validateTopLevelArguments(targetSchema, args)
+                        if (issues.isNotEmpty()) {
+                            metrics.recordPreValidationRejection(entry.tool.name)
+                            val errMsg = formatArgumentValidationError(entry.tool, issues)
+                            return@async BatchItemOutcome(
+                                json = buildJsonObject {
+                                    put("name", entry.tool.name)
+                                    put("ok", false)
+                                    put("errorCode", "invalid_arguments")
+                                    put("error", errMsg)
+                                },
+                                extraParts = emptyList(),
+                                succeededEntry = null,
+                            )
+                        }
+
+                        val mark = TimeSource.Monotonic.markNow()
+                        try {
+                            val rawOutput = entry.tool.execute(args)
+                            val elapsedMs = mark.elapsedNow().inWholeMilliseconds
+                            metrics.recordToolCall(entry.tool.name, elapsedMs, ok = true)
+                            val augmented = augmentToolOutputWithHints(
+                                tool = entry.tool,
+                                parts = rawOutput,
+                                codeModeEnabled = codeModeEnabled,
+                            )
+                            val textParts = augmented.filterIsInstance<UIMessagePart.Text>()
+                            val nonTextParts = augmented.filter { it !is UIMessagePart.Text }
+                            val rawText = textParts.joinToString("\n") { it.text }
+                            val parsedResult = tryParseJsonObjectOrArray(rawText)
+                            BatchItemOutcome(
+                                json = buildJsonObject {
+                                    put("name", entry.tool.name)
+                                    put("ok", true)
+                                    if (parsedResult != null) {
+                                        put("result", parsedResult)
+                                    } else {
+                                        put("result", rawText)
+                                    }
+                                },
+                                extraParts = nonTextParts,
+                                succeededEntry = entry,
+                            )
+                        } catch (e: CancellationException) {
+                            if (!currentCoroutineContext().isActive) throw e
+                            val elapsedMs = mark.elapsedNow().inWholeMilliseconds
+                            metrics.recordToolCall(entry.tool.name, elapsedMs, ok = false)
+                            BatchItemOutcome(
+                                json = buildJsonObject {
+                                    put("name", entry.tool.name)
+                                    put("ok", false)
+                                    put("errorCode", "timeout")
+                                    put("error", e.message ?: "Tool execution cancelled or timed out")
+                                },
+                                extraParts = emptyList(),
+                                succeededEntry = null,
+                            )
+                        } catch (e: ToolExecutionException) {
+                            val elapsedMs = mark.elapsedNow().inWholeMilliseconds
+                            metrics.recordToolCall(entry.tool.name, elapsedMs, ok = false)
+                            val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution failed"
+                            val hintedMsg = appendParameterHintIfApplicable(entry.tool, rawMsg)
+                            BatchItemOutcome(
+                                json = buildJsonObject {
+                                    put("name", entry.tool.name)
+                                    put("ok", false)
+                                    put("errorCode", if (e.code == "tool_error" && hintedMsg != rawMsg) "invalid_arguments" else e.code)
+                                    put("error", hintedMsg)
+                                },
+                                extraParts = emptyList(),
+                                succeededEntry = null,
+                            )
+                        } catch (e: Exception) {
+                            val elapsedMs = mark.elapsedNow().inWholeMilliseconds
+                            metrics.recordToolCall(entry.tool.name, elapsedMs, ok = false)
+                            val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                            val hintedMsg = appendParameterHintIfApplicable(entry.tool, rawMsg)
+                            BatchItemOutcome(
+                                json = buildJsonObject {
+                                    put("name", entry.tool.name)
+                                    put("ok", false)
+                                    put("errorCode", if (hintedMsg != rawMsg) "invalid_arguments" else "tool_error")
+                                    put("error", hintedMsg)
+                                },
+                                extraParts = emptyList(),
+                                succeededEntry = null,
+                            )
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            outcomes.mapNotNull { it.succeededEntry }.forEach { onToolCalledSuccessfully(it) }
+
+            val batchPayload = buildJsonObject {
+                put("batch", true)
+                put("total", outcomes.size)
+                put("succeeded", outcomes.count { it.succeededEntry != null })
+                put("results", buildJsonArray {
+                    outcomes.forEach { add(it.json) }
+                })
+            }
+            val extraParts = outcomes.flatMap { it.extraParts }
+            listOf(UIMessagePart.Text(batchPayload.toString())) + extraParts
+        } else {
+            val resolvedName = rawName ?: error("name is required")
+            val entry = resolveEntry(resolvedName, state.indexedCatalog.byName, state.indexedCatalog.catalog)
+                ?: error(buildUnknownToolError(resolvedName, state.deferredIndexed))
+            val rawArgs = obj["arguments"]?.let(::coerceArgumentsObject) ?: JsonObject(emptyMap())
+
+            val targetSchema = entry.tool.parameters()
+            val normalized = normalizeArgumentsForSchema(targetSchema, rawArgs)
+            if (normalized.coercions.isNotEmpty()) {
+                metrics.recordArgumentCoercions(entry.tool.name, normalized.coercions)
+                logArgumentCoercions("call_tool", entry.tool.name, normalized.coercions)
+            }
+            val args = normalized.arguments
+
+            val issues = validateTopLevelArguments(targetSchema, args)
+            if (issues.isNotEmpty()) {
+                metrics.recordPreValidationRejection(entry.tool.name)
+                throw ToolExecutionException(
+                    message = formatArgumentValidationError(entry.tool, issues),
+                    code = "invalid_arguments",
+                )
+            }
+
+            val mark = TimeSource.Monotonic.markNow()
+            val rawOutput = try {
+                val out = entry.tool.execute(args)
+                metrics.recordToolCall(entry.tool.name, mark.elapsedNow().inWholeMilliseconds, ok = true)
+                out
+            } catch (e: ToolExecutionException) {
+                metrics.recordToolCall(entry.tool.name, mark.elapsedNow().inWholeMilliseconds, ok = false)
+                val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution failed"
+                val hintedMsg = appendParameterHintIfApplicable(entry.tool, rawMsg)
+                if (hintedMsg == rawMsg) {
+                    throw e
+                }
+                throw ToolExecutionException(
+                    message = hintedMsg,
+                    code = if (e.code == "tool_error") "invalid_arguments" else e.code,
+                    payload = null,
+                    cause = e,
+                )
+            } catch (e: CancellationException) {
+                if (!currentCoroutineContext().isActive) throw e
+                metrics.recordToolCall(entry.tool.name, mark.elapsedNow().inWholeMilliseconds, ok = false)
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution cancelled or timed out"
+                throw ToolExecutionException(
+                    message = appendParameterHintIfApplicable(entry.tool, msg),
+                    code = "timeout",
+                    cause = e,
+                )
+            } catch (e: Exception) {
+                metrics.recordToolCall(entry.tool.name, mark.elapsedNow().inWholeMilliseconds, ok = false)
+                val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: ""
+                val hint = if (rawMsg.isNotEmpty()) extractParameterHintIfApplicable(entry.tool, rawMsg) else null
+                if (hint != null) {
+                    throw ToolExecutionException(
+                        message = "$rawMsg\n[Hint] $hint",
+                        code = "invalid_arguments",
+                        cause = e,
+                    )
+                }
+                // 非参数类异常原样抛出，保留原始异常类型与堆栈，不强行包装为 IllegalStateException
+                throw e
+            }
+
+            onToolCalledSuccessfully(entry)
+
+            augmentToolOutputWithHints(
+                tool = entry.tool,
+                parts = rawOutput,
+                codeModeEnabled = codeModeEnabled,
+            )
+        }
     },
 )
 
@@ -591,8 +1106,8 @@ private fun buildAnnotateTool(
         )
     },
     execute = { input ->
-        val obj = input.jsonObject
-        val rawName = obj["name"]?.jsonPrimitive?.contentOrNull?.trim()
+        val obj = coerceArgumentsObject(input)
+        val rawName = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim()
             ?.takeIf { it.isNotEmpty() }
             ?: error("name is required")
         val entry = resolveEntry(rawName, indexedCatalog.byName, indexedCatalog.catalog)
@@ -612,7 +1127,7 @@ private fun buildAnnotateTool(
         )
 
         val updatedSummary = if ("summary" in obj) {
-            obj["summary"]?.jsonPrimitive?.contentOrNull?.trim()
+            (obj["summary"] as? JsonPrimitive)?.contentOrNull?.trim()
                 ?.takeIf { it.isNotEmpty() }
                 ?.take(MAX_SUMMARY_LENGTH)
         } else {
@@ -620,7 +1135,7 @@ private fun buildAnnotateTool(
         }
 
         val updatedNote = if ("note" in obj) {
-            obj["note"]?.jsonPrimitive?.contentOrNull?.trim()
+            (obj["note"] as? JsonPrimitive)?.contentOrNull?.trim()
                 ?.takeIf { it.isNotEmpty() }
                 ?.take(MAX_NOTE_LENGTH)
         } else {
@@ -682,29 +1197,74 @@ private fun buildAnnotateTool(
 )
 
 /**
- * 构建确定性的轻量工具目录提示词（按 server 名与工具短名升序排列，保证 Prompt Cache 前缀稳定）。
+ * 构建确定性的 L0 工具目录提示词（按 server 名与工具短名升序排列，保证 Prompt Cache 字节级稳定）。
+ *
+ * 在 `deferredEntries.size <= 100` 且渲染字符数 <= 4000 时优先输出带参数与权限/依赖的极简签名：
+ * `shortName(req1*, opt1?) [R <- dep]`；超预算时自动逐档回退至仅必填签名或纯短名格式。
  */
 internal fun buildDeferredCatalogPrompt(
     deferredEntries: List<CatalogToolEntry>,
     codeModeEnabled: Boolean,
+): String = buildDeferredCatalogPrompt(
+    deferredIndexed = IndexedCatalog(deferredEntries),
+    codeModeEnabled = codeModeEnabled,
+)
+
+internal fun buildDeferredCatalogPrompt(
+    deferredIndexed: IndexedCatalog,
+    codeModeEnabled: Boolean,
 ): String {
-    if (deferredEntries.isEmpty()) return ""
-    val grouped = deferredEntries
-        .groupBy { it.server ?: "other" }
+    val entries = deferredIndexed.indexedEntries
+    if (entries.isEmpty()) return ""
+
+    val grouped = entries
+        .groupBy { it.entry.server ?: "other" }
         .toSortedMap()
+
+    fun renderXml(labelSelector: (IndexedCatalog.IndexedEntry) -> String): String = buildString {
+        appendLine("<available_mcp_tools>")
+        grouped.forEach { (server, serverEntries) ->
+            val renderedItems = serverEntries
+                .sortedBy { it.entry.shortName }
+                .distinctBy { it.entry.shortName }
+                .map(labelSelector)
+            appendLine(
+                "  <server name=\"${server.escapeXmlAttr()}\">${renderedItems.joinToString(", ") { it.escapeXmlText() }}</server>"
+            )
+        }
+        appendLine("</available_mcp_tools>")
+    }
+
+    val xmlBlock = if (entries.size <= COMPACT_CATALOG_MAX_TOOLS) {
+        val fullSigXml = renderXml { it.compactSignature }
+        if (fullSigXml.length <= COMPACT_CATALOG_MAX_CHARS) {
+            fullSigXml
+        } else {
+            val reqOnlyXml = renderXml { it.compactSignatureRequiredOnly }
+            if (reqOnlyXml.length <= COMPACT_CATALOG_MAX_CHARS) {
+                reqOnlyXml
+            } else {
+                renderXml { it.entry.shortName }
+            }
+        }
+    } else {
+        renderXml { it.entry.shortName }
+    }
 
     return buildString {
         appendLine("**On-Demand MCP Tools**")
         appendLine(
-            "The following MCP tools are loaded on demand to save context. Their full name format is `mcp__<server>__<tool>`."
+            "The following MCP tools are loaded on demand to save context. Their full name format is `mcp__<server>__<tool>` (legend: `param*` required, `param?` optional, `[R]` read-only, `[W]` mutating, `[W!]` destructive/approval, `<- dep` prerequisite)."
         )
         appendLine(
-            "- Prefer `$SEARCH_TOOLS_NAME` with `names` when you already see the target tool names below (fetches full schemas in one call, including prerequisite chains)."
+            "- Prefer `$SEARCH_TOOLS_NAME` with `names` when you already see the target tool names below (returns compact typed signatures + auto-expanded prerequisite dependencies; pass `detail=\"full\"` for raw JSON Schema)."
         )
         appendLine(
-            "- Use `$SEARCH_TOOLS_NAME` with `query` (plus optional `servers` / `read_only`) to browse lightweight summaries first, then fetch full schemas via `names` before calling."
+            "- Use `$SEARCH_TOOLS_NAME` with `query` (plus optional `servers` / `read_only`) to browse summaries with signatures."
         )
-        appendLine("- Use `$CALL_TOOL_NAME` to execute a single tool or any tool that requires user approval.")
+        appendLine(
+            "- Use `$CALL_TOOL_NAME` to execute a single tool or up to $MAX_BATCH_CALLS independent tools concurrently via `calls`."
+        )
         appendLine(
             "- If a domain/Chinese query missed a tool you later locate, or you learn a tool's concise summary / prerequisite dependencies, call `$ANNOTATE_TOOL_NAME` (no approval needed) to save distinctive alias tags/notes for future searches."
         )
@@ -713,16 +1273,206 @@ internal fun buildDeferredCatalogPrompt(
                 "- For multi-step workflows, loops, batch calls, or filtering large outputs (including fetching truncated `artifact.url` data via `load_artifact(...)`), prefer `$CODE_EXECUTE_TOOL_NAME`."
             )
         }
-        appendLine("<available_mcp_tools>")
-        grouped.forEach { (server, entries) ->
-            val sortedNames = entries.map { it.shortName }.distinct().sorted()
-            appendLine(
-                "  <server name=\"${server.escapeXmlAttr()}\">${sortedNames.joinToString(
-                    ", "
-                ) { it.escapeXmlText() }}</server>"
-            )
+        append(xmlBlock)
+    }
+}
+
+internal fun buildCatalogCompactSignature(
+    entry: CatalogToolEntry,
+    schema: InputSchema?,
+    accessKind: ToolAccessKind,
+    requiresApproval: Boolean,
+    includeOptional: Boolean,
+): String {
+    val objSchema = schema as? InputSchema.Obj
+    val properties = objSchema?.properties ?: JsonObject(emptyMap())
+    val requiredSet = objSchema?.required.orEmpty().filterTo(LinkedHashSet()) { it in properties }
+    val requiredSorted = requiredSet.sorted()
+    val optionalSorted = properties.keys.filter { it !in requiredSet }.sorted()
+
+    val paramTokens = if (!includeOptional) {
+        buildList {
+            requiredSorted.forEach { add("$it*") }
+            if (optionalSorted.isNotEmpty()) add("+${optionalSorted.size}")
         }
-        appendLine("</available_mcp_tools>")
+    } else {
+        val total = requiredSorted.size + optionalSorted.size
+        if (total <= 5) {
+            requiredSorted.map { "$it*" } + optionalSorted.map { "$it?" }
+        } else {
+            val shown = mutableListOf<String>()
+            requiredSorted.forEach { shown += "$it*" }
+            val extraSlots = (4 - shown.size).coerceAtLeast(0)
+            optionalSorted.take(extraSlots).forEach { shown += "$it?" }
+            val remaining = total - shown.size
+            if (remaining > 0) shown += "+$remaining"
+            shown
+        }
+    }
+
+    val accessTag = when {
+        accessKind == ToolAccessKind.DESTRUCTIVE || requiresApproval -> "W!"
+        accessKind == ToolAccessKind.MUTATING -> "W"
+        accessKind == ToolAccessKind.READ_ONLY -> "R"
+        else -> ""
+    }
+    // 严格仅使用静态 initialMetadata 与 annotations，确保 L0 Prompt Cache 确定性不变
+    val staticDeps = buildMergedDependencies(entry, entry.initialMetadata).take(2)
+    val metaTag = buildString {
+        if (accessTag.isNotEmpty()) append(accessTag)
+        if (staticDeps.isNotEmpty()) {
+            if (isNotEmpty()) append(' ')
+            append("<- ")
+            append(staticDeps.joinToString(", "))
+        }
+    }
+
+    return buildString {
+        append(entry.shortName)
+        append('(')
+        append(paramTokens.joinToString(", "))
+        append(')')
+        if (metaTag.isNotEmpty()) {
+            append(" [")
+            append(metaTag)
+            append(']')
+        }
+    }
+}
+
+/**
+ * 将 JSON Schema 渲染为面向 Python / JS 调用的高信息密度紧凑视图，比原始 JSON Schema 省 60%~75% token。
+ */
+internal fun formatCompactSchema(schema: InputSchema?): CompactSchemaView {
+    val objSchema = schema as? InputSchema.Obj ?: return CompactSchemaView(signature = "()", paramNotes = emptyMap())
+    val properties = objSchema.properties
+    if (properties.isEmpty()) return CompactSchemaView(signature = "()", paramNotes = emptyMap())
+
+    val requiredSet = objSchema.required.orEmpty().filterTo(LinkedHashSet()) { it in properties }
+    val orderedKeys = requiredSet.sorted() + properties.keys.filter { it !in requiredSet }.sorted()
+
+    val sigParts = mutableListOf<String>()
+    val notes = LinkedHashMap<String, String>()
+
+    for (key in orderedKeys) {
+        val prop = properties[key] as? JsonObject
+        val isReq = key in requiredSet
+        val typeStr = formatCompactType(prop, depth = 0)
+        val defaultPart = prop?.get("default")
+            ?.takeIf { it.toString() != "null" }
+            ?.toString()
+            ?.takeIf { it.length <= 24 }
+            ?.let { " = $it" }
+            .orEmpty()
+        sigParts += "$key${if (isReq) "" else "?"}: $typeStr$defaultPart"
+
+        val note = buildCompactParamNote(prop)
+        if (!note.isNullOrBlank()) {
+            notes[key] = note
+        }
+    }
+
+    return CompactSchemaView(
+        signature = "(${sigParts.joinToString(", ")})",
+        paramNotes = notes,
+    )
+}
+
+private fun formatCompactType(prop: JsonObject?, depth: Int): String {
+    if (prop == null) return "any"
+    val enumValues = prop["enum"] as? JsonArray
+    if (enumValues != null && enumValues.isNotEmpty() && enumValues.size <= 4) {
+        val inlineEnum = enumValues.joinToString("|") { it.toString() }
+        if (inlineEnum.length <= 48) return inlineEnum
+    }
+
+    val rawType = when (val t = prop["type"]) {
+        is JsonPrimitive -> t.contentOrNull
+        is JsonArray -> {
+            val names = t.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+            if (names.size > 1) return names.joinToString("|") { shortenTypeName(it) }
+            names.firstOrNull()
+        }
+        else -> null
+    }
+
+    if (rawType == null) {
+        if ("const" in prop) {
+            val constVal = prop["const"]!!
+            val literal = constVal.toString()
+            if (literal.length <= 48) return literal
+        }
+        val union = (prop["anyOf"] as? JsonArray) ?: (prop["oneOf"] as? JsonArray)
+        if (union != null && union.isNotEmpty()) {
+            return union.mapNotNull { branch ->
+                (branch as? JsonObject)?.let { formatCompactType(it, depth + 1) }
+            }.distinct().joinToString("|").ifEmpty { "any" }
+        }
+        val allOf = prop["allOf"] as? JsonArray
+        if (allOf != null && allOf.isNotEmpty()) {
+            return allOf.mapNotNull { branch ->
+                (branch as? JsonObject)?.let { formatCompactType(it, depth + 1) }?.takeUnless { it == "any" }
+            }.distinct().firstOrNull() ?: "any"
+        }
+        return "any"
+    }
+
+    return when (rawType) {
+        "integer" -> "int"
+        "boolean" -> "bool"
+        "array" -> {
+            val itemObj = prop["items"] as? JsonObject
+            if (itemObj != null && depth < 2) {
+                "array<${formatCompactType(itemObj, depth + 1)}>"
+            } else {
+                "array"
+            }
+        }
+        "object" -> {
+            val nestedProps = prop["properties"] as? JsonObject
+            if (nestedProps != null && nestedProps.isNotEmpty() && depth < 1) {
+                val nestedReq = (prop["required"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                    ?.toSet()
+                    .orEmpty()
+                val keys = nestedReq.filter { it in nestedProps }.sorted() +
+                    nestedProps.keys.filter { it !in nestedReq }.sorted()
+                val shown = keys.take(4).map { k ->
+                    "$k${if (k in nestedReq) "" else "?"}: ${formatCompactType(nestedProps[k] as? JsonObject, depth + 1)}"
+                }
+                val suffix = if (keys.size > 4) ", +${keys.size - 4}" else ""
+                "{${shown.joinToString(", ")}$suffix}"
+            } else {
+                "object"
+            }
+        }
+        else -> shortenTypeName(rawType)
+    }
+}
+
+private fun shortenTypeName(name: String): String = when (name) {
+    "integer" -> "int"
+    "boolean" -> "bool"
+    else -> name
+}
+
+private fun buildCompactParamNote(prop: JsonObject?): String? {
+    if (prop == null) return null
+    val pieces = mutableListOf<String>()
+    val desc = (prop["description"] as? JsonPrimitive)?.contentOrNull?.trim()?.replace(Regex("\\s+"), " ")
+    if (!desc.isNullOrBlank()) {
+        pieces += desc
+    }
+    val enumValues = prop["enum"] as? JsonArray
+    if (enumValues != null && enumValues.size > 4) {
+        pieces += "enum: [${enumValues.take(8).joinToString(", ")}${if (enumValues.size > 8) ", ..." else ""}]"
+    }
+    if (pieces.isEmpty()) return null
+    val combined = pieces.joinToString("; ")
+    return if (combined.length > COMPACT_PARAM_NOTE_MAX_CHARS) {
+        combined.take(COMPACT_PARAM_NOTE_MAX_CHARS - 1).trimEnd() + "…"
+    } else {
+        combined
     }
 }
 
@@ -968,6 +1718,8 @@ internal fun searchCatalog(
     readOnly: Boolean = false,
     cleanedCatalog: CleanedCatalogDescription = extractServerSharedBoilerplate(catalog),
     liveMetadata: Map<String, McpToolLocalMetadata> = emptyMap(),
+    includeDependencies: Boolean = false,
+    extraSynonyms: Map<String, List<String>> = emptyMap(),
 ): SearchCatalogResult = searchCatalog(
     indexedCatalog = IndexedCatalog(catalog, cleanedCatalog),
     query = query,
@@ -976,6 +1728,8 @@ internal fun searchCatalog(
     servers = servers,
     readOnly = readOnly,
     liveMetadata = liveMetadata,
+    includeDependencies = includeDependencies,
+    extraSynonyms = extraSynonyms,
 )
 
 internal fun searchCatalog(
@@ -986,6 +1740,8 @@ internal fun searchCatalog(
     servers: List<String> = emptyList(),
     readOnly: Boolean = false,
     liveMetadata: Map<String, McpToolLocalMetadata> = emptyMap(),
+    includeDependencies: Boolean = false,
+    extraSynonyms: Map<String, List<String>> = emptyMap(),
 ): SearchCatalogResult {
     val serverFilter = servers.mapTo(HashSet()) { it.lowercase(Locale.ROOT) }
     val filteredIndexed = indexedCatalog.indexedEntries.filter { indexed ->
@@ -1040,8 +1796,9 @@ internal fun searchCatalog(
     // 2. 关键词检索（使用预计算索引先完整打分统计 totalMatched，再按 limit 截断）
     if (query.isNotBlank()) {
         val rawLower = query.lowercase(Locale.ROOT)
+        val rawNormalized = normalizeIdentifier(query)
         val tokens = tokenize(query)
-        val expandedTokens = expandCrossLingualTokens(rawLower, tokens)
+        val expandedTokens = expandCrossLingualTokens(rawLower, tokens, extraSynonyms)
         val cjkBigrams = extractCjkBigrams(rawLower)
 
         val scored = filteredIndexed
@@ -1051,6 +1808,7 @@ internal fun searchCatalog(
                 val score = scoreEntry(
                     indexed = indexed,
                     rawQuery = rawLower,
+                    rawNormalized = rawNormalized,
                     tokens = tokens,
                     expandedTokens = expandedTokens,
                     cjkBigrams = cjkBigrams,
@@ -1072,25 +1830,74 @@ internal fun searchCatalog(
     }
 
     val totalMatched = allMatched.size
-    val limitedEntries = allMatched.values.take(limit)
+    val primaryLimited = allMatched.values.take(limit)
+
+    // 4. 依赖链 BFS 展开（最大深度 2，防环路；依赖工具不受 read_only=true 静默丢弃，保留真实权限标记）
+    val dependencyOf = LinkedHashMap<String, MutableList<String>>()
+    val expandedEntries = mutableListOf<CatalogToolEntry>()
+    if (includeDependencies && primaryLimited.isNotEmpty()) {
+        val primaryNames = primaryLimited.mapTo(HashSet()) { it.tool.name }
+        val visited = HashSet<String>(primaryNames)
+        val queue = ArrayDeque<Pair<CatalogToolEntry, Int>>()
+        primaryLimited.forEach { queue.addLast(it to 0) }
+
+        while (queue.isNotEmpty()) {
+            val (current, depth) = queue.removeFirst()
+            if (depth >= MAX_DEPENDENCY_BFS_DEPTH) continue
+            val localMeta = liveMetadata[current.tool.name] ?: current.initialMetadata
+            val deps = buildMergedDependencies(current, localMeta)
+            for (depRef in deps) {
+                val resolvedDep = resolveDependencyEntry(depRef, current.server, indexedCatalog) ?: continue
+                if (resolvedDep.tool.name in primaryNames) continue
+                dependencyOf.getOrPut(resolvedDep.tool.name) { mutableListOf() }.let { parents ->
+                    if (current.tool.name !in parents) parents += current.tool.name
+                }
+                if (visited.add(resolvedDep.tool.name)) {
+                    expandedEntries += resolvedDep
+                    queue.addLast(resolvedDep to depth + 1)
+                }
+            }
+        }
+    }
+
+    val finalEntries = primaryLimited + expandedEntries
     val relevantInstructions = LinkedHashMap<String, String>()
-    limitedEntries.forEach { entry ->
+    finalEntries.forEach { entry ->
         val server = entry.server ?: return@forEach
         val instruction = indexedCatalog.cleanedCatalog.serverInstructions[server] ?: return@forEach
         relevantInstructions.putIfAbsent(server, instruction)
     }
 
     return SearchCatalogResult(
-        entries = limitedEntries,
+        entries = finalEntries,
         totalMatched = totalMatched,
         serverInstructions = relevantInstructions,
         unmatchedNames = unmatchedNames,
+        dependencyOf = dependencyOf.mapValues { it.value.toList() },
     )
+}
+
+private fun resolveDependencyEntry(
+    depRef: String,
+    preferredServer: String?,
+    indexedCatalog: IndexedCatalog,
+): CatalogToolEntry? {
+    val trimmed = depRef.trim()
+    if (trimmed.isEmpty()) return null
+    if (!preferredServer.isNullOrBlank()) {
+        indexedCatalog.byName["mcp__${preferredServer}__$trimmed"]?.let { return it }
+        indexedCatalog.catalog.firstOrNull {
+            it.server.equals(preferredServer, ignoreCase = true) &&
+                it.shortName.equals(trimmed, ignoreCase = true)
+        }?.let { return it }
+    }
+    return resolveEntryWithCaseInsensitive(trimmed, indexedCatalog.byName, indexedCatalog.catalog)
 }
 
 private fun scoreEntry(
     indexed: IndexedCatalog.IndexedEntry,
     rawQuery: String,
+    rawNormalized: String,
     tokens: List<String>,
     expandedTokens: List<String>,
     cjkBigrams: List<String>,
@@ -1111,6 +1918,7 @@ private fun scoreEntry(
 
     var score = 0
     if (fullName == rawQuery || shortName == rawQuery) score += 100
+    if (rawNormalized.length >= 3 && indexed.shortNameNormalized == rawNormalized) score += 80
     if (fullName.contains(rawQuery)) score += 40
     if (server.isNotEmpty() && server == rawQuery) score += 35
 
@@ -1163,6 +1971,26 @@ private fun scoreEntry(
             score += 5
             tokenHit = true
         }
+        // 受控拼写容错（仅对 >= 4 字符的拉丁词元做短名/标签编辑距离匹配）
+        if (!tokenHit && token.length >= 4 && token.none(::isCjkChar)) {
+            val maxDist = if (token.length >= 7) 2 else 1
+            val fuzzyShortHit = indexed.shortNameWords.any { word ->
+                word.length >= 4 && kotlin.math.abs(word.length - token.length) <= maxDist &&
+                    levenshteinDistance(token, word) <= maxDist
+            }
+            val fuzzyTagHit = !fuzzyShortHit && mergedTags.any { tag ->
+                tag.length >= 4 && tag.none(::isCjkChar) &&
+                    kotlin.math.abs(tag.length - token.length) <= maxDist &&
+                    levenshteinDistance(token, tag) <= maxDist
+            }
+            if (fuzzyShortHit) {
+                score += 10
+                tokenHit = true
+            } else if (fuzzyTagHit) {
+                score += 8
+                tokenHit = true
+            }
+        }
         if (tokenHit) matchedTokens++
     }
 
@@ -1201,7 +2029,7 @@ private fun scoreEntry(
                 score += 8
                 hit = true
             }
-            if (description.contains(syn) || paramText.contains(syn)) {
+            if (description.contains(syn) || paramText.contains(syn) || mergedTags.any { it.contains(syn) }) {
                 score += 4
                 hit = true
             }
@@ -1226,7 +2054,6 @@ private fun matchesTagPartial(tag: String, token: String): Boolean {
     val tokenHasCjk = token.any(::isCjkChar)
     val tagHasCjk = tag.any(::isCjkChar)
 
-    // 正向包含：tag 包含 token
     if (tokenHasCjk) {
         if (token.length >= 2 && tag.contains(token)) return true
     } else if (token.length >= 3 && tag.contains(token)) {
@@ -1235,7 +2062,6 @@ private fun matchesTagPartial(tag: String, token: String): Boolean {
         return true
     }
 
-    // 反向包含：无空格查询包含短标签（如 "提取报销单内容" 包含标签 "报销单"）
     if (tagHasCjk) {
         if (tag.length >= 2 && token.contains(tag)) return true
     } else if (tag.length >= 3 && token.contains(tag)) {
@@ -1244,17 +2070,36 @@ private fun matchesTagPartial(tag: String, token: String): Boolean {
     return false
 }
 
-private fun expandCrossLingualTokens(rawQueryLower: String, baseTokens: List<String>): List<String> {
+private fun expandCrossLingualTokens(
+    rawQueryLower: String,
+    baseTokens: List<String>,
+    extraSynonyms: Map<String, List<String>>,
+): List<String> {
     val existing = baseTokens.toHashSet()
     val expanded = LinkedHashSet<String>()
-    for ((cjkTerm, englishSynonyms) in CJK_CROSS_LINGUAL_SYNONYMS) {
-        if (cjkTerm in rawQueryLower) {
-            englishSynonyms.forEach { syn ->
-                if (syn !in existing) expanded += syn
+    fun applyMapping(term: String, synonyms: List<String>) {
+        val termLower = term.lowercase(Locale.ROOT)
+        if (termLower.isNotEmpty() && termLower in rawQueryLower) {
+            synonyms.forEach { rawSyn ->
+                val syn = rawSyn.trim().lowercase(Locale.ROOT)
+                if (syn.isNotEmpty() && syn !in existing) expanded += syn
             }
         }
     }
+    for ((cjkTerm, englishSynonyms) in CJK_CROSS_LINGUAL_SYNONYMS) {
+        applyMapping(cjkTerm, englishSynonyms)
+    }
+    extraSynonyms.forEach { (term, syns) ->
+        applyMapping(term, syns)
+    }
     return expanded.toList()
+}
+
+private fun extractAutoAliasTags(query: String): List<String> {
+    val parts = query.split(Regex("[\\s,./:;_\\-，。、；：！？()（）\\[\\]【】]+"))
+        .map { it.trim() }
+        .filter { it.length >= 2 && !it.all(Char::isDigit) }
+    return sanitizeTags(parts).take(4)
 }
 
 private fun extractCjkBigrams(text: String): List<String> {
@@ -1291,7 +2136,7 @@ private fun extractParameterSearchText(schema: InputSchema?): String {
         obj.properties.forEach { (key, value) ->
             append(key)
             append(' ')
-            val desc = (value as? JsonObject)?.get("description")?.jsonPrimitive?.contentOrNull
+            val desc = ((value as? JsonObject)?.get("description") as? JsonPrimitive)?.contentOrNull
             if (!desc.isNullOrBlank()) {
                 append(desc.take(120))
                 append(' ')
@@ -1403,7 +2248,7 @@ private fun sanitizeDependencies(rawDeps: List<String>): List<String> {
     return out
 }
 
-private fun resolveEntry(
+internal fun resolveEntry(
     rawName: String,
     byName: Map<String, CatalogToolEntry>,
     catalog: List<CatalogToolEntry>,
@@ -1442,7 +2287,7 @@ private fun resolveEntry(
     return null
 }
 
-private fun resolveEntryWithCaseInsensitive(
+internal fun resolveEntryWithCaseInsensitive(
     rawName: String,
     byName: Map<String, CatalogToolEntry>,
     catalog: List<CatalogToolEntry>,
@@ -1454,11 +2299,12 @@ private fun resolveEntryWithCaseInsensitive(
     }
 }
 
-private fun coerceArgumentsObject(element: JsonElement): JsonObject = when (element) {
+internal fun coerceArgumentsObject(element: JsonElement): JsonObject = when (element) {
     is JsonObject -> element
+    is JsonNull -> JsonObject(emptyMap())
     is JsonPrimitive -> {
         val content = element.contentOrNull?.trim().orEmpty()
-        if (content.isEmpty()) {
+        if (content.isEmpty() || content.equals("null", ignoreCase = true)) {
             JsonObject(emptyMap())
         } else {
             runCatching { JsonInstant.parseToJsonElement(content) as? JsonObject }.getOrNull()
@@ -1468,9 +2314,44 @@ private fun coerceArgumentsObject(element: JsonElement): JsonObject = when (elem
     else -> error("arguments must be a JSON object")
 }
 
+private fun coerceCallsArray(element: JsonElement): JsonArray? = when (element) {
+    is JsonArray -> element
+    is JsonPrimitive -> {
+        val content = element.contentOrNull?.trim().orEmpty()
+        if (content.startsWith("[") && content.endsWith("]")) {
+            runCatching { JsonInstant.parseToJsonElement(content) as? JsonArray }.getOrNull()
+        } else {
+            null
+        }
+    }
+    else -> null
+}
+
+private fun tryParseJsonObjectOrArray(raw: String): JsonElement? {
+    val trimmed = raw.trim()
+    if (!(trimmed.startsWith("{") && trimmed.endsWith("}")) &&
+        !(trimmed.startsWith("[") && trimmed.endsWith("]"))
+    ) {
+        return null
+    }
+    val parsed = runCatching { JsonInstant.parseToJsonElement(trimmed) }.getOrNull()
+    return if (parsed is JsonObject || parsed is JsonArray) parsed else null
+}
+
 private fun parseStringList(element: JsonElement?): List<String> = when (element) {
     is JsonArray -> element.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
-    is JsonPrimitive -> element.contentOrNull?.trim()?.takeIf(String::isNotEmpty)?.let(::listOf).orEmpty()
+    is JsonPrimitive -> {
+        val trimmed = element.contentOrNull?.trim().orEmpty()
+        when {
+            trimmed.isEmpty() -> emptyList()
+            trimmed.startsWith("[") && trimmed.endsWith("]") -> {
+                val parsed = runCatching { JsonInstant.parseToJsonElement(trimmed) as? JsonArray }.getOrNull()
+                parsed?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+                    ?: listOf(trimmed)
+            }
+            else -> listOf(trimmed)
+        }
+    }
     else -> emptyList()
 }
 
@@ -1478,11 +2359,14 @@ private fun CatalogToolEntry.toResultJson(
     detail: SearchDetailMode,
     indexed: IndexedCatalog.IndexedEntry?,
     localMetadata: McpToolLocalMetadata?,
+    includedAsDependencyOf: List<String> = emptyList(),
 ): JsonObject = buildJsonObject {
     val cleanedDescription = indexed?.cleanedDescription ?: tool.description
     val requiresApproval = indexed?.requiresApproval
         ?: runCatching { tool.needsApproval(JsonObject(emptyMap())) }.getOrDefault(false)
     val accessKind = indexed?.accessKind ?: classifyToolAccess(this@toResultJson, requiresApproval)
+    val schema = tool.parameters()
+    val compactSchema = indexed?.compactSchema ?: formatCompactSchema(schema)
 
     put("name", tool.name)
     server?.let { put("server", it) }
@@ -1490,6 +2374,11 @@ private fun CatalogToolEntry.toResultJson(
     put("deferred", deferred)
 
     if (requiresApproval) put("requiresApproval", true)
+    if (includedAsDependencyOf.isNotEmpty()) {
+        put("includedAsDependencyOf", buildJsonArray {
+            includedAsDependencyOf.forEach { add(JsonPrimitive(it)) }
+        })
+    }
 
     when (accessKind) {
         ToolAccessKind.READ_ONLY -> put("readOnly", true)
@@ -1518,32 +2407,45 @@ private fun CatalogToolEntry.toResultJson(
 
     localMetadata?.note?.takeIf { it.isNotBlank() }?.let { put("note", it) }
 
-    val schema = tool.parameters()
-    if (detail == SearchDetailMode.SUMMARY) {
-        val required = (schema as? InputSchema.Obj)?.required.orEmpty()
-        if (required.isNotEmpty()) {
-            put("requiredParams", buildJsonArray { required.forEach { add(JsonPrimitive(it)) } })
+    when (detail) {
+        SearchDetailMode.SUMMARY -> {
+            put("signature", compactSchema.signature)
+            val required = (schema as? InputSchema.Obj)?.required.orEmpty()
+            if (required.isNotEmpty()) {
+                put("requiredParams", buildJsonArray { required.forEach { add(JsonPrimitive(it)) } })
+            }
         }
-    } else {
-        if (cleanedDescription.isNotBlank()) put("description", cleanedDescription)
-        when (schema) {
-            is InputSchema.Obj -> put(
-                "parameters",
-                buildJsonObject {
-                    put("type", "object")
-                    put("properties", schema.properties)
-                    if (!schema.required.isNullOrEmpty()) {
-                        put("required", buildJsonArray { schema.required!!.forEach { add(JsonPrimitive(it)) } })
+        SearchDetailMode.COMPACT -> {
+            if (cleanedDescription.isNotBlank()) put("description", cleanedDescription)
+            put("signature", compactSchema.signature)
+            if (compactSchema.paramNotes.isNotEmpty()) {
+                put("paramNotes", buildJsonObject {
+                    compactSchema.paramNotes.forEach { (k, v) -> put(k, v) }
+                })
+            }
+        }
+        SearchDetailMode.FULL -> {
+            if (cleanedDescription.isNotBlank()) put("description", cleanedDescription)
+            put("signature", compactSchema.signature)
+            when (schema) {
+                is InputSchema.Obj -> put(
+                    "parameters",
+                    buildJsonObject {
+                        put("type", "object")
+                        put("properties", schema.properties)
+                        if (!schema.required.isNullOrEmpty()) {
+                            put("required", buildJsonArray { schema.required!!.forEach { add(JsonPrimitive(it)) } })
+                        }
                     }
-                }
-            )
-            null -> put(
-                "parameters",
-                buildJsonObject {
-                    put("type", "object")
-                    put("properties", JsonObject(emptyMap()))
-                }
-            )
+                )
+                null -> put(
+                    "parameters",
+                    buildJsonObject {
+                        put("type", "object")
+                        put("properties", JsonObject(emptyMap()))
+                    }
+                )
+            }
         }
     }
 }
