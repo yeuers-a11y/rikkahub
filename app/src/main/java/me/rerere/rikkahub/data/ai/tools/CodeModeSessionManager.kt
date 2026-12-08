@@ -137,16 +137,31 @@ class CodeModeSessionManager(
     internal fun evictIdleWorkers(nowMs: Long = clockMs()): Int {
         var evicted = 0
         for ((key, worker) in workers.entries.toList()) {
-            val mutex = keyLocks[key]
-            if (mutex != null && mutex.isLocked) continue
-            if (nowMs - worker.lastUsedAtMs >= idleTimeoutMs) {
-                if (workers.remove(key, worker)) {
+            if (nowMs - worker.lastUsedAtMs < idleTimeoutMs) continue
+            // 先拿到这个会话键的锁再关：只看 isLocked 再关，中间对方可能刚开始执行，会把正在跑的 Worker 关掉
+            val closed = withKeyLockIfIdle(key) {
+                // 拿锁期间可能刚被用过或已被替换，重新确认
+                if (nowMs - worker.lastUsedAtMs >= idleTimeoutMs && workers.remove(key, worker)) {
                     worker.forceClose()
-                    evicted++
+                    true
+                } else {
+                    false
                 }
             }
+            if (closed == true) evicted++
         }
         return evicted
+    }
+
+    /** 这个会话键没有执行在进行时，持锁运行 [block]；正在执行时返回 null */
+    private inline fun <T> withKeyLockIfIdle(key: CodeModeSessionKey, block: () -> T): T? {
+        val mutex = keyLocks.computeIfAbsent(key) { Mutex() }
+        if (!mutex.tryLock()) return null
+        return try {
+            block()
+        } finally {
+            mutex.unlock()
+        }
     }
 
     internal fun activeWorkerCount(): Int = workers.size
@@ -167,10 +182,16 @@ class CodeModeSessionManager(
         var evicted = 0
         for ((otherKey, worker) in sameWorkspace) {
             if (excess <= 0) break
-            if (keyLocks[otherKey]?.isLocked == true) continue
-            if (workers.remove(otherKey, worker)) {
-                worker.forceClose()
-                pendingResetReasons[otherKey] = "worker_evicted"
+            val closed = withKeyLockIfIdle(otherKey) {
+                if (workers.remove(otherKey, worker)) {
+                    worker.forceClose()
+                    pendingResetReasons[otherKey] = "worker_evicted"
+                    true
+                } else {
+                    false
+                }
+            }
+            if (closed == true) {
                 excess--
                 evicted++
             }
@@ -187,6 +208,9 @@ class CodeModeSessionManager(
                 pendingResetReasons.remove(key)
             }
         }
+        // 会话已删除，不会再有执行排队等这些锁，可以一起清掉
+        keyLocks.keys.removeIf { it.conversationId == conversationId }
+        pendingResetReasons.keys.removeIf { it.conversationId == conversationId }
         CodeModeApprovalCoordinator.global.cancelConversation(conversationId)
         CodeModeLiveStateRegistry.clear(conversationId)
         CodeModeStagedActionExecutor.releaseConversation(conversationId)
@@ -201,6 +225,7 @@ class CodeModeSessionManager(
                 pendingResetReasons.remove(key)
             }
         }
+        keyLocks.keys.removeIf { it.workspaceId == workspaceId }
     }
 
     fun closeAll() {
@@ -212,6 +237,7 @@ class CodeModeSessionManager(
             }
         }
         pendingResetReasons.clear()
+        keyLocks.clear()
     }
 
     internal suspend fun execute(

@@ -4,6 +4,7 @@ import android.content.Context
 import kotlinx.coroutines.flow.MutableStateFlow
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkahub.data.ai.PromptFreezer
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
 
@@ -14,6 +15,8 @@ class TransformerContext(
     val settings: Settings,
     val processingStatus: MutableStateFlow<String?> = MutableStateFlow(null),
     val workspaceCwd: String? = null,
+    /** 冻结会自己变化的提示词片段（电量、日期、AGENTS.md 等），保持请求前缀稳定 */
+    val promptFreezer: PromptFreezer = PromptFreezer.None,
 )
 
 interface MessageTransformer {
@@ -66,6 +69,7 @@ suspend fun List<UIMessage>.transforms(
     settings: Settings,
     processingStatus: MutableStateFlow<String?> = MutableStateFlow(null),
     workspaceCwd: String? = null,
+    promptFreezer: PromptFreezer = PromptFreezer.None,
 ): List<UIMessage> {
     val ctx = TransformerContext(
         context = context,
@@ -74,6 +78,7 @@ suspend fun List<UIMessage>.transforms(
         settings = settings,
         processingStatus = processingStatus,
         workspaceCwd = workspaceCwd,
+        promptFreezer = promptFreezer,
     )
     return transformers.fold(this) { acc, transformer ->
         transformer.transform(ctx, acc)

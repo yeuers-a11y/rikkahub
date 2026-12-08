@@ -8,6 +8,7 @@ import me.rerere.ai.core.toErrorMessageParts
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.PromptFreezer
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.mcp.McpTool
 import me.rerere.rikkahub.data.ai.mcp.McpToolLocalMetadata
@@ -60,6 +61,7 @@ class ChatToolFactory(
         model: Model,
         conversationId: Uuid,
         workspaceCwd: String? = null,
+        promptFreezer: PromptFreezer = PromptFreezer.None,
     ): List<Tool> {
         val readyWorkspace = resolveReadyWorkspace(assistant.workspaceId?.toString())
         val workspaceTools = if (readyWorkspace != null) {
@@ -106,23 +108,43 @@ class ChatToolFactory(
         }
 
         val uniqueMcpTools = disambiguateMcpServerNames(mcpTools)
-        val shouldBuildCodeMode = settings.toolHarnessConfig.codeMode &&
+        val harness = settings.toolHarnessConfig
+        val shouldBuildCodeMode = harness.codeMode &&
             readyWorkspace != null &&
             workspaceTools.isNotEmpty()
+        // 运行时探测结果写在代码模式提示词和 code_execute 参数说明里：缓存还热时沿用，
+        // 装包或探测抖动不会让工具定义和系统提示词中途变化
         val runtimeCapabilities = if (shouldBuildCodeMode) {
-            workspaceRepository.probeRuntimeCapabilities(readyWorkspace.entity.id)
+            promptFreezer.freeze("runtime_capabilities:${readyWorkspace.entity.id}") {
+                workspaceRepository.probeRuntimeCapabilities(readyWorkspace.entity.id)
+            }
         } else {
             null
+        }
+        // 工具数在阈值附近（例如调整工具白名单）时不让整个会话在直出和按需加载之间来回切换；
+        // 开关、阈值或助手启用的 MCP 服务器变了（工具定义本来就要变）才立即重新判断
+        val mcpServerKey = assistant.mcpServers.map { it.toString() }.sorted().joinToString(",")
+        val onDemandKey = "on_demand_mcp:${harness.onDemandTools}:${harness.onDemandThreshold}:$mcpServerKey"
+        val deferMcp = promptFreezer.freeze(onDemandKey) {
+            shouldUseOnDemandMcp(harness.onDemandTools, harness.onDemandThreshold, uniqueMcpTools.size)
+        }
+        // L0 目录里展示的本地标注依赖：annotate_tool 写入后缓存还热时不改目录，避免改写系统提示词
+        val promptLocalDependencies = promptFreezer.freeze("catalog_local_dependencies") {
+            uniqueMcpTools.associate { (_, serverName, tool) ->
+                "mcp__${serverName}__${tool.name}" to tool.localMetadata?.dependencies.orEmpty()
+            }
         }
         val tools = assembleChatTools(
             baseTools = baseTools,
             mcpTools = uniqueMcpTools,
-            harness = settings.toolHarnessConfig,
+            harness = harness,
+            deferMcpOverride = deferMcp,
+            promptLocalDependencies = promptLocalDependencies,
             callMcpTool = { serverId, toolName, args -> mcpManager.callTool(serverId, toolName, args) },
             onUpdateToolMetadata = { serverId, toolName, metadata ->
                 mcpManager.updateToolMetadata(serverId, toolName, metadata)
             },
-            codeModeBuilder = if (readyWorkspace != null && workspaceTools.isNotEmpty()) {
+            codeModeBuilder = if (shouldBuildCodeMode) {
                 { callableTools, catalogState ->
                     CodeModeStagedActionExecutor.registerTools(conversationId, callableTools)
                     val approvalOverrides = readyWorkspace.entity.toolApprovalOverrides()
@@ -147,8 +169,7 @@ class ChatToolFactory(
             },
         )
 
-        val codeModeActive =
-            settings.toolHarnessConfig.codeMode && readyWorkspace != null && workspaceTools.isNotEmpty()
+        val codeModeActive = shouldBuildCodeMode
         val outputTruncationMode = when {
             readyWorkspace != null && workspaceTools.isNotEmpty() && readyWorkspace.entity.capabilities().rootfs ->
                 OutputTruncationMode.LocalRootfs(codeModeEnabled = codeModeActive)
@@ -338,8 +359,10 @@ internal fun assembleChatTools(
             metadata: McpToolLocalMetadata?
         ) -> Boolean
     )? = null,
+    deferMcpOverride: Boolean? = null,
+    promptLocalDependencies: Map<String, List<String>>? = null,
 ): List<Tool> {
-    val shouldDeferMcp = shouldUseOnDemandMcp(
+    val shouldDeferMcp = deferMcpOverride ?: shouldUseOnDemandMcp(
         enabled = harness.onDemandTools,
         threshold = harness.onDemandThreshold,
         mcpToolCount = mcpTools.size,
@@ -370,6 +393,9 @@ internal fun assembleChatTools(
             deferred = shouldDeferMcp,
             annotations = tool.annotations,
             initialMetadata = tool.localMetadata,
+            promptDependencies = promptLocalDependencies?.let { frozen ->
+                mergeDependencyLists(frozen[fullToolName].orEmpty(), tool.annotations?.dependencies.orEmpty())
+            },
         )
         val isPinned = shouldDeferMcp && matchesPinnedToolPattern(rawEntry, harness.pinnedTools)
         if (isPinned) rawEntry.copy(deferred = false) else rawEntry

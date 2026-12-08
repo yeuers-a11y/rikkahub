@@ -19,6 +19,7 @@ import me.rerere.ai.agent.withRetry
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.Tool
+import me.rerere.ai.provider.ClaudePromptCacheTtl
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
@@ -77,6 +78,8 @@ class ChatTurnContext(
     val workspaceCwd: String?,
     val memories: List<MemoryFile>,
     val tools: List<Tool>,
+    /** 冻结系统提示词里会自己变化的片段，见 [ConversationPromptSnapshots] */
+    val promptFreezer: PromptFreezer = PromptFreezer.None,
 )
 
 /** 把会话变成发给模型的请求：系统提示词、上下文裁剪、输入输出转换都在这里 */
@@ -105,6 +108,25 @@ class ChatRequestFactory(
         RegexOutputTransformer,
     )
 
+    private val promptSnapshots = ConversationPromptSnapshots()
+
+    /** 会话删除后丢掉它冻结的提示词片段 */
+    fun releaseConversation(conversationId: Uuid) = promptSnapshots.release(conversationId)
+
+    /**
+     * 这一轮的 [PromptFreezer]：值在提示词缓存还热（距上次使用不超过缓存时长）时保持不变，
+     * 压缩换了检查点时重新计算。
+     */
+    private fun promptFreezerOf(conversation: Conversation, provider: ProviderSetting): PromptFreezer {
+        val epoch = conversation.currentMessages.lastOrNull { it.isContextCheckpoint }?.id?.toString() ?: "root"
+        val ttlMillis = if ((provider as? ProviderSetting.Claude)?.promptCacheTtl == ClaudePromptCacheTtl.ONE_HOUR) {
+            60 * 60 * 1000L
+        } else {
+            5 * 60 * 1000L
+        }
+        return promptSnapshots.freezer(conversation.id, epoch, ttlMillis)
+    }
+
     /** 解析本轮的助手、模型、记忆和工具；MCP 服务名不合法时抛出 InvalidMcpServerNamesException */
     suspend fun createContext(settings: Settings, conversation: Conversation): ChatTurnContext {
         // 模型、思考级别、搜索、工具等以会话上固定的配置为准
@@ -112,6 +134,7 @@ class ChatRequestFactory(
         val model = settings.getChatModelOf(conversation)
             ?: throw IllegalStateException("No chat model selected")
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
+        val promptFreezer = promptFreezerOf(conversation, provider)
         return ChatTurnContext(
             settings = settings,
             assistant = assistant,
@@ -120,14 +143,22 @@ class ChatRequestFactory(
             conversationId = conversation.id,
             conversationSystemPrompt = conversation.customSystemPrompt,
             workspaceCwd = conversation.workspaceCwd,
-            memories = if (assistant.enableMemory) memoryRepository.getFiles(assistant.memoryId) else emptyList(),
+            // 记忆在系统提示词里，每写一次就让整段缓存失效：缓存还热时沿用上次读到的，
+            // 模型自己这次会话里写的记忆在历史的工具调用里，不靠系统提示词告诉它
+            memories = if (assistant.enableMemory) {
+                promptFreezer.freeze("memory:${assistant.memoryId}") { memoryRepository.getFiles(assistant.memoryId) }
+            } else {
+                emptyList()
+            },
             tools = chatToolFactory.createTools(
                 settings = settings,
                 assistant = assistant,
                 model = model,
                 conversationId = conversation.id,
                 workspaceCwd = conversation.workspaceCwd,
+                promptFreezer = promptFreezer,
             ),
+            promptFreezer = promptFreezer,
         )
     }
 
@@ -281,6 +312,7 @@ class ChatRequestFactory(
             settings = turn.settings,
             processingStatus = processingStatus,
             workspaceCwd = turn.workspaceCwd,
+            promptFreezer = turn.promptFreezer,
         ).expandNotices()
         val params = TextGenerationParams(
             model = turn.model,

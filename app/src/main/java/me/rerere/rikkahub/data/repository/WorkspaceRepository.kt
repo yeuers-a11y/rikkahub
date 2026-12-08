@@ -69,8 +69,24 @@ class WorkspaceRepository(
     // 工作区运行时能力预探测缓存（python3 / node / 已装常见包），避免每次对话重复探测
     private val runtimeCapabilitiesCache = ConcurrentHashMap<String, WorkspaceRuntimeCapabilities>()
 
+    // 最近一次探测成功的结果：重新探测失败（超时、SSH 抖动）时沿用它，
+    // 否则代码模式提示词和 code_execute 的参数说明会在有无探测结果之间来回变，每变一次整段提示词缓存失效
+    private val lastKnownRuntimeCapabilities = ConcurrentHashMap<String, WorkspaceRuntimeCapabilities>()
+
+    // 探测失败的时间：短时间内不再重试，免得连不上时每一轮都白等一次探测超时
+    private val runtimeProbeFailedAt = ConcurrentHashMap<String, Long>()
+
+    /** 环境可能变了（例如刚装了包）：下次重新探测，探测失败时仍沿用上次的结果 */
     fun invalidateRuntimeCapabilities(workspaceId: String) {
         runtimeCapabilitiesCache.remove(workspaceId)
+        runtimeProbeFailedAt.remove(workspaceId)
+    }
+
+    /** 工作区被重建、重装或删除：上次的结果不再可信，全部丢掉 */
+    private fun forgetRuntimeCapabilities(workspaceId: String) {
+        runtimeCapabilitiesCache.remove(workspaceId)
+        lastKnownRuntimeCapabilities.remove(workspaceId)
+        runtimeProbeFailedAt.remove(workspaceId)
     }
 
     /**
@@ -83,24 +99,39 @@ class WorkspaceRepository(
     ): WorkspaceRuntimeCapabilities? {
         if (!forceRefresh) {
             runtimeCapabilitiesCache[workspaceId]?.let { return it }
+            val failedAt = runtimeProbeFailedAt[workspaceId]
+            if (failedAt != null && nowMillis() - failedAt < RUNTIME_PROBE_FAILURE_TTL_MS) {
+                return lastKnownRuntimeCapabilities[workspaceId]
+            }
         }
         val workspace = dao.getById(workspaceId) ?: return null
         if (workspace.shellStatus != WorkspaceShellStatus.READY.name) return null
         val workspaceLayout = layout(workspaceId) ?: return null
         val probeCmd = buildRuntimeProbeCommand(workspaceLayout.workspaceDir)
-        val result = runCatching {
+        val result = try {
             executeCommand(
                 id = workspaceId,
                 command = probeCmd,
                 cwd = "",
                 timeoutMillis = RUNTIME_PROBE_TIMEOUT_MS,
             )
-        }.getOrNull() ?: return null
-        if (result.timedOut) return null
-        val parsed = parseRuntimeCapabilitiesOutput(result.stdout) ?: return null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            null
+        }
+        val parsed = result?.takeUnless { it.timedOut }?.let { parseRuntimeCapabilitiesOutput(it.stdout) }
+        if (parsed == null) {
+            runtimeProbeFailedAt[workspaceId] = nowMillis()
+            return lastKnownRuntimeCapabilities[workspaceId]
+        }
+        runtimeProbeFailedAt.remove(workspaceId)
         runtimeCapabilitiesCache[workspaceId] = parsed
+        lastKnownRuntimeCapabilities[workspaceId] = parsed
         return parsed
     }
+
+    private fun nowMillis(): Long = System.nanoTime() / 1_000_000
 
     fun listFlow(): Flow<List<WorkspaceEntity>> = dao.listFlow()
 
@@ -187,7 +218,7 @@ class WorkspaceRepository(
             )
         }
         dao.upsert(workspace)
-        runtimeCapabilitiesCache.remove(workspace.id)
+        forgetRuntimeCapabilities(workspace.id)
         onWorkspaceReset(workspace.id)
         withContext(Dispatchers.IO) { sshPool.close(workspace.id) }
         return workspace
@@ -270,7 +301,7 @@ class WorkspaceRepository(
                 rootfsInstaller.install(workspace.root, url, onProgress)
             }
             updateShellState(workspace, WorkspaceShellStatus.READY.name)
-            runtimeCapabilitiesCache.remove(workspace.id)
+            forgetRuntimeCapabilities(workspace.id)
             onWorkspaceReset(workspace.id)
             return true
         } catch (e: CancellationException) {
@@ -480,7 +511,7 @@ class WorkspaceRepository(
     suspend fun delete(id: String): Boolean {
         val workspace = dao.getById(id) ?: return false
         dao.deleteById(id)
-        runtimeCapabilitiesCache.remove(id)
+        forgetRuntimeCapabilities(id)
         onWorkspaceReset(id)
         withContext(Dispatchers.IO) {
             sshPool.close(id)
@@ -687,6 +718,7 @@ class WorkspaceRepository(
         private const val TAG = "WorkspaceRepository"
         private const val MAX_PREVIEW_BYTES = 512L * 1024
         private const val RUNTIME_PROBE_TIMEOUT_MS = 5_000L
+        private const val RUNTIME_PROBE_FAILURE_TTL_MS = 30_000L
     }
 }
 

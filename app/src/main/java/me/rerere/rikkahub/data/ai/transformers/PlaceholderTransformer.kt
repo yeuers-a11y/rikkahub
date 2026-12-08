@@ -117,17 +117,26 @@ object DefaultPlaceholderProvider : PlaceholderProvider {
 object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
     private val defaultProvider = DefaultPlaceholderProvider
 
+    /** 不随配置、只随时间或设备状态变化的占位符 */
+    private val VOLATILE_PLACEHOLDERS = setOf("cur_date", "battery_level")
+
     override suspend fun transform(
         ctx: TransformerContext,
         messages: List<UIMessage>,
     ): List<UIMessage> {
         val settingsStore = get<SettingsStore>()
+        val placeholderCtx = PlaceholderCtx(
+            context = ctx.context,
+            settingsStore = settingsStore,
+            model = ctx.model,
+            assistant = ctx.assistant
+        )
         return messages.map {
             it.copy(
                 parts = it.parts.map { part ->
                     if (part is UIMessagePart.Text) {
                         part.copy(
-                            text = replacePlaceholders(text = part.text, ctx = ctx, settingsStore = settingsStore)
+                            text = replacePlaceholders(text = part.text, ctx = ctx, placeholderCtx = placeholderCtx)
                         )
                     } else {
                         part
@@ -137,21 +146,22 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         }
     }
 
-    private fun replacePlaceholders(
+    private suspend fun replacePlaceholders(
         text: String,
         ctx: TransformerContext,
-        settingsStore: SettingsStore
+        placeholderCtx: PlaceholderCtx,
     ): String {
+        if ('{' !in text) return text
         var result = text
-
-        val ctx = PlaceholderCtx(
-            context = ctx.context,
-            settingsStore = settingsStore,
-            model = ctx.model,
-            assistant = ctx.assistant
-        )
         defaultProvider.placeholders.forEach { (key, placeholderInfo) ->
-            val value = placeholderInfo.resolver(ctx)
+            // 只解析文本里真的用到的占位符；电量、日期这类值会自己变，冻结后才不会让包含它的系统提示词每次都不同。
+            // 模型名、昵称等由配置决定，配置改了就应立刻生效，不冻结
+            if (!result.contains("{$key}", ignoreCase = true)) return@forEach
+            val value = if (key in VOLATILE_PLACEHOLDERS) {
+                ctx.promptFreezer.freeze("placeholder:$key") { placeholderInfo.resolver(placeholderCtx) }
+            } else {
+                placeholderInfo.resolver(placeholderCtx)
+            }
             result = result
                 .replace(oldValue = "{{$key}}", newValue = value, ignoreCase = true)
                 .replace(oldValue = "{$key}", newValue = value, ignoreCase = true)

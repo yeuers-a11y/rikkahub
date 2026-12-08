@@ -195,6 +195,11 @@ internal data class CatalogToolEntry(
     val serverId: Uuid? = null,
     val annotations: McpToolAnnotations? = null,
     val initialMetadata: McpToolLocalMetadata? = null,
+    /**
+     * L0 目录签名里展示的依赖。为 null 时按 [initialMetadata] 与 [annotations] 现算；
+     * 聊天时传入按会话冻结的值，annotate_tool 写入新依赖不会在缓存还热时改写系统提示词。
+     */
+    val promptDependencies: List<String>? = null,
 )
 
 internal data class CleanedCatalogDescription(
@@ -1316,8 +1321,8 @@ internal fun buildCatalogCompactSignature(
         accessKind == ToolAccessKind.READ_ONLY -> "R"
         else -> ""
     }
-    // 严格仅使用静态 initialMetadata 与 annotations，确保 L0 Prompt Cache 确定性不变
-    val staticDeps = buildMergedDependencies(entry, entry.initialMetadata).take(2)
+    // 只用会话内冻结的依赖（或构建目录时的静态元数据），不读 liveMetadata，保证 L0 在一轮内字节级不变
+    val staticDeps = (entry.promptDependencies ?: buildMergedDependencies(entry, entry.initialMetadata)).take(2)
     val metaTag = buildString {
         if (accessTag.isNotEmpty()) append(accessTag)
         if (staticDeps.isNotEmpty()) {
@@ -1776,7 +1781,14 @@ internal fun searchCatalog(
                     indexedCatalog.byName,
                     indexedCatalog.catalog,
                 )
-                val reason = if (unfiltered == null) {
+                val ambiguous = if (unfiltered == null) {
+                    ambiguousToolCandidates(trimmed, indexedCatalog.catalog)
+                } else {
+                    emptyList()
+                }
+                val reason = if (ambiguous.isNotEmpty()) {
+                    "ambiguous: matches ${ambiguous.joinToString(", ")}; use the full tool name"
+                } else if (unfiltered == null) {
                     "not_found"
                 } else {
                     val idx = indexedCatalog.indexedByName.getValue(unfiltered.tool.name)
@@ -2168,10 +2180,16 @@ private fun buildMergedTags(
 private fun buildMergedDependencies(
     entry: CatalogToolEntry,
     localMetadata: McpToolLocalMetadata?,
-): List<String> {
+): List<String> = mergeDependencyLists(
+    localMetadata?.dependencies.orEmpty(),
+    entry.annotations?.dependencies.orEmpty(),
+)
+
+/** 合并本地标注与服务端声明的依赖：本地在前，忽略大小写去重 */
+internal fun mergeDependencyLists(local: List<String>, declared: List<String>): List<String> {
     val seen = HashSet<String>()
     val result = mutableListOf<String>()
-    for (dep in localMetadata?.dependencies.orEmpty() + entry.annotations?.dependencies.orEmpty()) {
+    for (dep in local + declared) {
         val clean = dep.trim()
         if (clean.isNotEmpty() && seen.add(clean.lowercase(Locale.ROOT))) {
             result += clean
@@ -2293,10 +2311,19 @@ internal fun resolveEntryWithCaseInsensitive(
     catalog: List<CatalogToolEntry>,
 ): CatalogToolEntry? {
     resolveEntry(rawName, byName, catalog)?.let { return it }
-    return catalog.firstOrNull {
-        it.tool.name.equals(rawName, ignoreCase = true) ||
-            it.shortName.equals(rawName, ignoreCase = true)
-    }
+    // 多个服务器有同名工具时不猜，交给调用方报 ambiguous，让模型用完整名称
+    val trimmed = rawName.trim()
+    return catalog.filter {
+        it.tool.name.equals(trimmed, ignoreCase = true) ||
+            it.shortName.equals(trimmed, ignoreCase = true)
+    }.singleOrNull()
+}
+
+/** 短名在多个服务器上重名时的全部候选完整名称；不重名时为空 */
+internal fun ambiguousToolCandidates(rawName: String, catalog: List<CatalogToolEntry>): List<String> {
+    val trimmed = rawName.trim()
+    val matches = catalog.filter { it.shortName.equals(trimmed, ignoreCase = true) }
+    return if (matches.size > 1) matches.map { it.tool.name }.sorted() else emptyList()
 }
 
 internal fun coerceArgumentsObject(element: JsonElement): JsonObject = when (element) {
@@ -2451,6 +2478,10 @@ private fun CatalogToolEntry.toResultJson(
 }
 
 private fun buildUnknownToolError(name: String, candidates: IndexedCatalog): String {
+    val ambiguous = ambiguousToolCandidates(name, candidates.catalog)
+    if (ambiguous.isNotEmpty()) {
+        return "Tool name '$name' is ambiguous: it matches ${ambiguous.joinToString(", ")}. Call it by its full name."
+    }
     val suggestions = searchCatalog(candidates, query = name, names = emptyList(), limit = 5)
         .entries
         .map { it.tool.name }

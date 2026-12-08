@@ -49,12 +49,17 @@ class WorkspaceReminderTransformer(
             }
             buildSshWorkspacePrompt(workspace, layout, environment.shell, environment.distro, ctx.workspaceCwd)
         } else {
+            // 每一步请求都会走到这里；AGENTS.md 和发行版在缓存还热时沿用上次读到的内容，
+            // 模型在这一轮里改了 AGENTS.md 也不会让系统提示词中途变化
+            val cwdKey = ctx.workspaceCwd.orEmpty()
             buildWorkspacePrompt(
                 workspace = workspace,
                 shell = workspaceRepository.shell(workspaceId),
-                distro = readDistroName(workspaceId),
+                distro = ctx.promptFreezer.freeze("workspace_distro:$workspaceId") { readDistroName(workspaceId) },
                 cwd = ctx.workspaceCwd,
-            ) + buildAgentsPrompt(workspaceId, ctx.workspaceCwd)
+            ) + ctx.promptFreezer.freeze("workspace_agents:$workspaceId:$cwdKey") {
+                buildAgentsPrompt(workspaceId, ctx.workspaceCwd)
+            }
         }
         return messages.withPrompt(prompt)
     }

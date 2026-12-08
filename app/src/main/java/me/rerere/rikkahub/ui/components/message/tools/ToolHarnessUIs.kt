@@ -35,10 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,7 +46,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.util.fastForEach
-import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -1138,21 +1134,28 @@ internal fun StagedActionsPanel(
     actions: List<StagedToolAction>,
     modifier: Modifier = Modifier,
 ) {
-    val scope = rememberCoroutineScope()
     val execStates by remember(batchKey) {
         CodeModeStagedActionExecutor.stateFlowFor(batchKey)
     }.collectAsState(initial = emptyMap())
+    // 执行在应用级作用域里进行，离开页面再回来也要能看到还在执行，避免重复点击
+    val running by remember(batchKey) {
+        CodeModeStagedActionExecutor.runningFlowFor(batchKey)
+    }.collectAsState(initial = false)
 
+    // 结果未知（上次执行被中断）的条目默认不勾选，需要用户确认没生效后手动勾选重试
     val checkedMap = remember(batchKey, actions) {
         mutableStateMapOf<Int, Boolean>().apply {
-            actions.forEach { put(it.index, true) }
+            actions.forEach {
+                put(it.index, execStates[it.index]?.status != StagedActionExecutionItemState.Status.INTERRUPTED)
+            }
         }
     }
     val expandedMap = remember(batchKey) { mutableStateMapOf<Int, Boolean>() }
-    var running by remember(batchKey) { mutableStateOf(false) }
 
     val remainingPending = actions.filter {
-        execStates[it.index]?.status != StagedActionExecutionItemState.Status.SUCCEEDED
+        val status = execStates[it.index]?.status
+        status != StagedActionExecutionItemState.Status.SUCCEEDED &&
+            status != StagedActionExecutionItemState.Status.RUNNING
     }
     val selectedPendingCount = remainingPending.count { checkedMap[it.index] == true }
 
@@ -1234,6 +1237,8 @@ internal fun StagedActionsPanel(
                                 ToolTagChip(text = "✕ 失败", isError = true)
                             StagedActionExecutionItemState.Status.SKIPPED ->
                                 ToolTagChip(text = "已跳过")
+                            StagedActionExecutionItemState.Status.INTERRUPTED ->
+                                ToolTagChip(text = "? 结果未知", isError = true)
                             null -> if (action.requiresApproval) {
                                 ToolTagChip(text = "需审批")
                             }
@@ -1278,19 +1283,12 @@ internal fun StagedActionsPanel(
                         val selected = remainingPending
                             .filter { checkedMap[it.index] == true }
                             .mapTo(HashSet()) { it.index }
-                        scope.launch {
-                            running = true
-                            try {
-                                CodeModeStagedActionExecutor.executeSelected(
-                                    batchKey = batchKey,
-                                    conversationId = conversationId,
-                                    actions = actions,
-                                    selectedIndices = selected,
-                                )
-                            } finally {
-                                running = false
-                            }
-                        }
+                        CodeModeStagedActionExecutor.launchSelected(
+                            batchKey = batchKey,
+                            conversationId = conversationId,
+                            actions = actions,
+                            selectedIndices = selected,
+                        )
                     },
                     enabled = !running && selectedPendingCount > 0,
                     modifier = Modifier.fillMaxWidth(),

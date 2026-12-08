@@ -235,19 +235,29 @@ class ChatCompletionsAPI(
         val isOpenRouter = host == "openrouter.ai"
         return buildJsonObject {
             put("model", params.model.modelId)
+            val requestMessages = buildMessages(
+                messages = messages,
+                includeHistoryReasoning = providerSetting.includeHistoryReasoning,
+                reasoningReplayFormat = when (host) {
+                    "openrouter.ai" -> ReasoningReplayFormat.OPENROUTER_DETAILS
+                    "api.mistral.ai" -> ReasoningReplayFormat.MISTRAL_THINKING_CHUNK
+                    else -> ReasoningReplayFormat.REASONING_CONTENT
+                },
+                supportInputModalities = params.model.inputModalities,
+            )
             put(
                 "messages",
-                buildMessages(
-                    messages = messages,
-                    includeHistoryReasoning = providerSetting.includeHistoryReasoning,
-                    reasoningReplayFormat = when (host) {
-                        "openrouter.ai" -> ReasoningReplayFormat.OPENROUTER_DETAILS
-                        "api.mistral.ai" -> ReasoningReplayFormat.MISTRAL_THINKING_CHUNK
-                        else -> ReasoningReplayFormat.REASONING_CONTENT
-                    },
-                    supportInputModalities = params.model.inputModalities,
-                )
+                // OpenRouter 上的 Claude 不会自动缓存，要显式打 cache_control 断点
+                if (isOpenRouter && isClaudeModelId(params.model.modelId)) {
+                    requestMessages.withAnthropicCacheBreakpoints()
+                } else {
+                    requestMessages
+                }
             )
+            // OpenAI 官方接口按 prompt_cache_key 把同一会话的请求路由到同一缓存；其他兼容服务可能不认这个字段，不发
+            if (host == "api.openai.com") {
+                params.sessionId?.let { put("prompt_cache_key", it) }
+            }
 
             if (isModelAllowTemperature(params.model)) {
                 if (params.temperature != null) put("temperature", params.temperature)

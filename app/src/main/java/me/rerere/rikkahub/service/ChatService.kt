@@ -55,6 +55,7 @@ import me.rerere.rikkahub.data.ai.TranslationHandler
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.prompts.buildCompressPrompt
 import me.rerere.rikkahub.data.ai.tools.CodeModeSessionManager
+import me.rerere.rikkahub.data.ai.tools.CodeModeStagedActionExecutor
 import me.rerere.rikkahub.data.ai.tools.InvalidMcpServerNamesException
 import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -93,6 +94,7 @@ import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
 import me.rerere.rikkahub.web.BadRequestException
 import me.rerere.rikkahub.web.NotFoundException
+import java.io.File
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.SocketTimeoutException
@@ -237,6 +239,20 @@ class ChatService(
     }
 
     init {
+        appScope.launch(Dispatchers.IO) {
+            CodeModeStagedActionExecutor.init(File(context.filesDir, "code_mode/staged_actions.json"))
+        }
+        // 重启后直接点旧的批量确认卡片时，按这个会话自己的配置重建工具（会顺带注册代码模式可调用的工具）
+        CodeModeStagedActionExecutor.toolLoader = { conversationId ->
+            val session = sessionManager.getOrCreate(conversationId)
+            ensureInitialized(session)
+            requestFactory.createContext(settingsStore.awaitLoaded(), session.state.value)
+        }
+        appScope.launch {
+            CodeModeStagedActionExecutor.notices.collect { event ->
+                postNotice(event.conversationId, "staged_actions:${event.batchKey}", event.notice)
+            }
+        }
         appScope.launch {
             backgroundShellManager.noticeEvents.collect { event ->
                 when (event) {
@@ -1604,6 +1620,7 @@ class ChatService(
         appScope.launch {
             backgroundShellManager.killConversation(conversationId)
             codeModeSessionManager.releaseConversation(conversationId)
+            requestFactory.releaseConversation(conversationId)
         }
     }
 
