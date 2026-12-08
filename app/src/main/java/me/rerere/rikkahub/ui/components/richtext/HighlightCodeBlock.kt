@@ -20,6 +20,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.text.font.FontWeight
+import me.rerere.hugeicons.stroke.Flowchart01
+import me.rerere.hugeicons.stroke.SourceCode
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -155,18 +161,9 @@ fun HighlightCodeBlock(
         }
     }
 
-    Column(
-        modifier = modifier
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f), MaterialTheme.shapes.large)
-            .clip(MaterialTheme.shapes.large)
-            .background(MaterialTheme.colorScheme.surfaceContainer),
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                .padding(horizontal = 12.dp, vertical = 8.dp)
-        ) {
+    RichCard(
+        modifier = modifier,
+        header = {
             HighlightCodeActions(
                 language = language,
                 scope = scope,
@@ -184,7 +181,8 @@ fun HighlightCodeBlock(
                 onMermaidPreview = { mermaidPreviewAction?.invoke() },
                 onMermaidExport = { mermaidExportAction?.invoke() },
             )
-        }
+        },
+    ) {
         if (isMermaid) {
             Mermaid(
                 code = code,
@@ -216,52 +214,84 @@ fun HighlightCodeBlock(
                     val displayCode = if (isExpanded) code else collapsedCode
                     val displayLines = remember(displayCode) { displayCode.lines() }
 
-                    // 如果显示行号且自动换行，需要逐行渲染以保持对齐
-                    when {
-                        showLineNumbers && autoWrap -> {
-                            CodeBlockWithLineNumbersWrapped(
-                                displayLines = displayLines,
-                                language = language,
-                                textStyle = textStyle,
-                                colorPalette = colorPalette,
-                            )
+                    val canCollapse = codeLines.size > COLLAPSE_LINES
+                    val fadeColor = RichCardDefaults.containerColor
+                    // 折叠时代码末尾渐隐进卡片底色，提示下面还有内容
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(
+                                // 流式输出中的代码块不做高度动画，避免和滚动跟随互相拉扯
+                                if (completeCodeBlock) {
+                                    Modifier.animateContentSize(MaterialTheme.motionScheme.defaultSpatialSpec())
+                                } else {
+                                    Modifier
+                                },
+                            ),
+                    ) {
+                        // 如果显示行号且自动换行，需要逐行渲染以保持对齐
+                        when {
+                            showLineNumbers && autoWrap -> {
+                                CodeBlockWithLineNumbersWrapped(
+                                    displayLines = displayLines,
+                                    language = language,
+                                    textStyle = textStyle,
+                                    colorPalette = colorPalette,
+                                )
+                            }
+                            else -> {
+                                CodeBlockDefault(
+                                    displayCode = displayCode,
+                                    displayLines = displayLines,
+                                    language = language,
+                                    textStyle = textStyle,
+                                    colorPalette = colorPalette,
+                                    autoWrap = autoWrap,
+                                    showLineNumbers = showLineNumbers,
+                                    scrollState = scrollState,
+                                )
+                            }
                         }
-                        else -> {
-                            CodeBlockDefault(
-                                displayCode = displayCode,
-                                displayLines = displayLines,
-                                language = language,
-                                textStyle = textStyle,
-                                colorPalette = colorPalette,
-                                autoWrap = autoWrap,
-                                showLineNumbers = showLineNumbers,
-                                scrollState = scrollState,
+                        if (canCollapse && !isExpanded) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .height(if (textStyle.lineHeight.isSp) textStyle.lineHeight.toDp() * 2.5f else 40.dp)
+                                    .background(
+                                        Brush.verticalGradient(
+                                            0f to fadeColor.copy(alpha = 0f),
+                                            1f to fadeColor,
+                                        ),
+                                    ),
                             )
                         }
                     }
 
-                    Spacer(Modifier.height(4.dp))
-                    // 代码折叠按钮
-                    if (codeLines.size > COLLAPSE_LINES) {
+                    // 代码折叠按钮：色调胶囊，居中
+                    if (canCollapse) {
                         Box(
                             modifier = Modifier
-                                .onClick {
-                                    isExpanded = !isExpanded
-                                }
-                                .fillMaxWidth(),
+                                .fillMaxWidth()
+                                .padding(top = 6.dp, bottom = 2.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
                             Row(
                                 modifier = Modifier
-                                    .align(Alignment.Center)
-                                    .padding(vertical = 4.dp),
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                    .onClick {
+                                        isExpanded = !isExpanded
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 5.dp),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
                                     imageVector = if (isExpanded) HugeIcons.ArrowUp01 else HugeIcons.ArrowDown01,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                                    modifier = Modifier.size(textStyle.fontSize.toDp())
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(14.dp)
                                 )
                                 Text(
                                     text = if (isExpanded) {
@@ -269,8 +299,9 @@ fun HighlightCodeBlock(
                                     } else {
                                         "${stringResource(id = R.string.code_block_expand)} (+${codeLines.size - COLLAPSE_LINES})"
                                     },
-                                    fontSize = textStyle.fontSize,
-                                    lineHeight = textStyle.lineHeight,
+                                    fontSize = 12.sp,
+                                    lineHeight = 14.sp,
+                                    fontWeight = FontWeight.Medium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
@@ -384,7 +415,7 @@ private fun codeTextStyle(textStyle: TextStyle): TextStyle = textStyle.merge(
 )
 
 @Composable
-private fun HighlightCodeActions(
+private fun RowScope.HighlightCodeActions(
     language: String,
     scope: CoroutineScope,
     clipboardManager: Clipboard,
@@ -408,142 +439,100 @@ private fun HighlightCodeActions(
             copied = false
         }
     }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = language,
-            fontSize = 12.sp,
-            lineHeight = 12.sp,
-            fontFamily = JetbrainsMono,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-                .copy(alpha = 0.72f),
+    RichCardTitle(
+        icon = if (isMermaid) HugeIcons.Flowchart01 else HugeIcons.SourceCode,
+        title = language.ifBlank { "code" },
+        monospace = true,
+    )
+    if (isMermaid) {
+        RichCardAction(
+            icon = HugeIcons.View,
+            contentDescription = stringResource(id = R.string.code_block_preview),
+            onClick = onMermaidPreview,
         )
-        Spacer(Modifier.weight(1f))
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            val iconSize = 16.dp
-            val iconTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.62f)
+    }
 
+    RichCardAction(
+        icon = HugeIcons.Download04,
+        contentDescription = if (isMermaid) {
+            stringResource(id = R.string.mermaid_export)
+        } else {
+            stringResource(id = R.string.chat_page_save)
+        },
+        onClick = {
             if (isMermaid) {
-                Icon(
-                    imageVector = HugeIcons.View,
-                    contentDescription = stringResource(id = R.string.code_block_preview),
-                    tint = iconTint,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .onClick { onMermaidPreview() }
-                        .padding(4.dp)
-                        .size(iconSize)
-                )
+                onMermaidExport()
+                return@RichCardAction
             }
-
-            Icon(
-                imageVector = HugeIcons.Download04,
-                contentDescription = if (isMermaid) {
-                    stringResource(id = R.string.mermaid_export)
-                } else {
-                    stringResource(id = R.string.chat_page_save)
-                },
-                tint = iconTint,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(4.dp))
-                    .onClick {
-                        if (isMermaid) {
-                            onMermaidExport()
-                            return@onClick
-                        }
-                        val extension = when (language.lowercase()) {
-                            "kotlin" -> "kt"
-                            "java" -> "java"
-                            "python" -> "py"
-                            "javascript" -> "js"
-                            "typescript" -> "ts"
-                            "cpp", "c++" -> "cpp"
-                            "c" -> "c"
-                            "html" -> "html"
-                            "css" -> "css"
-                            "xml" -> "xml"
-                            "json" -> "json"
-                            "yaml", "yml" -> "yml"
-                            "markdown", "md" -> "md"
-                            "sql" -> "sql"
-                            "sh", "bash" -> "sh"
-                            "svg" -> "svg"
-                            else -> "txt"
-                        }
-                        createDocumentLauncher.launch(
-                            "code_${
-                                Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
-                            }.$extension"
-                        )
-                    }
-                    .padding(4.dp)
-                    .size(iconSize)
+            val extension = when (language.lowercase()) {
+                "kotlin" -> "kt"
+                "java" -> "java"
+                "python" -> "py"
+                "javascript" -> "js"
+                "typescript" -> "ts"
+                "cpp", "c++" -> "cpp"
+                "c" -> "c"
+                "html" -> "html"
+                "css" -> "css"
+                "xml" -> "xml"
+                "json" -> "json"
+                "yaml", "yml" -> "yml"
+                "markdown", "md" -> "md"
+                "sql" -> "sql"
+                "sh", "bash" -> "sh"
+                "svg" -> "svg"
+                else -> "txt"
+            }
+            createDocumentLauncher.launch(
+                "code_${
+                    Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
+                }.$extension"
             )
+        },
+    )
 
-            AnimatedContent(
-                targetState = copied,
-                transitionSpec = {
-                    (fadeIn() + scaleIn(initialScale = 0.8f)) togetherWith
-                        (fadeOut() + scaleOut(targetScale = 0.8f))
-                },
-                label = "CodeCopyIcon",
-            ) { isCopied ->
-                Icon(
-                    imageVector = if (isCopied) HugeIcons.Tick01 else HugeIcons.Copy01,
-                    contentDescription = stringResource(id = R.string.code_block_copy),
-                    tint = if (isCopied) MaterialTheme.colorScheme.primary else iconTint,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .onClick {
-                            hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            copied = true
-                            scope.launch {
-                                clipboardManager.setClipEntry(ClipEntry(ClipData.newPlainText("code", code)))
-                            }
-                        }
-                        .padding(4.dp)
-                        .size(iconSize)
-                )
-            }
+    val normalizedLanguage = language.lowercase()
+    if (canInlinePreview) {
+        RichCardAction(
+            icon = if (previewMode) HugeIcons.Code else HugeIcons.View,
+            contentDescription = if (previewMode) "Code" else stringResource(id = R.string.code_block_preview),
+            onClick = onTogglePreviewMode,
+        )
+    }
 
-            val normalizedLanguage = language.lowercase()
-            if (canInlinePreview) {
-                Icon(
-                    imageVector = if (previewMode) HugeIcons.Code else HugeIcons.View,
-                    contentDescription = if (previewMode) "Code" else stringResource(id = R.string.code_block_preview),
-                    tint = iconTint,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .onClick {
-                            onTogglePreviewMode()
-                        }
-                        .padding(4.dp)
-                        .size(iconSize)
-                )
-            }
+    if (completeCodeBlock && normalizedLanguage in PREVIEWABLE_LANGUAGES) {
+        RichCardAction(
+            icon = HugeIcons.Eye,
+            contentDescription = stringResource(id = R.string.code_block_preview),
+            onClick = {
+                val content = buildCodePreviewHtml(code = code, language = normalizedLanguage)
+                val contentId = WebViewContentCache.store(context.cacheDir, content)
+                navController.navigate(Screen.WebView(contentId = contentId))
+            },
+        )
+    }
 
-            if (completeCodeBlock && normalizedLanguage in PREVIEWABLE_LANGUAGES) {
-                Icon(
-                    imageVector = HugeIcons.Eye,
-                    contentDescription = stringResource(id = R.string.code_block_preview),
-                    tint = iconTint,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .onClick {
-                            val content = buildCodePreviewHtml(code = code, language = normalizedLanguage)
-                            val contentId = WebViewContentCache.store(context.cacheDir, content)
-                            navController.navigate(Screen.WebView(contentId = contentId))
-                        }
-                        .padding(4.dp)
-                        .size(iconSize)
-                )
-            }
-        }
+    // 复制放在最右侧，拇指最容易够到；复制成功后图标切换为对勾
+    AnimatedContent(
+        targetState = copied,
+        transitionSpec = {
+            (fadeIn() + scaleIn(initialScale = 0.6f)) togetherWith
+                (fadeOut() + scaleOut(targetScale = 0.6f))
+        },
+        label = "CodeCopyIcon",
+    ) { isCopied ->
+        RichCardAction(
+            icon = if (isCopied) HugeIcons.Tick01 else HugeIcons.Copy01,
+            contentDescription = stringResource(id = R.string.code_block_copy),
+            tint = if (isCopied) MaterialTheme.colorScheme.primary else RichCardDefaults.actionTint,
+            onClick = {
+                hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                copied = true
+                scope.launch {
+                    clipboardManager.setClipEntry(ClipEntry(ClipData.newPlainText("code", code)))
+                }
+            },
+        )
     }
 }
 

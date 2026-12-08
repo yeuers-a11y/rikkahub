@@ -1,13 +1,10 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -21,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -34,7 +32,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
@@ -499,46 +496,41 @@ internal fun ChatLoadingIndicator(
     val statusText = when {
         activity.overrideStatus != null -> baseHeadline
         activity.kind == WorkingKind.WAITING_USER -> "$baseHeadline · 请先处理上方卡片"
-        activity.stage == LoadingStage.WRITING -> baseHeadline
-        activity.completedSteps > 0 -> "$baseHeadline · 已推进 ${activity.completedSteps} 步"
         else -> baseHeadline
     }
-
-    val infiniteTransition = rememberInfiniteTransition(label = "StatusDotBreath")
-    val dotAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 0.9f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "StatusDotAlpha",
-    )
+    // 推进步数单独做成小徽标，步数变化时只翻动数字，不打断文案
+    val showSteps = activity.overrideStatus == null &&
+        activity.kind != WorkingKind.WAITING_USER &&
+        activity.stage != LoadingStage.WRITING &&
+        activity.completedSteps > 0
+    val indicatorColor = if (activity.kind == WorkingKind.WAITING_USER) {
+        MaterialTheme.colorScheme.tertiary
+    } else {
+        MaterialTheme.colorScheme.primary
+    }
 
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(start = 4.dp, top = 2.dp, bottom = 4.dp),
+            .padding(top = 2.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Box(
-            modifier = Modifier
-                .size(6.dp)
-                .graphicsLayer { alpha = dotAlpha }
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.primary),
+        // MD3 Expressive 形变加载指示器，比呼吸小点更有生气又不喧宾夺主
+        LoadingIndicator(
+            color = indicatorColor,
+            modifier = Modifier.size(22.dp),
         )
 
         AnimatedContent(
             targetState = statusText,
             modifier = Modifier
-                .weight(1f)
+                .weight(1f, fill = false)
                 .clipToBounds(),
             transitionSpec = {
-                (slideInVertically(motionScheme.fastSpatialSpec()) { it / 3 } +
+                (slideInVertically(motionScheme.fastSpatialSpec()) { it / 2 } +
                     fadeIn(motionScheme.fastEffectsSpec())) togetherWith
-                    (slideOutVertically(motionScheme.fastSpatialSpec()) { -it / 3 } +
+                    (slideOutVertically(motionScheme.fastSpatialSpec()) { -it / 2 } +
                         fadeOut(motionScheme.fastEffectsSpec())) using
                     SizeTransform(clip = false)
             },
@@ -552,6 +544,43 @@ internal fun ChatLoadingIndicator(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.shimmer(isLoading = true),
             )
+        }
+
+        AnimatedVisibility(
+            visible = showSteps,
+            enter = fadeIn(motionScheme.fastEffectsSpec()) + scaleIn(motionScheme.fastSpatialSpec(), initialScale = 0.8f),
+            exit = fadeOut(motionScheme.fastEffectsSpec()) + scaleOut(motionScheme.fastSpatialSpec(), targetScale = 0.8f),
+        ) {
+            Row(
+                modifier = Modifier
+                    .padding(start = 2.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f))
+                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                AnimatedContent(
+                    targetState = activity.completedSteps,
+                    transitionSpec = {
+                        (slideInVertically(motionScheme.fastSpatialSpec()) { it } +
+                            fadeIn(motionScheme.fastEffectsSpec())) togetherWith
+                            (slideOutVertically(motionScheme.fastSpatialSpec()) { -it } +
+                                fadeOut(motionScheme.fastEffectsSpec()))
+                    },
+                    label = "LoadingStepCount",
+                ) { steps ->
+                    Text(
+                        text = "$steps",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                }
+                Text(
+                    text = " 步",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+            }
         }
     }
 }

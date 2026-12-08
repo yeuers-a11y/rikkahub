@@ -419,11 +419,20 @@ private fun ChatListNormal(
                 key = { index, item -> item.id },
             ) { index, node ->
                 Column(
-                    modifier = if (index == lastMessageIndex) {
-                        Modifier.chatAnchorMinHeight(lastNodeMinHeight)
-                    } else {
-                        Modifier.padding(bottom = 20.dp)
-                    },
+                    modifier = Modifier
+                        // 新消息加入列表时柔和淡入；只做透明度，不做位移动画，避免干扰滚动锚定与吸底
+                        .animateItem(
+                            fadeInSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+                            placementSpec = null,
+                            fadeOutSpec = null,
+                        )
+                        .then(
+                            if (index == lastMessageIndex) {
+                                Modifier.chatAnchorMinHeight(lastNodeMinHeight)
+                            } else {
+                                Modifier.padding(bottom = 20.dp)
+                            },
+                        ),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     ListSelectableItem(

@@ -2,7 +2,9 @@ package me.rerere.rikkahub.ui.components.message
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
@@ -718,7 +720,6 @@ private fun ChatMessageCitations(annotations: List<UIMessageAnnotation>) {
         }
     }
     Column(
-        modifier = Modifier.animateContentSize(MaterialTheme.motionScheme.defaultSpatialSpec()),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         ChatMessageFileChip(
@@ -727,7 +728,14 @@ private fun ChatMessageCitations(annotations: List<UIMessageAnnotation>) {
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             icon = { FaviconRow(urls = urls, size = 18.dp) },
         )
-        if (expand) {
+        val motionScheme = MaterialTheme.motionScheme
+        AnimatedVisibility(
+            visible = expand,
+            enter = expandVertically(motionScheme.defaultSpatialSpec(), expandFrom = Alignment.Top) +
+                fadeIn(motionScheme.defaultEffectsSpec()),
+            exit = shrinkVertically(motionScheme.fastSpatialSpec(), shrinkTowards = Alignment.Top) +
+                fadeOut(motionScheme.fastEffectsSpec()),
+        ) {
             Surface(
                 shape = MaterialTheme.shapes.large,
                 color = MaterialTheme.colorScheme.surfaceContainerLow,

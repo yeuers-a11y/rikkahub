@@ -73,6 +73,7 @@ import kotlinx.datetime.toLocalDateTime
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Download04
+import me.rerere.hugeicons.stroke.Table01
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -463,78 +464,46 @@ private fun TableCard(table: MarkdownBlock.Table) {
         }
     }
 
-    Column(
-        modifier = Modifier
-            .clip(MaterialTheme.shapes.large)
-            .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)), MaterialTheme.shapes.large)
-            .background(MaterialTheme.colorScheme.surfaceContainer)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "表格",
-                fontSize = 12.sp,
-                lineHeight = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+    RichCard(
+        header = {
+            RichCardTitle(
+                icon = HugeIcons.Table01,
+                title = "表格 · ${table.rows.size} 行",
             )
-            Spacer(Modifier.weight(1f))
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                val iconSize = 16.dp
-                val iconTint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.62f)
-
-                AnimatedContent(
-                    targetState = copied,
-                    transitionSpec = {
-                        (fadeIn() + scaleIn(initialScale = 0.8f)) togetherWith
-                            (fadeOut() + scaleOut(targetScale = 0.8f))
-                    },
-                    label = "TableCopyIcon",
-                ) { isCopied ->
-                    Icon(
-                        imageVector = if (isCopied) HugeIcons.Tick01 else HugeIcons.Copy01,
-                        contentDescription = "Copy",
-                        tint = if (isCopied) MaterialTheme.colorScheme.primary else iconTint,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(4.dp))
-                            .onClick {
-                                hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                copied = true
-                                scope.launch {
-                                    clipboardManager.setClipEntry(ClipEntry(ClipData.newPlainText("table", tableText)))
-                                }
-                            }
-                            .padding(4.dp)
-                            .size(iconSize)
+            RichCardAction(
+                icon = HugeIcons.Download04,
+                contentDescription = "Download",
+                onClick = {
+                    createDocumentLauncher.launch(
+                        "table_${
+                            Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
+                        }.csv"
                     )
-                }
-
-                Icon(
-                    imageVector = HugeIcons.Download04,
-                    contentDescription = "Download",
-                    tint = iconTint,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
-                        .onClick {
-                            createDocumentLauncher.launch(
-                                "table_${
-                                    Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
-                                }.csv"
-                            )
+                },
+            )
+            AnimatedContent(
+                targetState = copied,
+                transitionSpec = {
+                    (fadeIn() + scaleIn(initialScale = 0.6f)) togetherWith
+                        (fadeOut() + scaleOut(targetScale = 0.6f))
+                },
+                label = "TableCopyIcon",
+            ) { isCopied ->
+                RichCardAction(
+                    icon = if (isCopied) HugeIcons.Tick01 else HugeIcons.Copy01,
+                    contentDescription = "Copy",
+                    tint = if (isCopied) MaterialTheme.colorScheme.primary else RichCardDefaults.actionTint,
+                    onClick = {
+                        hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        copied = true
+                        scope.launch {
+                            clipboardManager.setClipEntry(ClipEntry(ClipData.newPlainText("table", tableText)))
                         }
-                        .padding(4.dp)
-                        .size(iconSize)
+                    },
                 )
             }
-        }
+        },
+    ) {
         MaterialMarkdownDefaults.Table(
             table = table,
             outerBorder = null,

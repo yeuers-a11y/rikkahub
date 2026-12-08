@@ -46,6 +46,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.takeOrElse
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -66,7 +67,10 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import me.rerere.bettertext.text.BetterText
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Flowchart01
+import me.rerere.hugeicons.stroke.FunctionSquare
 import me.rerere.hugeicons.stroke.Image02
+import me.rerere.hugeicons.stroke.Table01
 import me.rerere.rikkahub.ui.components.ui.ImagePreviewDialog
 import me.rerere.rikkahub.ui.modifier.shimmer
 import me.rerere.ui.components.LocalExportContext
@@ -459,8 +463,9 @@ internal class StreamingTextPacer(
             for (record in recentReveals) {
                 val age = elapsedSec - record.revealedAtSec
                 val t = (age / CHAR_FADE_DURATION_SEC).coerceIn(0f, 1f)
-                // 二次缓出：起手柔和半透，快速顺滑落定到清晰
-                val eased = 1f - (1f - t) * (1f - t)
+                // 三次缓出：起手迅速浮出轮廓，末段缓缓落定到清晰，没有「啪」一下变实的感觉
+                val inv = 1f - t
+                val eased = 1f - inv * inv * inv
                 val alpha = MIN_CHAR_FADE_ALPHA + (1f - MIN_CHAR_FADE_ALPHA) * eased
                 if (alpha < 0.995f && record.end <= displayedLength) {
                     add(StreamingFadeSpan(record.start, record.end, alpha))
@@ -879,9 +884,9 @@ internal class StreamingTextPacer(
         private const val FINISH_CATCHUP_FACTOR = 0.12f
         private const val FINISH_MAX_CHARS_PER_SEC = 60f
 
-        // 新字符从半透明到完全清晰的渐显时长（260ms）
-        private const val CHAR_FADE_DURATION_SEC = 0.26f
-        private const val MIN_CHAR_FADE_ALPHA = 0.06f
+        // 新字符从透明到完全清晰的渐显时长（320ms），配合三次缓出形成柔和的墨迹拖尾
+        private const val CHAR_FADE_DURATION_SEC = 0.32f
+        private const val MIN_CHAR_FADE_ALPHA = 0f
         // 每个富文本卡片（表格 / 公式 / 图表）呈现前至少展示 1 秒等高骨架微光，再 260ms 原位交叉淡入
         private const val RICH_BLOCK_MIN_LOADING_SEC = 1.0f
         private const val RICH_BLOCK_REVEAL_FADE_SEC = 0.26f
@@ -1023,6 +1028,9 @@ fun StreamingMarkdownBlock(
         12.dp
     }
 
+    // 刚浮现的字带一点主题色微光，随渐显落定回正文颜色
+    val glowColor = lerp(resolvedStyle.color, MaterialTheme.colorScheme.primary, 0.6f)
+
     val split = remember(state.text, state.fadeSpans.isNotEmpty()) {
         if (state.fadeSpans.isNotEmpty()) splitTrailingFadeParagraph(state.text) else null
     }
@@ -1044,6 +1052,7 @@ fun StreamingMarkdownBlock(
                 paragraph = split.trailingParagraph,
                 paragraphOffset = split.trailingOffset,
                 baseColor = resolvedStyle.color,
+                glowColor = glowColor,
                 fadeSpans = state.fadeSpans,
             )
             BetterText(
@@ -1116,47 +1125,30 @@ internal fun RichBlockLoadingCard(
     modifier: Modifier = Modifier,
     fillHeight: Boolean = false,
 ) {
-    val shape = MaterialTheme.shapes.large
-    val barColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.14f)
+    val barColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.12f)
     val barShape = RoundedCornerShape(6.dp)
 
-    val (title, status) = when (type) {
-        PendingRichBlockType.TABLE -> "表格" to "正在整理数据..."
-        PendingRichBlockType.MATH -> "公式" to "正在排版公式..."
-        PendingRichBlockType.DIAGRAM -> "图表" to "正在绘制图示..."
+    val (icon, title, status) = when (type) {
+        PendingRichBlockType.TABLE -> Triple(HugeIcons.Table01, "表格", "正在整理数据")
+        PendingRichBlockType.MATH -> Triple(HugeIcons.FunctionSquare, "公式", "正在排版公式")
+        PendingRichBlockType.DIAGRAM -> Triple(HugeIcons.Flowchart01, "图表", "正在绘制图示")
     }
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .border(BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)), shape)
-            .background(MaterialTheme.colorScheme.surfaceContainer),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = title,
-                fontSize = 12.sp,
-                lineHeight = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
-            )
-            Spacer(Modifier.weight(1f))
+    RichCard(
+        modifier = modifier.fillMaxWidth(),
+        header = {
+            RichCardTitle(icon = icon, title = title)
             Text(
                 text = status,
                 fontSize = 11.sp,
-                lineHeight = 11.sp,
+                lineHeight = 13.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
-                modifier = Modifier.shimmer(isLoading = true),
+                modifier = Modifier
+                    .padding(end = 8.dp)
+                    .shimmer(isLoading = true),
             )
-        }
-
+        },
+    ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1353,6 +1345,7 @@ private fun buildStreamingFadeAnnotatedString(
     paragraph: String,
     paragraphOffset: Int,
     baseColor: Color,
+    glowColor: Color,
     fadeSpans: List<StreamingFadeSpan>,
 ): AnnotatedString = buildAnnotatedString {
     var bold = false
@@ -1379,7 +1372,11 @@ private fun buildStreamingFadeAnnotatedString(
         if (alpha < 0.995f || bold) {
             addStyle(
                 style = SpanStyle(
-                    color = if (alpha < 0.995f) baseColor.copy(alpha = alpha) else Color.Unspecified,
+                    color = if (alpha < 0.995f) {
+                        lerp(glowColor, baseColor, alpha).copy(alpha = baseColor.alpha * alpha)
+                    } else {
+                        Color.Unspecified
+                    },
                     fontWeight = if (bold) FontWeight.Bold else null,
                 ),
                 start = startOut,
