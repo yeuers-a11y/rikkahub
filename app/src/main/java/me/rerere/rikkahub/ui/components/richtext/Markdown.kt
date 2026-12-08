@@ -62,6 +62,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -84,8 +85,13 @@ import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.context.LocalWorkspaceId
 import me.rerere.rikkahub.ui.modifier.onClick
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
+import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.utils.XLSX_MIME_TYPE
+import me.rerere.rikkahub.utils.XlsxAlign
+import me.rerere.rikkahub.utils.XlsxCell
 import me.rerere.rikkahub.utils.writeXlsx
+import me.rerere.ui.toast.ToastType
 import java.io.File
 import java.io.OutputStream
 import java.text.SimpleDateFormat
@@ -96,6 +102,7 @@ import me.rerere.bettertext.markdown.InlineDecoration
 import me.rerere.bettertext.markdown.MarkdownBlock
 import me.rerere.bettertext.markdown.MarkdownComponents
 import me.rerere.bettertext.markdown.MarkdownInline
+import me.rerere.bettertext.markdown.TableCell
 import me.rerere.bettertext.markdown.plainText
 import me.rerere.bettertext.text.BetterInline
 import me.rerere.bettertext.text.ComposableInline
@@ -441,6 +448,9 @@ private fun TableCard(table: MarkdownBlock.Table) {
     val clipboardManager = LocalClipboard.current
     val hapticFeedback = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
+    // 保存文件不跟卡片的生命周期走：写到一半卡片滑出屏幕也不会被取消、留下半个文件
+    val appScope: AppScope = koinInject()
+    val toaster = LocalToaster.current
     val context = LocalContext.current
     var copied by remember { mutableStateOf(false) }
 
@@ -457,15 +467,20 @@ private fun TableCard(table: MarkdownBlock.Table) {
     val createDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument(XLSX_MIME_TYPE)
     ) { uri ->
-        uri?.let {
-            scope.launch(Dispatchers.IO) {
-                try {
-                    context.contentResolver.openOutputStream(it)?.use { outputStream ->
-                        table.writeXlsxTo(outputStream)
-                    }
-                } catch (e: Exception) {
-                    e.printStackTrace()
+        if (uri == null) return@rememberLauncherForActivityResult
+        val resolver = context.applicationContext.contentResolver
+        appScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val stream = resolver.openOutputStream(uri) ?: error("无法打开文件")
+                    stream.use { table.writeXlsxTo(it) }
                 }
+            }
+            result.onSuccess {
+                toaster.show("表格已保存", type = ToastType.Success)
+            }.onFailure {
+                it.printStackTrace()
+                toaster.show("保存失败：${it.message ?: it.javaClass.simpleName}", type = ToastType.Error)
             }
         }
     }
@@ -481,7 +496,12 @@ private fun TableCard(table: MarkdownBlock.Table) {
                 contentDescription = "Share",
                 onClick = {
                     hapticFeedback.performHapticFeedback(HapticFeedbackType.ContextClick)
-                    scope.launch { context.shareTableXlsx(table) }
+                    scope.launch {
+                        runCatching { context.shareTableXlsx(table) }.onFailure {
+                            it.printStackTrace()
+                            toaster.show("分享失败：${it.message ?: it.javaClass.simpleName}", type = ToastType.Error)
+                        }
+                    }
                 },
             )
             RichCardAction(
@@ -526,10 +546,29 @@ private fun tableFileStamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Local
 
 private fun MarkdownBlock.Table.writeXlsxTo(out: OutputStream) {
     writeXlsx(
-        header = header.map { it.content.plainText() },
-        rows = rows.map { row -> row.map { it.content.plainText() } },
+        header = header.map { it.toXlsxCell() },
+        rows = rows.map { row -> row.map { it.toXlsxCell() } },
         out = out,
+        alignments = alignments.map { it.toXlsxAlign() },
     )
+}
+
+// 单元格只含一个链接（或本身就是网址）时带上地址，导出成可点击的超链接
+private fun TableCell.toXlsxCell(): XlsxCell {
+    val text = content.plainText()
+    val meaningful = content.filterNot { it is MarkdownInline.Text && it.text.isBlank() }
+    val link = (meaningful.singleOrNull() as? MarkdownInline.Link)?.destination
+        ?: text.trim().takeIf { BARE_URL_REGEX.matches(it) }
+    return XlsxCell(text = text, link = link)
+}
+
+private val BARE_URL_REGEX = Regex("""https?://\S+""")
+
+private fun TextAlign?.toXlsxAlign(): XlsxAlign = when (this) {
+    TextAlign.Center -> XlsxAlign.Center
+    TextAlign.Right, TextAlign.End -> XlsxAlign.Right
+    TextAlign.Left -> XlsxAlign.Left
+    else -> XlsxAlign.General
 }
 
 /**
