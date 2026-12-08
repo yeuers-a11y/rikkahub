@@ -52,6 +52,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MemoryFile
 import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.model.getChatModelOf
+import me.rerere.rikkahub.data.model.withoutErrorFeedback
 import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.data.repository.memoryId
@@ -266,7 +267,12 @@ class ChatRequestFactory(
             if (system.isNotBlank()) {
                 add(UIMessage.system(prompt = system).copy(isSynthetic = true))
             }
-            addAll(messages.limitContext(assistant.contextMessageLimit).withContinuationHint())
+            // 生成失败时写给用户看的错误反馈不是模型输出，不能发回给模型
+            addAll(
+                messages.withoutErrorFeedback()
+                    .limitContext(assistant.contextMessageLimit)
+                    .withContinuationHint()
+            )
         }.transforms(
             transformers = inputTransformers,
             context = context,

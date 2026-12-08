@@ -58,6 +58,13 @@ internal class SshConnection private constructor(
     // 限制单条连接同时打开的 exec/shell channel 数量, 避免触发服务端 MaxSessions 上限
     private val channelSlots = Semaphore(maxConcurrentChannels.coerceAtLeast(1), true)
 
+    // 交互式终端、代码模式 REPL 这类常驻 channel 会一直占着槽位, 单独限额并给短命令预留
+    // [RESERVED_EXEC_SLOTS] 个槽位: 否则常驻 channel 占满后, 读写文件、执行命令全部要等到超时才失败
+    private val longLivedSlots = Semaphore(
+        (maxConcurrentChannels - RESERVED_EXEC_SLOTS).coerceAtLeast(1),
+        true,
+    )
+
     val isConnected: Boolean
         get() = session.isConnected
 
@@ -186,10 +193,10 @@ internal class SshConnection private constructor(
 
     /** 在带 PTY 的 exec channel 里运行 [command], [onClose] 在 shell 关闭时调用 */
     fun openShell(command: String, columns: Int, rows: Int, onClose: () -> Unit): SshShell {
-        acquireChannelSlot()
+        acquireLongLivedSlot()
         val slotReleased = AtomicBoolean(false)
         fun releaseSlot() {
-            if (slotReleased.compareAndSet(false, true)) channelSlots.release()
+            if (slotReleased.compareAndSet(false, true)) releaseLongLivedSlot()
         }
         try {
             val (channel, streams) = openChannelWithRetry {
@@ -230,10 +237,10 @@ internal class SshConnection private constructor(
         onClose: () -> Unit,
         onTerminate: (() -> Unit)? = null,
     ): WorkspaceProcess {
-        acquireChannelSlot()
+        acquireLongLivedSlot()
         val slotReleased = AtomicBoolean(false)
         fun releaseSlot() {
-            if (slotReleased.compareAndSet(false, true)) channelSlots.release()
+            if (slotReleased.compareAndSet(false, true)) releaseLongLivedSlot()
         }
         try {
             val (channel, streams) = openChannelWithRetry {
@@ -309,6 +316,24 @@ internal class SshConnection private constructor(
         if (!channelSlots.tryAcquire(channelTimeoutMillis.toLong(), TimeUnit.MILLISECONDS)) {
             throw IOException("Too many concurrent SSH channels active on ${config.address}")
         }
+    }
+
+    /** 常驻 channel 先占常驻限额再占总槽位, 保证总有 [RESERVED_EXEC_SLOTS] 个槽位留给短命令 */
+    private fun acquireLongLivedSlot() {
+        if (!longLivedSlots.tryAcquire(channelTimeoutMillis.toLong(), TimeUnit.MILLISECONDS)) {
+            throw IOException("Too many long-lived SSH channels (terminals/processes) active on ${config.address}")
+        }
+        try {
+            acquireChannelSlot()
+        } catch (e: Throwable) {
+            longLivedSlots.release()
+            throw e
+        }
+    }
+
+    private fun releaseLongLivedSlot() {
+        channelSlots.release()
+        longLivedSlots.release()
     }
 
     /**
@@ -392,7 +417,10 @@ internal class SshConnection private constructor(
     companion object {
         private const val CONNECT_TIMEOUT_MS = 15_000
         const val DEFAULT_CHANNEL_TIMEOUT_MS = 15_000
-        const val DEFAULT_MAX_CONCURRENT_CHANNELS = 6
+        // OpenSSH 默认 MaxSessions=10, 再算上常驻的 SFTP channel, 8 个仍留有余量
+        const val DEFAULT_MAX_CONCURRENT_CHANNELS = 8
+        // 无论常驻 channel 开了多少, 都给 exec 短命令留出的槽位数
+        const val RESERVED_EXEC_SLOTS = 2
         private const val KEEPALIVE_INTERVAL_MS = 15_000
         // 15s * 6 = 90s 容错窗口: 保持高频探测防止 NAT/防火墙回收, 同时扛住瞬时丢包和短暂后台切回
         private const val KEEPALIVE_COUNT_MAX = 6

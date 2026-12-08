@@ -418,7 +418,8 @@ let lastGoodConfig = null;
  * 文件被手改坏了（JSON 语法错误）不能让整个服务挂掉：下发接口和管理页都依赖它，
  * 一份坏文件会让所有人都拉不到配置。这里退回上一份可用副本并记一条日志。
  */
-async function readConfig() {
+/** strict=true 给写入链用，含义同 readUsers：文件坏了又没有上一份时拒绝写入，免得用空配置覆盖原文件 */
+async function readConfig({ strict = false } = {}) {
   try {
     const text = await fs.readFile(CONFIG_PATH, "utf8");
     const parsed = JSON.parse(text);
@@ -436,6 +437,14 @@ async function readConfig() {
     return JSON.parse(JSON.stringify(lastGoodConfig));
   } catch (error) {
     if (error.code === "ENOENT") return emptyConfig();
+    if (!lastGoodConfig && strict) {
+      log({ level: "error", message: `配置文件读取失败，且没有可用的上一份配置：${error.message}` });
+      const refused = new Error(
+        `配置文件 ${CONFIG_PATH} 无法读取（${error.message}），为避免覆盖已拒绝写入，请先修复该文件`,
+      );
+      refused.status = 500;
+      throw refused;
+    }
     log({ level: "error", message: `配置文件读取失败，已退回上一份可用配置：${error.message}` });
     // 深拷贝，避免调用方（bump 等）就地修改把兜底副本也改掉
     return lastGoodConfig ? JSON.parse(JSON.stringify(lastGoodConfig)) : emptyConfig();
@@ -450,7 +459,7 @@ async function readConfig() {
 let configWriteChain = Promise.resolve();
 function updateConfigSerialized(mutator) {
   const run = configWriteChain.then(async () => {
-    const current = await readConfig();
+    const current = await readConfig({ strict: true });
     const outcome = await mutator(current);
     if (outcome === false) return null;
     const next = outcome && typeof outcome === "object" ? outcome : current;
@@ -468,7 +477,14 @@ function updateConfigSerialized(mutator) {
 /** 最近一次成功读到的用户表，磁盘文件坏掉时用它兜底（否则所有人都拉不到配置） */
 let lastGoodUsers = null;
 
-async function readUsers() {
+/**
+ * 读用户表。
+ *
+ * strict=true 给写入链用：文件存在但读不出来（手改出语法错误、权限不对）且内存里没有上一份时直接抛错，
+ * 拒绝这次写入。否则会把 {} 当成用户表，改完写回去，把还能修好的原文件整个覆盖掉、所有识别码失效。
+ * 只读场景（鉴权、列表）仍退回 {}，不让服务直接挂掉。
+ */
+async function readUsers({ strict = false } = {}) {
   try {
     const text = await fs.readFile(USERS_PATH, "utf8");
     const parsed = JSON.parse(text);
@@ -483,8 +499,19 @@ async function readUsers() {
       log({ level: "error", message: "用户文件不存在，继续使用内存里的上一份" });
       return JSON.parse(JSON.stringify(lastGoodUsers));
     }
+    if (!lastGoodUsers) {
+      log({ level: "error", message: `用户文件读取失败，且没有可用的上一份数据：${error.message}` });
+      if (strict) {
+        const refused = new Error(
+          `用户文件 ${USERS_PATH} 无法读取（${error.message}），为避免覆盖已拒绝写入，请先修复该文件`,
+        );
+        refused.status = 500;
+        throw refused;
+      }
+      return {};
+    }
     log({ level: "error", message: `用户文件读取失败，已退回上一份可用数据：${error.message}` });
-    return lastGoodUsers ? JSON.parse(JSON.stringify(lastGoodUsers)) : {};
+    return JSON.parse(JSON.stringify(lastGoodUsers));
   }
 }
 
@@ -495,7 +522,7 @@ async function readUsers() {
 let usersWriteChain = Promise.resolve();
 function updateUsersSerialized(mutator) {
   const run = usersWriteChain.then(async () => {
-    const users = await readUsers();
+    const users = await readUsers({ strict: true });
     // mutator 可以是异步的：作废表要在链里读，才能和删除操作排在同一条序列上
     const outcome = await mutator(users);
     if (outcome === false) return;
@@ -2622,11 +2649,14 @@ export {
   normalizeMcpUrl,
   normalizeMcpServers,
   rateLimitSnapshot,
+  readUsers,
   resolveRemoteDir,
   sanitize,
   sanitizeWorkspace,
   slugify,
   touchUser,
+  updateConfigSerialized,
+  updateUsersSerialized,
   validate,
   KEY_PATTERN,
   MAX_ADMIN_FAILS_PER_WINDOW,

@@ -211,6 +211,56 @@ class ConversationMessagesTest {
         assertEquals(feedbackMessage.id, updatedNode.currentMessage.id)
     }
 
+    @Test
+    fun `error feedback is kept as its own part instead of merged into model text`() {
+        val partialReply = UIMessage.assistant("半截回答")
+        val replyNode = partialReply.toMessageNode()
+        val conversation = conversationOf(UIMessage.user("hi").toMessageNode(), replyNode)
+
+        val (_, feedbackMessage) = conversation.appendAssistantErrorFeedback(
+            replyNodeId = replyNode.id,
+            targetMessageId = partialReply.id,
+            modelId = null,
+            errorFeedback = "生成失败：网络超时",
+            toolFailureReason = "timeout",
+        )
+
+        val texts = feedbackMessage.parts.filterIsInstance<UIMessagePart.Text>()
+        assertEquals(listOf("半截回答", "生成失败：网络超时"), texts.map { it.text })
+        assertTrue(!texts[0].isErrorFeedback())
+        assertTrue(texts[1].isErrorFeedback())
+    }
+
+    @Test
+    fun `error feedback is stripped from messages sent to the model`() {
+        val user = UIMessage.user("hi")
+        val conversation = conversationOf(user.toMessageNode())
+        val partial = UIMessage.assistant("半截回答")
+        val withPartial = conversation.copy(messageNodes = conversation.messageNodes + partial.toMessageNode())
+
+        val (afterPartial, _) = withPartial.appendAssistantErrorFeedback(
+            replyNodeId = withPartial.messageNodes.last().id,
+            targetMessageId = partial.id,
+            modelId = null,
+            errorFeedback = "生成失败",
+            toolFailureReason = "x",
+        )
+        val (afterOnlyFeedback, _) = afterPartial.copy(
+            messageNodes = afterPartial.messageNodes + UIMessage.user("again").toMessageNode()
+        ).appendAssistantErrorFeedback(
+            replyNodeId = Uuid.random(),
+            targetMessageId = null,
+            modelId = null,
+            errorFeedback = "又失败了",
+            toolFailureReason = "x",
+        )
+
+        val sent = afterOnlyFeedback.currentMessages.withoutErrorFeedback()
+
+        assertEquals(listOf("hi", "半截回答", "again"), sent.map { it.toText() })
+        assertTrue(sent.none { message -> message.parts.any { it.isErrorFeedback() } })
+    }
+
     private fun conversationOf(vararg nodes: MessageNode) =
         Conversation.ofId(Uuid.random()).copy(messageNodes = nodes.toList())
 

@@ -47,6 +47,7 @@ class CodeModeSessionManager(
     private val idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS,
     private val reaperIntervalMs: Long = DEFAULT_REAPER_INTERVAL_MS,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val maxWorkersPerWorkspace: Int = DEFAULT_MAX_WORKERS_PER_WORKSPACE,
 ) {
     private val workers = ConcurrentHashMap<CodeModeSessionKey, ManagedWorker>()
     private val keyLocks = ConcurrentHashMap<CodeModeSessionKey, Mutex>()
@@ -150,6 +151,33 @@ class CodeModeSessionManager(
 
     internal fun activeWorkerCount(): Int = workers.size
 
+    /**
+     * 拉起新 Worker 前，同一工作区的常驻 Worker 已到 [maxWorkersPerWorkspace] 个时，
+     * 按最近使用时间回收空闲的旧 Worker（正在执行的跳过）。
+     *
+     * 每个 Worker 都占着一条常驻 channel：多开几个会话就会把 SSH 连接的通道占满，
+     * 之后终端打不开、新的 Worker 也拉不起来，只能干等 [idleTimeoutMs] 到期回收。
+     * 被回收的会话下次执行会透明重建，并在结果里标注 `worker_evicted`。
+     */
+    internal fun makeRoomForWorker(key: CodeModeSessionKey): Int {
+        val sameWorkspace = workers.entries
+            .filter { (other, _) -> other.workspaceId == key.workspaceId && other != key }
+            .sortedBy { (_, worker) -> worker.lastUsedAtMs }
+        var excess = sameWorkspace.size + 1 - maxWorkersPerWorkspace
+        var evicted = 0
+        for ((otherKey, worker) in sameWorkspace) {
+            if (excess <= 0) break
+            if (keyLocks[otherKey]?.isLocked == true) continue
+            if (workers.remove(otherKey, worker)) {
+                worker.forceClose()
+                pendingResetReasons[otherKey] = "worker_evicted"
+                excess--
+                evicted++
+            }
+        }
+        return evicted
+    }
+
     fun releaseConversation(conversationId: Uuid) {
         for ((key, worker) in workers.entries.toList()) {
             if (key.conversationId == conversationId) {
@@ -245,6 +273,7 @@ class CodeModeSessionManager(
             }
 
             if (worker == null) {
+                makeRoomForWorker(key)
                 worker = spawnWorker(
                     key = key,
                     workspaceDir = workspaceDir,
@@ -272,6 +301,7 @@ class CodeModeSessionManager(
                 worker.forceClose()
                 resetReason = "worker_exited"
                 reused = false
+                makeRoomForWorker(key)
                 worker = spawnWorker(
                     key = key,
                     workspaceDir = workspaceDir,
@@ -397,5 +427,8 @@ class CodeModeSessionManager(
     companion object {
         const val DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000L
         const val DEFAULT_REAPER_INTERVAL_MS = 60 * 1000L
+
+        /** 单个工作区同时保留的常驻 Worker 上限，需小于 SSH 连接的常驻 channel 限额，给终端留出余量 */
+        const val DEFAULT_MAX_WORKERS_PER_WORKSPACE = 4
     }
 }

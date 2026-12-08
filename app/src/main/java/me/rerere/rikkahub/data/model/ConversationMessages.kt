@@ -2,6 +2,8 @@ package me.rerere.rikkahub.data.model
 
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
@@ -148,7 +150,7 @@ internal fun Conversation.appendAssistantErrorFeedback(
     } else {
         UIMessage(
             role = MessageRole.ASSISTANT,
-            parts = listOf(UIMessagePart.Text(errorFeedback)),
+            parts = listOf(errorFeedbackPart(errorFeedback)),
             modelId = modelId,
             finishedAt = finishedAt,
         )
@@ -156,13 +158,33 @@ internal fun Conversation.appendAssistantErrorFeedback(
     return upsertMessage(replyNodeId, updatedMessage) to updatedMessage
 }
 
-private fun List<UIMessagePart>.appendFeedbackText(feedback: String): List<UIMessagePart> {
-    val last = lastOrNull()
-    return if (last is UIMessagePart.Text && last.text.isNotBlank()) {
-        dropLast(1) + last.copy(text = "${last.text.trimEnd()}\n\n$feedback")
-    } else {
-        this + UIMessagePart.Text(feedback)
-    }
+/** 标记「这段文本是生成失败的错误反馈」的 metadata 键：只给用户看，组装请求时会被剔除 */
+private const val ERROR_FEEDBACK_METADATA_KEY = "rikkahub_error_feedback"
+
+/**
+ * 错误反馈单独成一个带标记的 Text part，不拼进模型已经输出的正文：
+ * 拼进去之后就分不清哪段是模型说的，下一轮会被当成助手自己的话发回给模型。
+ */
+private fun List<UIMessagePart>.appendFeedbackText(feedback: String): List<UIMessagePart> =
+    this + errorFeedbackPart(feedback)
+
+private fun errorFeedbackPart(feedback: String) = UIMessagePart.Text(
+    text = feedback,
+    metadata = buildJsonObject { put(ERROR_FEEDBACK_METADATA_KEY, true) },
+)
+
+internal fun UIMessagePart.isErrorFeedback(): Boolean =
+    this is UIMessagePart.Text &&
+        (metadata?.get(ERROR_FEEDBACK_METADATA_KEY) as? JsonPrimitive)?.booleanOrNull == true
+
+/**
+ * 去掉发给模型的消息里的错误反馈文本；只剩错误反馈的助手消息整条去掉。
+ * 错误反馈是客户端写给用户看的，不是模型的输出，留在上下文里会让模型复述或围绕报错推理。
+ */
+internal fun List<UIMessage>.withoutErrorFeedback(): List<UIMessage> = mapNotNull { message ->
+    if (message.parts.none { it.isErrorFeedback() }) return@mapNotNull message
+    val remaining = message.parts.filterNot { it.isErrorFeedback() }
+    if (remaining.isEmpty()) null else message.copy(parts = remaining)
 }
 
 private fun failToolByError(tool: UIMessagePart.Tool, reason: String): UIMessagePart.Tool = tool.copy(

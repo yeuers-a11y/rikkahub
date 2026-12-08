@@ -45,6 +45,51 @@ class CodeModeSessionManagerTest {
     }.getOrDefault(false)
 
     @Test
+    fun `workers beyond the per-workspace cap evict the least recently used idle one`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+        val clock = AtomicLong(1_000L)
+        val manager = CodeModeSessionManager(
+            idleTimeoutMs = 5 * 60 * 1000L,
+            clockMs = { clock.get() },
+            maxWorkersPerWorkspace = 2,
+        )
+        fun keyOf(workspaceId: String = "ws-cap") = CodeModeSessionKey(
+            conversationId = Uuid.random(),
+            workspaceId = workspaceId,
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+        )
+        suspend fun run(key: CodeModeSessionKey) = manager.execute(
+            key = key,
+            code = "1",
+            timeoutMillis = 10_000L,
+            allowedTools = emptyMap(),
+            startProcess = ::startHostProcess,
+        ).also { clock.addAndGet(1_000L) }
+
+        val oldest = keyOf()
+        val second = keyOf()
+        val otherWorkspace = keyOf("ws-other")
+        try {
+            assertTrue(run(oldest).ok)
+            assertTrue(run(second).ok)
+            assertTrue(run(otherWorkspace).ok)
+            assertEquals(3, manager.activeWorkerCount())
+
+            // 第三个会话落在同一工作区：回收最久没用的 oldest，另一个工作区不受影响
+            assertTrue(run(keyOf()).ok)
+            assertEquals(3, manager.activeWorkerCount())
+
+            val again = run(oldest)
+            assertTrue(again.ok)
+            assertFalse(again.reusedSession)
+            assertEquals("worker_evicted", again.resetReason)
+        } finally {
+            manager.closeAll()
+        }
+    }
+
+    @Test
     fun `python persistent worker reuses variables across turns, isolates stdout, handles reset and timeout recovery`() =
         runBlocking {
             assumeTrue("python3 not installed", hasCommand("python3"))

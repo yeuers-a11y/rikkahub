@@ -165,11 +165,8 @@ class ChatService(
     private sealed interface TurnResult {
         data class Finished(val reason: AgentFinishReason) : TurnResult
 
-        /** 重试后仍失败，已由助手消息直接向用户反馈错误详情 */
+        /** 重试后仍失败，已由助手消息直接向用户反馈错误详情（反馈文本不会再发给模型） */
         data object ErrorReported : TurnResult
-
-        /** 没能完成：错误已经报告给用户，消息队列也已暂停 */
-        data object Failed : TurnResult
     }
 
     private val conversationStore = object : ConversationStore {
@@ -570,7 +567,10 @@ class ChatService(
                 val result = if (queued.answer) runTurn(session) else null
 
                 queued.reply?.completeWith(runCatching {
-                    check(result != TurnResult.Failed) { context.getString(R.string.chat_page_voice_generation_failed) }
+                    // 失败时错误详情写进了助手消息，语音不能把它当成回复读出来
+                    check(result != TurnResult.ErrorReported) {
+                        context.getString(R.string.chat_page_voice_generation_failed)
+                    }
                     check((result as? TurnResult.Finished)?.reason !is AgentFinishReason.AwaitingApproval) {
                         context.getString(R.string.chat_page_voice_tool_approval)
                     }
@@ -919,6 +919,21 @@ class ChatService(
                         "or too large images; remove some of them or start a new conversation.",
                     e
                 ),
+                retryCount = stepRetries,
+            )
+            return TurnResult.ErrorReported
+        } catch (e: Throwable) {
+            // 其余 Error（StackOverflowError、NotImplementedError 等）也要收尾：
+            // 否则会话停在「生成中」、本轮内容不落库、Live Update 通知也不会取消
+            Log.e(TAG, "runTurn: unexpected error", e)
+            Logging.log(TAG, "runTurn: $e")
+            Logging.log(TAG, e.stackTraceToString())
+            deliverAssistantErrorFeedback(
+                session = session,
+                replyNodeId = currentReplyNodeId,
+                modelId = currentModelId,
+                senderName = senderName,
+                error = IllegalStateException("${e.javaClass.simpleName}: ${e.message.orEmpty()}".trimEnd(' ', ':'), e),
                 retryCount = stepRetries,
             )
             return TurnResult.ErrorReported
