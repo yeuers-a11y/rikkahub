@@ -50,7 +50,6 @@ import me.rerere.bettertext.markdown.TableCell
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.Image02
-import me.rerere.rikkahub.utils.escapeRangeTildes
 import me.rerere.ui.table.DataTable
 import kotlin.math.max
 import me.rerere.bettertext.markdown.Markdown as BetterMarkdown
@@ -79,18 +78,21 @@ fun MaterialMarkdown(
 ) {
     val merged = LocalTextStyle.current.merge(style)
     val resolved = merged.copy(color = merged.color.takeOrElse { LocalContentColor.current })
-    // GFM 把单个 ~ 当成删除线定界符，`3~4k ... 3~5` 会被误渲染成删除线，先转义数字区间
-    val renderedContent = remember(content) { content.escapeRangeTildes() }
+    // GFM 把单个 ~ 当成删除线定界符，`3~4k ... 3~5` 会被误渲染成删除线，解析前会先转义数字区间。
+    // 已完成的内容走全局缓存，消息滑出屏幕再滑回来不用在主线程重新解析
+    val document = rememberCachedMarkdownDocument(
+        content = content,
+        softBreakAsLineBreak = softBreakAsLineBreak,
+        streaming = streaming,
+    )
     // 插槽里的组件（代码块、表格工具栏等）用 Material 的 Text，让它们也拿到正文样式
     ProvideTextStyle(resolved) {
         BetterMarkdown(
-            content = renderedContent,
+            document = document,
             modifier = modifier,
             style = resolved,
             theme = theme,
             components = components,
-            softBreakAsLineBreak = softBreakAsLineBreak,
-            streaming = streaming,
             onLinkClick = onLinkClick,
         )
     }

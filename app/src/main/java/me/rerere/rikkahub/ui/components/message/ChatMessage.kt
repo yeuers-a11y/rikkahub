@@ -297,6 +297,7 @@ fun ChatMessage(
             EditedFilesList(
                 parts = message.parts,
                 assistant = assistant,
+                loading = loading,
             )
         }
 
@@ -359,7 +360,14 @@ private fun MessagePartsBlock(
     }
 
     // Render parts in original order (group thinking/tool as chain-of-thought)
-    val groupedParts = remember(parts) { parts.groupMessageParts() }
+    // 生成中 parts 每个分片都会变，只缓存已完成的消息
+    val groupedParts = remember(parts, loading) {
+        if (loading) {
+            parts.groupMessageParts()
+        } else {
+            MessageRenderCache.groupedParts.getOrPut(parts) { parts.groupMessageParts() }
+        }
+    }
 
     groupedParts.fastForEach { block ->
         when (block) {
@@ -480,12 +488,15 @@ private fun MessagePartsBlock(
                                         .padding(start = 24.dp)
                                         .smoothContentSize(),
                                 ) {
-                                    MarkdownBlock(
-                                        content = part.text.replaceRegexes(
+                                    val userContent = remember(part.text, assistant) {
+                                        part.text.replaceRegexes(
                                             assistant = assistant,
                                             scope = AssistantAffectScope.USER,
                                             visual = true,
-                                        ),
+                                        )
+                                    }
+                                    MarkdownBlock(
+                                        content = userContent,
                                         onClickCitation = handleClickCitation
                                     )
                                 }
@@ -568,8 +579,8 @@ private fun MessagePartsBlock(
                     }
 
                     is UIMessagePart.Image -> {
-                        val isImageLoading =
-                            part.url.isBlank() || part.url.matches(Regex("^data:image/[^;]*;base64,\\s*$"))
+                        // 只有很短的 data URL 才可能是空的 base64，大图不必整段跑正则
+                        val isImageLoading = part.url.isBlank() || (part.url.length < 256 && part.url.matches(EmptyBase64ImageRegex))
                         if (role == MessageRole.ASSISTANT) {
                             // 助手回复里的图片不套卡片，直接圆角占满聊天回复宽度展示，并接入 1 秒等高加载铺垫
                             ChatReplyImage(
@@ -644,6 +655,8 @@ private fun MessagePartsBlock(
         ChatMessageCitations(annotations = annotations)
     }
 }
+
+private val EmptyBase64ImageRegex = Regex("^data:image/[^;]*;base64,\\s*$")
 
 private val BubbleCorner = 24.dp
 private val BubbleTailCorner = 6.dp

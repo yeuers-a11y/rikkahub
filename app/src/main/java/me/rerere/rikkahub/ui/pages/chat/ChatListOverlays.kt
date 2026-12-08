@@ -20,6 +20,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -28,6 +35,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastCoerceAtLeast
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
@@ -69,6 +78,34 @@ internal fun ChatSuggestionsRow(
             }
         }
     }
+}
+
+/**
+ * 滚动停下后短暂显示的快速跳转按钮。
+ *
+ * 滚动状态只在这里读取：放在聊天列表里读的话，每次开始/停止滚动都会让整个列表重组一遍，
+ * 正好卡在手指刚开始滑的那一帧。
+ */
+@Composable
+internal fun BoxScope.AutoMessageJumper(
+    enabled: Boolean,
+    onLeft: Boolean,
+    scope: CoroutineScope,
+    state: LazyListState,
+) {
+    if (!enabled) return
+    var isRecentScroll by remember { mutableStateOf(false) }
+    LaunchedEffect(state) {
+        snapshotFlow { state.isScrollInProgress }.collectLatest { scrolling ->
+            if (scrolling) isRecentScroll = true
+            delay(1500)
+            isRecentScroll = false
+        }
+    }
+    val show by remember(state) {
+        derivedStateOf { isRecentScroll && !state.isScrollInProgress }
+    }
+    MessageJumper(show = show, onLeft = onLeft, scope = scope, state = state)
 }
 
 @Composable

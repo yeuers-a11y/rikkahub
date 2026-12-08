@@ -64,21 +64,32 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.uuid.Uuid
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.datastore.DisplaySetting
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.getAssistantOf
+import me.rerere.rikkahub.data.model.replaceRegexes
 import me.rerere.rikkahub.service.ChatError
 import me.rerere.rikkahub.data.ai.tools.CodeModeLiveStateRegistry
 import me.rerere.rikkahub.ui.components.message.ChatMessage
+import me.rerere.rikkahub.ui.components.message.splitMarkdownParagraphs
+import me.rerere.rikkahub.ui.components.richtext.MarkdownDocumentCache
 import me.rerere.rikkahub.ui.components.ui.ErrorCardsDisplay
 import me.rerere.rikkahub.ui.components.ui.Greeting
 import me.rerere.rikkahub.ui.components.ui.UIAvatar
@@ -88,6 +99,50 @@ import me.rerere.ui.components.ListSelectableItem
 
 private const val TAG = "ChatList"
 private const val ScrollBottomKey = "ScrollBottomKey"
+private const val NANOS_PER_60HZ_FRAME = 1_000_000_000f / 60f
+private const val FOLLOW_DAMPING_PER_60HZ_FRAME = 0.24f
+private const val MIN_FOLLOW_STEP_PER_60HZ_FRAME = 1.5f
+
+/**
+ * 按聊天页实际传给 Markdown 的内容预解析，最新的消息优先。
+ * 在后台线程调用；每条消息之间检查取消，会话切换或消息变化时能立即停下。
+ */
+private suspend fun prewarmMessageMarkdown(
+    nodes: List<MessageNode>,
+    assistant: Assistant?,
+    displaySetting: DisplaySetting,
+) {
+    var budget = PREWARM_CHAR_BUDGET
+    for (i in nodes.indices.reversed()) {
+        currentCoroutineContext().ensureActive()
+        val message = nodes[i].currentMessage
+        val scope = when (message.role) {
+            MessageRole.USER -> AssistantAffectScope.USER
+            MessageRole.ASSISTANT -> AssistantAffectScope.ASSISTANT
+            else -> continue
+        }
+        for (part in message.parts) {
+            if (part !is UIMessagePart.Text || part.text.isEmpty()) continue
+            val content = part.text.replaceRegexes(assistant = assistant, scope = scope, visual = true)
+            val contents = if (
+                scope == AssistantAffectScope.ASSISTANT &&
+                displaySetting.showAssistantBubble &&
+                displaySetting.splitAssistantBubbleByParagraph
+            ) {
+                splitMarkdownParagraphs(content).ifEmpty { listOf(content) }
+            } else {
+                listOf(content)
+            }
+            for (text in contents) {
+                budget -= text.length
+                if (budget < 0) return
+                runCatching { MarkdownDocumentCache.prewarm(text) }
+            }
+        }
+    }
+}
+
+private const val PREWARM_CHAR_BUDGET = 1_500_000
 
 @Composable
 fun ChatList(
@@ -257,7 +312,6 @@ private fun ChatListNormal(
     selectionState: ChatSelectionState,
 ) {
     val scope = rememberCoroutineScope()
-    var isRecentScroll by remember { mutableStateOf(false) }
     val conversationUpdated by rememberUpdatedState(conversation)
     val codeModeLiveState by remember(conversation.id) {
         CodeModeLiveStateRegistry.flowFor(conversation.id)
@@ -365,11 +419,19 @@ private fun ChatListNormal(
             }
         }
 
-        // 停在底部时采用逐帧阻尼平滑跟随，消除单帧硬跳 24px 导致的上下抽搐
+        // 停在底部时采用逐帧阻尼平滑跟随，消除单帧硬跳 24px 导致的上下抽搐。
+        // 阻尼按真实帧间隔折算：60Hz 下每帧追 24%，90/120Hz 下每帧追得少一些，整体跟随速度和刷新率无关
         LaunchedEffect(state, showBottomStatus, scrollAnchor.nodeId, followBottomSticky) {
             if (!showBottomStatus || scrollAnchor.nodeId != null || !followBottomSticky) return@LaunchedEffect
+            var lastFrameNanos = 0L
             while (activeFollowState && scrollAnchor.nodeId == null && followBottomSticky) {
-                withFrameNanos { }
+                val frameNanos = withFrameNanos { it }
+                val frames60 = if (lastFrameNanos == 0L) {
+                    1f
+                } else {
+                    ((frameNanos - lastFrameNanos) / NANOS_PER_60HZ_FRAME).coerceIn(0.25f, 4f)
+                }
+                lastFrameNanos = frameNanos
                 if (state.isScrollInProgress) continue
                 val overflow = state.layoutInfo.visibleItemsInfo.bottomOverflowPx()
                 when {
@@ -377,22 +439,27 @@ private fun ChatListNormal(
                         state.requestScrollToItem(conversationUpdated.messageNodes.lastIndex + 10)
                     }
                     overflow > 1 -> {
-                        val step = (overflow * 0.24f).coerceAtLeast(1.5f).coerceAtMost(overflow.toFloat())
+                        val factor = 1f - (1f - FOLLOW_DAMPING_PER_60HZ_FRAME).pow(frames60)
+                        val step = (overflow * factor)
+                            .coerceAtLeast(MIN_FOLLOW_STEP_PER_60HZ_FRAME * frames60)
+                            .coerceAtMost(overflow.toFloat())
                         state.scrollBy(step)
                     }
                 }
             }
         }
 
-        // 判断最近是否滚动
-        LaunchedEffect(state.isScrollInProgress) {
-            if (state.isScrollInProgress) {
-                isRecentScroll = true
-                delay(1500)
-                isRecentScroll = false
-            } else {
-                delay(1500)
-                isRecentScroll = false
+        // 后台预解析消息的 Markdown：从最新的消息往前，滑到哪条都能直接拿到解析结果，不在主线程现解析
+        LaunchedEffect(conversation.id, conversation.messageNodes.size, loading, assistant, settings.displaySetting) {
+            val nodes = conversationUpdated.messageNodes
+            val skipLast = loading
+            val displaySetting = settings.displaySetting
+            withContext(Dispatchers.Default) {
+                prewarmMessageMarkdown(
+                    nodes = if (skipLast) nodes.dropLast(1) else nodes,
+                    assistant = assistant,
+                    displaySetting = displaySetting,
+                )
             }
         }
 
@@ -663,12 +730,12 @@ private fun ChatListNormal(
 
             val captureProgress = LocalScrollCaptureInProgress.current
 
-            // 消息快速跳转
-            MessageJumper(
-                show = isRecentScroll && !state.isScrollInProgress && settings.displaySetting.showMessageJumper && !captureProgress,
+            // 消息快速跳转；滚动状态只在它内部读取，滑动时不会带着整个列表重组
+            AutoMessageJumper(
+                enabled = settings.displaySetting.showMessageJumper && !captureProgress,
                 onLeft = settings.displaySetting.messageJumperOnLeft,
                 scope = scope,
-                state = state
+                state = state,
             )
 
             // Suggestion

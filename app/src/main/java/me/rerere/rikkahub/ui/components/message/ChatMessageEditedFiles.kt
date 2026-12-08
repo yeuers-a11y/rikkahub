@@ -658,14 +658,24 @@ private fun WorkspaceFileTypeIcon(
 internal fun EditedFilesList(
     parts: List<UIMessagePart>,
     assistant: Assistant?,
+    loading: Boolean = false,
 ) {
     val workspaceId = assistant?.workspaceId?.toString() ?: return
     val workspaceRepository: WorkspaceRepository = koinInject()
-    val workspaceDir by produceState<String?>(initialValue = null, workspaceId) {
-        value = runCatching { workspaceRepository.layout(workspaceId)?.workspaceDir }.getOrNull()
+    val workspaceDir by produceState(initialValue = MessageRenderCache.workspaceDirs[workspaceId], workspaceId) {
+        val dir = runCatching { workspaceRepository.layout(workspaceId)?.workspaceDir }.getOrNull()
+        if (dir != null) MessageRenderCache.workspaceDirs[workspaceId] = dir
+        value = dir
     }
-    val candidateFiles = remember(parts, workspaceDir) {
-        collectFallbackWorkspaceFilePaths(parts, workspaceDir)
+    // 要解析工具输出 JSON、扫描正文，滑回屏幕时复用；生成中 parts 每个分片都会变，不缓存
+    val candidateFiles = remember(parts, workspaceDir, loading) {
+        if (loading) {
+            collectFallbackWorkspaceFilePaths(parts, workspaceDir)
+        } else {
+            MessageRenderCache.fallbackWorkspaceFiles.getOrPut(parts, workspaceDir) {
+                collectFallbackWorkspaceFilePaths(parts, workspaceDir)
+            }
+        }
     }
     if (candidateFiles.isEmpty()) return
 

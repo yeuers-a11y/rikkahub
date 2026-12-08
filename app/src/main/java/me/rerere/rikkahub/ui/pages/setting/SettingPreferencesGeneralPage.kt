@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.pages.setting
 
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -32,6 +33,7 @@ import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceLabel
 import me.rerere.rikkahub.ui.components.ui.switchItem
 import me.rerere.rikkahub.ui.hooks.rememberSharedPreferenceBoolean
 import me.rerere.rikkahub.ui.theme.CustomColors
+import me.rerere.rikkahub.utils.DisplayRefreshRate
 import me.rerere.rikkahub.utils.plus
 import org.koin.androidx.compose.koinViewModel
 
@@ -105,6 +107,39 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
                                     ChatScrollMode.PIN_MESSAGE -> stringResource(R.string.setting_display_page_chat_scroll_mode_pin)
                                     ChatScrollMode.FOLLOW_REPLY -> stringResource(R.string.setting_display_page_chat_scroll_mode_follow)
                                 },
+                                selected = selected,
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                val activity = LocalActivity.current
+                // 只列出当前屏幕在当前分辨率下真正支持的档位
+                val refreshRates = remember(activity) {
+                    activity?.let { DisplayRefreshRate.supportedRates(it) }.orEmpty()
+                }
+                CardGroup {
+                    formItem(
+                        headlineContent = { Text("屏幕刷新率") },
+                        supportingContent = {
+                            Text(
+                                if (refreshRates.size > 1) {
+                                    "部分系统默认把应用限制在 60Hz，选择更高档位可让滑动更跟手，耗电会略有增加"
+                                } else {
+                                    "当前屏幕只支持一种刷新率"
+                                },
+                            )
+                        },
+                    ) {
+                        ConnectedChoiceButtons(
+                            options = listOf(DisplayRefreshRate.FOLLOW_SYSTEM) + refreshRates,
+                            selected = displaySetting.preferredRefreshRate,
+                            onSelect = { updateDisplaySetting(displaySetting.copy(preferredRefreshRate = it)) },
+                        ) { rate, selected ->
+                            ConnectedChoiceLabel(
+                                text = if (rate == DisplayRefreshRate.FOLLOW_SYSTEM) "跟随系统" else "${rate}Hz",
                                 selected = selected,
                             )
                         }

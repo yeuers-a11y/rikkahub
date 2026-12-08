@@ -223,6 +223,8 @@ data class DisplaySetting(
     val enableVolumeKeyScroll: Boolean = false,
     val volumeKeyScrollRatio: Float = 1.0f,
     val conversationSortOrder: ConversationSortOrder = ConversationSortOrder.UPDATE_TIME,
+    // 屏幕刷新率偏好（Hz），0 表示跟随系统
+    val preferredRefreshRate: Int = 0,
 )
 
 @Serializable

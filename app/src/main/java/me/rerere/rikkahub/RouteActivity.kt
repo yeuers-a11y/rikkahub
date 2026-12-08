@@ -35,6 +35,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.res.stringResource
@@ -139,6 +140,7 @@ import me.rerere.rikkahub.ui.pages.translator.TranslatorPage
 import me.rerere.rikkahub.ui.pages.webview.WebViewPage
 import me.rerere.rikkahub.ui.theme.RikkahubTheme
 import me.rerere.rikkahub.utils.CrashHandler
+import me.rerere.rikkahub.utils.DisplayRefreshRate
 import me.rerere.rikkahub.utils.StartupTrace
 import me.rerere.rikkahub.utils.openUsageAccessSettings
 import okhttp3.OkHttpClient
@@ -310,6 +312,13 @@ class RouteActivity : ComponentActivity() {
             }
         }
         val migrationState by DatabaseMigrationTracker.state.collectAsStateWithLifecycle()
+
+        // 刷新率偏好；配置变化（折叠屏切换屏幕、旋转）后当前屏幕的显示模式可能变了，重新挑一次
+        val preferredRefreshRate = settings.displaySetting.preferredRefreshRate
+        val configuration = LocalConfiguration.current
+        LaunchedEffect(preferredRefreshRate, configuration) {
+            DisplayRefreshRate.apply(this@RouteActivity, preferredRefreshRate)
+        }
 
         val startScreen = Screen.Chat(
             id = if (readBooleanPreference("create_new_conversation_on_start", true)) {

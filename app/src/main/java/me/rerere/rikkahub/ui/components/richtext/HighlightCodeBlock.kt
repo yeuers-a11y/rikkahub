@@ -73,7 +73,6 @@ import kotlinx.datetime.toLocalDateTime
 import me.rerere.bettertext.highlight.HighlightTextColorPalette
 import me.rerere.bettertext.highlight.buildHighlightText
 import me.rerere.bettertext.highlight.CodeHighlighter
-import me.rerere.bettertext.highlight.rememberHighlightedCode
 import me.rerere.bettertext.text.BetterText
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ArrowDown01
@@ -237,6 +236,7 @@ fun HighlightCodeBlock(
                                     language = language,
                                     textStyle = textStyle,
                                     colorPalette = colorPalette,
+                                    cacheable = completeCodeBlock,
                                 )
                             }
                             else -> {
@@ -249,6 +249,7 @@ fun HighlightCodeBlock(
                                     autoWrap = autoWrap,
                                     showLineNumbers = showLineNumbers,
                                     scrollState = scrollState,
+                                    cacheable = completeCodeBlock,
                                 )
                             }
                         }
@@ -320,6 +321,7 @@ private fun CodeBlockWithLineNumbersWrapped(
     language: String,
     textStyle: TextStyle,
     colorPalette: HighlightTextColorPalette,
+    cacheable: Boolean,
 ) {
     val lineNumberWidth = remember(displayLines.size) {
         displayLines.size.toString().length
@@ -342,7 +344,7 @@ private fun CodeBlockWithLineNumbersWrapped(
                         modifier = Modifier.padding(end = 8.dp)
                     )
                     BetterText(
-                        text = rememberHighlightedCode(line, language, colorPalette),
+                        text = rememberCachedHighlightedCode(line, language, colorPalette, cacheable),
                         style = codeStyle,
                         modifier = Modifier.weight(1f)
                     )
@@ -362,6 +364,7 @@ private fun CodeBlockDefault(
     autoWrap: Boolean,
     showLineNumbers: Boolean,
     scrollState: ScrollState,
+    cacheable: Boolean,
 ) {
     Row(
         modifier = Modifier.then(
@@ -396,7 +399,7 @@ private fun CodeBlockDefault(
         // 代码列：在横向滚动里宽度不受限，不会折行；自动换行时按可用宽度折行
         SelectableContent {
             BetterText(
-                text = rememberHighlightedCode(displayCode, language, colorPalette),
+                text = rememberCachedHighlightedCode(displayCode, language, colorPalette, cacheable),
                 modifier = Modifier.animateContentSize(),
                 style = codeTextStyle(textStyle),
             )
