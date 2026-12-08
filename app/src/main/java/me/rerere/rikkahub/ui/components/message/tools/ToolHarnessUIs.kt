@@ -1,5 +1,12 @@
 package me.rerere.rikkahub.ui.components.message.tools
 
+import androidx.compose.material3.MaterialShapes
+import androidx.compose.material3.toShape
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -1324,17 +1331,42 @@ internal fun CodeModeLiveApprovalDialog(
 ) {
     AlertDialog(
         onDismissRequest = { /* 明确要求用户点击拒绝或允许，避免误触外部意外中断脚本 */ },
+        icon = {
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(MaterialShapes.Cookie9Sided.toShape())
+                    .background(MaterialTheme.colorScheme.tertiaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = HugeIcons.Tools,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.size(24.dp),
+                )
+            }
+        },
         title = {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 Text(
                     text = "代码模式请求执行工具",
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.titleLarge,
                 )
-                Text(
-                    text = formatDisplayToolName(approval.toolName),
-                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
-                    color = MaterialTheme.colorScheme.primary,
-                )
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                ) {
+                    Text(
+                        text = formatDisplayToolName(approval.toolName),
+                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    )
+                }
             }
         },
         text = {
@@ -1342,12 +1374,14 @@ internal fun CodeModeLiveApprovalDialog(
                 modifier = Modifier
                     .heightIn(max = 280.dp)
                     .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    text = "当前脚本已暂停（超时倒计时已冻结），确认参数无误后再放行：",
-                    style = MaterialTheme.typography.bodySmall,
+                    text = "脚本已暂停，超时倒计时已冻结。确认参数无误后再放行。",
+                    style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
                 )
                 HighlightCodeBlock(
                     code = JsonInstantPretty.encodeToString(approval.arguments),
@@ -1356,19 +1390,26 @@ internal fun CodeModeLiveApprovalDialog(
                 )
             }
         },
+        // 拒绝 / 允许并排全宽；允许即本脚本内后续同类调用都放行
         confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                FilledTonalButton(onClick = { onDecision(CodeModeApprovalDecision.ALLOW_ONCE) }) {
-                    Text("仅本次允许")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = { onDecision(CodeModeApprovalDecision.DENY) },
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("拒绝")
                 }
-                FilledTonalButton(onClick = { onDecision(CodeModeApprovalDecision.ALLOW_FOR_SCRIPT) }) {
-                    Text("本脚本允许")
+                Button(
+                    onClick = { onDecision(CodeModeApprovalDecision.ALLOW_FOR_SCRIPT) },
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("允许")
                 }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = { onDecision(CodeModeApprovalDecision.DENY) }) {
-                Text("拒绝", color = MaterialTheme.colorScheme.error)
             }
         },
     )

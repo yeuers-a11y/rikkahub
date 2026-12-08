@@ -377,40 +377,39 @@ private fun MessagePartsBlock(
                         }
                     }
                 }
-                if (visibleSteps.isNotEmpty()) {
-                    ChainOfThought(
-                        modifier = Modifier.animateContentSize(),
-                        steps = visibleSteps,
-                        collapsedVisibleCount = visibleSteps.size,
-                        collapsedAdaptiveWidth = false,
-                        cardColors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
-                        ),
-                    ) { step ->
-                        when (step) {
-                            is ThinkingStep.ReasoningStep -> Unit
-
-                            is ThinkingStep.ToolStep -> {
-                                key(step.tool.toolCallId.ifBlank { step.hashCode().toString() }) {
-                                    ChatMessageToolStep(
-                                        tool = step.tool,
-                                        loading = loading && !step.tool.isExecuted,
-                                        assistant = assistant,
-                                        conversationId = conversationId,
-                                        onToolApproval = onToolApproval,
-                                        onToolAnswer = onToolAnswer,
-                                    )
-                                }
+                // 审批与询问各自成卡，通知仍用轻量时间线样式
+                visibleSteps.fastForEach { step ->
+                    when (step) {
+                        is ThinkingStep.ToolStep -> key(step.tool.toolCallId.ifBlank { step.hashCode().toString() }) {
+                            if (step.tool.toolName == ASK_USER_TOOL_NAME) {
+                                AskUserCard(
+                                    tool = step.tool,
+                                    loading = loading && !step.tool.isExecuted,
+                                    onToolAnswer = onToolAnswer,
+                                )
+                            } else {
+                                ToolApprovalCard(
+                                    tool = step.tool,
+                                    assistant = assistant,
+                                    conversationId = conversationId,
+                                    onToolApproval = onToolApproval,
+                                )
                             }
-
-                            is ThinkingStep.ServerToolStep -> {
-                                key(step.tool.toolCallId.ifBlank { step.hashCode().toString() }) {
-                                    ChatMessageServerToolStep(tool = step.tool)
-                                }
-                            }
-
-                            is ThinkingStep.NoticeStep -> ChatMessageNoticeStep(notice = step.notice)
                         }
+
+                        is ThinkingStep.NoticeStep -> ChainOfThought(
+                            modifier = Modifier.animateContentSize(),
+                            steps = listOf(step),
+                            collapsedVisibleCount = 1,
+                            collapsedAdaptiveWidth = false,
+                            cardColors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = settings.displaySetting.bubbleOpacity),
+                            ),
+                        ) { notice ->
+                            ChatMessageNoticeStep(notice = notice.notice)
+                        }
+
+                        else -> Unit
                     }
                 }
             }
