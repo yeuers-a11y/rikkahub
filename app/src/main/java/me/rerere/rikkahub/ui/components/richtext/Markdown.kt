@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.ui.components.richtext
 
 import android.content.ClipData
+import android.content.Context
+import android.content.Intent
 import android.graphics.Canvas
 import android.graphics.Paint
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -63,6 +65,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import androidx.core.net.toUri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -73,6 +76,7 @@ import kotlinx.datetime.toLocalDateTime
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Download04
+import me.rerere.hugeicons.stroke.Share08
 import me.rerere.hugeicons.stroke.Table01
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkahub.data.datastore.Settings
@@ -83,6 +87,9 @@ import me.rerere.rikkahub.ui.context.LocalWorkspaceId
 import me.rerere.rikkahub.ui.modifier.onClick
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import me.rerere.bettertext.latex.LatexInline
 import me.rerere.bettertext.markdown.InlineDecoration
 import me.rerere.bettertext.markdown.MarkdownBlock
@@ -455,7 +462,7 @@ private fun TableCard(table: MarkdownBlock.Table) {
             scope.launch {
                 try {
                     context.contentResolver.openOutputStream(it)?.use { outputStream ->
-                        outputStream.write(tableCsv.toByteArray())
+                        outputStream.write(tableCsv.toCsvBytes())
                     }
                 } catch (e: Exception) {
                     e.printStackTrace()
@@ -469,6 +476,14 @@ private fun TableCard(table: MarkdownBlock.Table) {
             RichCardTitle(
                 icon = HugeIcons.Table01,
                 title = "表格 · ${table.rows.size} 行",
+            )
+            RichCardAction(
+                icon = HugeIcons.Share08,
+                contentDescription = "Share",
+                onClick = {
+                    hapticFeedback.performHapticFeedback(HapticFeedbackType.ContextClick)
+                    scope.launch { context.shareTableCsv(tableCsv) }
+                },
             )
             RichCardAction(
                 icon = HugeIcons.Download04,
@@ -510,6 +525,29 @@ private fun TableCard(table: MarkdownBlock.Table) {
             shape = RectangleShape,
         )
     }
+}
+
+// 带 UTF-8 BOM，Excel / WPS 直接打开中文不乱码
+private fun String.toCsvBytes(): ByteArray = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + toByteArray(Charsets.UTF_8)
+
+/**
+ * 把表格写成 CSV 放进缓存目录，再交给系统分享面板；每次分享前清掉上一份，避免缓存堆积。
+ */
+private suspend fun Context.shareTableCsv(csv: String) {
+    val file = withContext(Dispatchers.IO) {
+        val dir = File(cacheDir, "shared_tables").apply { mkdirs() }
+        dir.listFiles()?.forEach { it.delete() }
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        File(dir, "table_$stamp.csv").apply { writeBytes(csv.toCsvBytes()) }
+    }
+    val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/csv"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        putExtra(Intent.EXTRA_SUBJECT, file.name)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    runCatching { startActivity(Intent.createChooser(intent, null)) }
 }
 
 // 构建CSV内容，对包含逗号/引号/换行的字段进行转义
