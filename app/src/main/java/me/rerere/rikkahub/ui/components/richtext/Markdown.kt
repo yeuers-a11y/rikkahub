@@ -71,8 +71,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.datetime.TimeZone
-import kotlinx.datetime.toLocalDateTime
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Download04
@@ -86,7 +84,10 @@ import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.context.LocalWorkspaceId
 import me.rerere.rikkahub.ui.modifier.onClick
 import me.rerere.rikkahub.ui.theme.JetbrainsMono
+import me.rerere.rikkahub.utils.XLSX_MIME_TYPE
+import me.rerere.rikkahub.utils.writeXlsx
 import java.io.File
+import java.io.OutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -103,7 +104,6 @@ import me.rerere.bettertext.text.InlineAlign
 import me.rerere.bettertext.text.InlineMetrics
 import org.koin.compose.koinInject
 import kotlin.math.roundToInt
-import kotlin.time.Clock
 
 @Preview(showBackground = true)
 @Composable
@@ -451,18 +451,17 @@ private fun TableCard(table: MarkdownBlock.Table) {
         }
     }
 
-    val tableCsv = remember(table) { buildTableCsv(table) }
     // HTML 写出的表格没有 Markdown 源码，复制时退回到 CSV
-    val tableText = table.source ?: tableCsv
+    val tableText = remember(table) { table.source ?: buildTableCsv(table) }
 
     val createDocumentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("text/csv")
+        contract = ActivityResultContracts.CreateDocument(XLSX_MIME_TYPE)
     ) { uri ->
         uri?.let {
-            scope.launch {
+            scope.launch(Dispatchers.IO) {
                 try {
                     context.contentResolver.openOutputStream(it)?.use { outputStream ->
-                        outputStream.write(tableCsv.toCsvBytes())
+                        table.writeXlsxTo(outputStream)
                     }
                 } catch (e: Exception) {
                     e.printStackTrace()
@@ -482,18 +481,14 @@ private fun TableCard(table: MarkdownBlock.Table) {
                 contentDescription = "Share",
                 onClick = {
                     hapticFeedback.performHapticFeedback(HapticFeedbackType.ContextClick)
-                    scope.launch { context.shareTableCsv(tableCsv) }
+                    scope.launch { context.shareTableXlsx(table) }
                 },
             )
             RichCardAction(
                 icon = HugeIcons.Download04,
                 contentDescription = "Download",
                 onClick = {
-                    createDocumentLauncher.launch(
-                        "table_${
-                            Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
-                        }.csv"
-                    )
+                    createDocumentLauncher.launch("table_${tableFileStamp()}.xlsx")
                 },
             )
             AnimatedContent(
@@ -527,22 +522,30 @@ private fun TableCard(table: MarkdownBlock.Table) {
     }
 }
 
-// 带 UTF-8 BOM，Excel / WPS 直接打开中文不乱码
-private fun String.toCsvBytes(): ByteArray = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + toByteArray(Charsets.UTF_8)
+private fun tableFileStamp(): String = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+
+private fun MarkdownBlock.Table.writeXlsxTo(out: OutputStream) {
+    writeXlsx(
+        header = header.map { it.content.plainText() },
+        rows = rows.map { row -> row.map { it.content.plainText() } },
+        out = out,
+    )
+}
 
 /**
- * 把表格写成 CSV 放进缓存目录，再交给系统分享面板；每次分享前清掉上一份，避免缓存堆积。
+ * 把表格写成 XLSX 放进缓存目录，再交给系统分享面板；每次分享前清掉上一份，避免缓存堆积。
  */
-private suspend fun Context.shareTableCsv(csv: String) {
+private suspend fun Context.shareTableXlsx(table: MarkdownBlock.Table) {
     val file = withContext(Dispatchers.IO) {
         val dir = File(cacheDir, "shared_tables").apply { mkdirs() }
         dir.listFiles()?.forEach { it.delete() }
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        File(dir, "table_$stamp.csv").apply { writeBytes(csv.toCsvBytes()) }
+        File(dir, "table_${tableFileStamp()}.xlsx").apply {
+            outputStream().use { table.writeXlsxTo(it) }
+        }
     }
     val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
     val intent = Intent(Intent.ACTION_SEND).apply {
-        type = "text/csv"
+        type = XLSX_MIME_TYPE
         putExtra(Intent.EXTRA_STREAM, uri)
         putExtra(Intent.EXTRA_SUBJECT, file.name)
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
