@@ -70,7 +70,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Flowchart01
 import me.rerere.hugeicons.stroke.FunctionSquare
 import me.rerere.hugeicons.stroke.Image02
-import me.rerere.hugeicons.stroke.Table01
+import me.rerere.hugeicons.stroke.LayoutTable02
 import me.rerere.rikkahub.ui.components.ui.ImagePreviewDialog
 import me.rerere.rikkahub.ui.modifier.shimmer
 import me.rerere.ui.components.LocalExportContext
@@ -1129,7 +1129,7 @@ internal fun RichBlockLoadingCard(
     val barShape = RoundedCornerShape(6.dp)
 
     val (icon, title, status) = when (type) {
-        PendingRichBlockType.TABLE -> Triple(HugeIcons.Table01, "表格", "正在整理数据")
+        PendingRichBlockType.TABLE -> Triple(HugeIcons.LayoutTable02, "表格", "正在整理数据")
         PendingRichBlockType.MATH -> Triple(HugeIcons.FunctionSquare, "公式", "正在排版公式")
         PendingRichBlockType.DIAGRAM -> Triple(HugeIcons.Flowchart01, "图表", "正在绘制图示")
     }

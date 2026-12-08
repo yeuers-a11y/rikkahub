@@ -75,8 +75,8 @@ import kotlinx.coroutines.withContext
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Download04
+import me.rerere.hugeicons.stroke.LayoutTable02
 import me.rerere.hugeicons.stroke.Share08
-import me.rerere.hugeicons.stroke.Table01
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -488,7 +488,7 @@ private fun TableCard(table: MarkdownBlock.Table) {
     RichCard(
         header = {
             RichCardTitle(
-                icon = HugeIcons.Table01,
+                icon = HugeIcons.LayoutTable02,
                 title = "表格 · ${table.rows.size} 行",
             )
             RichCardAction(
