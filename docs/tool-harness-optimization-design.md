@@ -324,7 +324,9 @@ enum class CodeModeApprovalDecision {
    - 列表展示每条操作的 `summary`、工具名与可展开的 JSON 参数，默认全选且支持单独取消勾选；
    - 点击「确认执行已选（N 项）」后，客户端按序执行选中工具并在卡片内实时回显每项结果，无需多轮 LLM 往返。
 
-### 4.3 本地轻量可观测性（`ToolHarnessMetrics`）
+### 4.3 本地轻量可观测性（`ToolHarnessMetrics`，已移除）
+
+> 已移除：统计只存在内存里，也没有任何页面或接口读取，进程重启即丢失，等于空转，故整体删除。
 
 纯本地内存/JSON 环形统计（无外部上报），用于量化调优词典、Pinned 清单与工具 `note`：
 - `search_tools`：总检索数、零命中率、Top 10 零命中 query；
@@ -341,7 +343,7 @@ enum class CodeModeApprovalDecision {
 2. **PR 2（P0 按需加载提速）**：`OnDemandTools.kt` 极简签名目录、`compact` 详情、依赖自动展开、`call_tool` 批量并发、Pinned 工具与 `RemoteConfigSchema` 扩展、零命中自动别名沉淀。
 3. **PR 3（P1 代码模式协议与自省）**：`CodeModeBridge.kt` RPC v2（`inspect` / `progress` / `emit`）、JS `callToolsParallel`、单次超时与只读重试、`WorkspaceRepository` 运行时预探测缓存。
 4. **PR 4（P1 交互 UI 升级）**：`ToolHarnessUIs.kt` 流式进度卡片与直出图片/文件渲染。
-5. **PR 5（P2 常驻与审批闭环）**：`CodeModeSessionManager` 常驻 REPL Worker、`PausableDeadline` + 挂起式实时审批、`stage_action` 批量确认面板与 `ToolHarnessMetrics`。
+5. **PR 5（P2 常驻与审批闭环）**：`CodeModeSessionManager` 常驻 REPL Worker、`PausableDeadline` + 挂起式实时审批、`stage_action` 批量确认面板（`ToolHarnessMetrics` 后已移除）。
 
 ### 5.2 核心单测与验收清单
 

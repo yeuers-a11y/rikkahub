@@ -1080,7 +1080,7 @@ class OnDemandToolsTest {
     }
 
     @Test
-    fun `call_tool normalizes drifted numeric-looking string codes across single, batch, approval, and metrics`() =
+    fun `call_tool normalizes drifted numeric-looking string codes across single, batch, and approval`() =
         runBlocking {
             val capturedArgs = mutableListOf<JsonObject>()
             val approvalSeenArgs = mutableListOf<JsonObject>()
@@ -1122,11 +1122,10 @@ class OnDemandToolsTest {
                     listOf(UIMessagePart.Text("""{"closing":3200,"code":"${obj["subject_code"]!!.jsonPrimitive.content}"}"""))
                 },
             )
-            val metrics = ToolHarnessMetrics()
             val catalog = listOf(
                 CatalogToolEntry(queryLedger, server = "Finance", shortName = "query_ledger_detail", deferred = true),
             )
-            val callTool = createOnDemandTools(catalog, codeModeEnabled = true, metrics = metrics)
+            val callTool = createOnDemandTools(catalog, codeModeEnabled = true)
                 .first { it.name == CALL_TOOL_NAME }
 
             // 1. needsApproval receives normalized args (122114 -> "122114")
@@ -1161,13 +1160,7 @@ class OnDemandToolsTest {
             assertEquals("202601", capturedArgs.last()["from_period"]!!.jsonPrimitive.content)
             assertTrue(capturedArgs.last()["from_period"]!!.jsonPrimitive.isString)
 
-            // 4. Metrics recorded all coercions for observability
-            val snap = metrics.snapshot()
-            val toolMetric = snap.toolStats.first { it.toolName == "mcp__Finance__query_ledger_detail" }
-            assertEquals(5L, toolMetric.argumentCoercions)
-            assertTrue(snap.topArgumentCoercions.any { it.first.contains("subject_code: integer->string") })
-
-            // 5. Truly invalid non-coercible arguments are still rejected with value preview
+            // 4. Truly invalid non-coercible arguments are still rejected with value preview
             try {
                 callTool.execute(
                     buildJsonObject {

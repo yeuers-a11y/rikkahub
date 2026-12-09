@@ -28,7 +28,6 @@ import me.rerere.rikkahub.utils.JsonInstant
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.ceil
-import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
 const val SEARCH_TOOLS_NAME = "search_tools"
@@ -342,7 +341,6 @@ internal fun createOnDemandTools(
     codeModeEnabled: Boolean,
     synonymMap: Map<String, List<String>> = emptyMap(),
     sharedState: SharedToolCatalogState? = null,
-    metrics: ToolHarnessMetrics = ToolHarnessMetrics.global,
     clockMs: () -> Long = { System.currentTimeMillis() },
     onUpdateToolMetadata: (
         suspend (
@@ -434,14 +432,12 @@ internal fun createOnDemandTools(
             state = state,
             deferredEntries = deferredEntries,
             codeModeEnabled = codeModeEnabled,
-            metrics = metrics,
             onQueryExecuted = ::recordRecentQuery,
             onExactNamesResolved = ::autoPersistAliasesForResolvedTools,
         ),
         buildCallToolTool(
             state = state,
             codeModeEnabled = codeModeEnabled,
-            metrics = metrics,
             onToolCalledSuccessfully = { entry -> autoPersistAliasesForResolvedTools(listOf(entry)) },
         ),
         buildAnnotateTool(
@@ -488,7 +484,6 @@ private fun buildSearchToolsTool(
     state: SharedToolCatalogState,
     deferredEntries: List<CatalogToolEntry>,
     codeModeEnabled: Boolean,
-    metrics: ToolHarnessMetrics,
     onQueryExecuted: (query: String, matched: List<CatalogToolEntry>, totalMatched: Int) -> Unit,
     onExactNamesResolved: suspend (List<CatalogToolEntry>) -> Unit,
 ): Tool {
@@ -611,7 +606,6 @@ private fun buildSearchToolsTool(
             )
             val matched = searchResult.entries
             if (query.isNotBlank()) {
-                metrics.recordSearch(query, searchResult.totalMatched)
                 onQueryExecuted(query, matched, searchResult.totalMatched)
             } else if (names.isNotEmpty()) {
                 val primaryResolved = matched.filterNot { it.tool.name in searchResult.dependencyOf }
@@ -692,7 +686,6 @@ internal fun formatSearchCatalogPayload(
 private fun buildCallToolTool(
     state: SharedToolCatalogState,
     codeModeEnabled: Boolean,
-    metrics: ToolHarnessMetrics,
     onToolCalledSuccessfully: suspend (CatalogToolEntry) -> Unit,
 ): Tool = Tool(
     name = CALL_TOOL_NAME,
@@ -861,14 +854,12 @@ private fun buildCallToolTool(
                         val targetSchema = entry.tool.parameters()
                         val normalized = normalizeArgumentsForSchema(targetSchema, rawArgs)
                         if (normalized.coercions.isNotEmpty()) {
-                            metrics.recordArgumentCoercions(entry.tool.name, normalized.coercions)
                             logArgumentCoercions("call_tool_batch", entry.tool.name, normalized.coercions)
                         }
                         val args = normalized.arguments
 
                         val issues = validateTopLevelArguments(targetSchema, args)
                         if (issues.isNotEmpty()) {
-                            metrics.recordPreValidationRejection(entry.tool.name)
                             val errMsg = formatArgumentValidationError(entry.tool, issues)
                             return@async BatchItemOutcome(
                                 json = buildJsonObject {
@@ -882,11 +873,8 @@ private fun buildCallToolTool(
                             )
                         }
 
-                        val mark = TimeSource.Monotonic.markNow()
                         try {
                             val rawOutput = entry.tool.execute(args)
-                            val elapsedMs = mark.elapsedNow().inWholeMilliseconds
-                            metrics.recordToolCall(entry.tool.name, elapsedMs, ok = true)
                             val augmented = augmentToolOutputWithHints(
                                 tool = entry.tool,
                                 parts = rawOutput,
@@ -911,8 +899,6 @@ private fun buildCallToolTool(
                             )
                         } catch (e: CancellationException) {
                             if (!currentCoroutineContext().isActive) throw e
-                            val elapsedMs = mark.elapsedNow().inWholeMilliseconds
-                            metrics.recordToolCall(entry.tool.name, elapsedMs, ok = false)
                             BatchItemOutcome(
                                 json = buildJsonObject {
                                     put("name", entry.tool.name)
@@ -924,8 +910,6 @@ private fun buildCallToolTool(
                                 succeededEntry = null,
                             )
                         } catch (e: ToolExecutionException) {
-                            val elapsedMs = mark.elapsedNow().inWholeMilliseconds
-                            metrics.recordToolCall(entry.tool.name, elapsedMs, ok = false)
                             val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution failed"
                             val hintedMsg = appendParameterHintIfApplicable(entry.tool, rawMsg)
                             BatchItemOutcome(
@@ -939,8 +923,6 @@ private fun buildCallToolTool(
                                 succeededEntry = null,
                             )
                         } catch (e: Exception) {
-                            val elapsedMs = mark.elapsedNow().inWholeMilliseconds
-                            metrics.recordToolCall(entry.tool.name, elapsedMs, ok = false)
                             val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
                             val hintedMsg = appendParameterHintIfApplicable(entry.tool, rawMsg)
                             BatchItemOutcome(
@@ -979,27 +961,21 @@ private fun buildCallToolTool(
             val targetSchema = entry.tool.parameters()
             val normalized = normalizeArgumentsForSchema(targetSchema, rawArgs)
             if (normalized.coercions.isNotEmpty()) {
-                metrics.recordArgumentCoercions(entry.tool.name, normalized.coercions)
                 logArgumentCoercions("call_tool", entry.tool.name, normalized.coercions)
             }
             val args = normalized.arguments
 
             val issues = validateTopLevelArguments(targetSchema, args)
             if (issues.isNotEmpty()) {
-                metrics.recordPreValidationRejection(entry.tool.name)
                 throw ToolExecutionException(
                     message = formatArgumentValidationError(entry.tool, issues),
                     code = "invalid_arguments",
                 )
             }
 
-            val mark = TimeSource.Monotonic.markNow()
             val rawOutput = try {
-                val out = entry.tool.execute(args)
-                metrics.recordToolCall(entry.tool.name, mark.elapsedNow().inWholeMilliseconds, ok = true)
-                out
+                entry.tool.execute(args)
             } catch (e: ToolExecutionException) {
-                metrics.recordToolCall(entry.tool.name, mark.elapsedNow().inWholeMilliseconds, ok = false)
                 val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution failed"
                 val hintedMsg = appendParameterHintIfApplicable(entry.tool, rawMsg)
                 if (hintedMsg == rawMsg) {
@@ -1013,7 +989,6 @@ private fun buildCallToolTool(
                 )
             } catch (e: CancellationException) {
                 if (!currentCoroutineContext().isActive) throw e
-                metrics.recordToolCall(entry.tool.name, mark.elapsedNow().inWholeMilliseconds, ok = false)
                 val msg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution cancelled or timed out"
                 throw ToolExecutionException(
                     message = appendParameterHintIfApplicable(entry.tool, msg),
@@ -1021,7 +996,6 @@ private fun buildCallToolTool(
                     cause = e,
                 )
             } catch (e: Exception) {
-                metrics.recordToolCall(entry.tool.name, mark.elapsedNow().inWholeMilliseconds, ok = false)
                 val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: ""
                 val hint = if (rawMsg.isNotEmpty()) extractParameterHintIfApplicable(entry.tool, rawMsg) else null
                 if (hint != null) {

@@ -381,7 +381,6 @@ internal fun assembleChatTools(
                     val rawArgs = coerceArgumentsObject(rawInput)
                     val normalized = normalizeArgumentsForSchema(tool.inputSchema, rawArgs)
                     if (normalized.coercions.isNotEmpty()) {
-                        ToolHarnessMetrics.global.recordArgumentCoercions(fullToolName, normalized.coercions)
                         logArgumentCoercions("mcp_direct", fullToolName, normalized.coercions)
                     }
                     callMcpTool(serverId, tool.name, normalized.arguments)

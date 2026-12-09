@@ -329,7 +329,6 @@ internal object CodeModeBridge {
         onLiveState: ((CodeModeLiveState) -> Unit)? = null,
         onEmit: (suspend (kind: String, resolvedPath: String, caption: String?) -> CodeModeEmitOutcome)? = null,
         requestApproval: (suspend (toolName: String, args: JsonObject) -> CodeModeApprovalDecision)? = null,
-        metrics: ToolHarnessMetrics = ToolHarnessMetrics.global,
         startProcess: suspend (command: String, cwd: String) -> WorkspaceProcess,
     ): CodeModeExecutionResult {
         val launchCommand = buildLaunchCommand(language, workspaceDir = workspaceDir)
@@ -419,7 +418,6 @@ internal object CodeModeBridge {
                 onLiveState = onLiveState,
                 onEmit = onEmit,
                 requestApproval = requestApproval,
-                metrics = metrics,
                 reader = reader,
                 sendLine = ::sendLine,
                 onAbort = ::forceClose,
@@ -436,12 +434,6 @@ internal object CodeModeBridge {
                 },
             )
 
-            metrics.recordCodeExecution(
-                ok = turnResult.ok,
-                timedOut = turnResult.timedOut,
-                reusedPersistentWorker = false,
-                internalToolCallCount = turnResult.toolCalls.size,
-            )
             return turnResult
         } finally {
             withContext(NonCancellable) {
@@ -466,7 +458,6 @@ internal object CodeModeBridge {
         onLiveState: ((CodeModeLiveState) -> Unit)?,
         onEmit: (suspend (kind: String, resolvedPath: String, caption: String?) -> CodeModeEmitOutcome)?,
         requestApproval: (suspend (toolName: String, args: JsonObject) -> CodeModeApprovalDecision)?,
-        metrics: ToolHarnessMetrics,
         reader: BufferedReader,
         sendLine: (JsonObject) -> Unit,
         onAbort: () -> Unit,
@@ -676,7 +667,6 @@ internal object CodeModeBridge {
                                             } else {
                                                 null
                                             },
-                                            metrics = metrics,
                                         )
 
                                         synchronized(liveLock) {
@@ -983,7 +973,6 @@ internal object CodeModeBridge {
         extraParts: MutableList<UIMessagePart>,
         scriptApprovedTools: MutableSet<String>,
         requestApproval: (suspend (toolName: String, args: JsonObject) -> CodeModeApprovalDecision)?,
-        metrics: ToolHarnessMetrics,
     ): JsonObject {
         val count = toolCallCount.incrementAndGet()
         if (count > maxToolCalls) {
@@ -1003,14 +992,12 @@ internal object CodeModeBridge {
         val targetSchema = tool.parameters()
         val normalized = normalizeArgumentsForSchema(targetSchema, args)
         if (normalized.coercions.isNotEmpty()) {
-            metrics.recordArgumentCoercions(tool.name, normalized.coercions)
             logArgumentCoercions("code_execute", tool.name, normalized.coercions)
         }
         val effectiveArgs = normalized.arguments
 
         val issues = validateTopLevelArguments(targetSchema, effectiveArgs)
         if (issues.isNotEmpty()) {
-            metrics.recordPreValidationRejection(tool.name)
             val hint = formatArgumentValidationError(tool, issues)
             val msg = issues.joinToString(" ") { it.message }
             traces += CodeModeToolTrace(name = tool.name, durationMs = 0L, ok = false, error = hint)
@@ -1097,7 +1084,6 @@ internal object CodeModeBridge {
                             continue
                         }
                     }
-                    metrics.recordToolCall(tool.name, elapsedMs, ok = false)
                     val hint = structuredErr.hint ?: extractParameterHintIfApplicable(tool, structuredErr.message)
                     val traceMsg = formatTraceError(structuredErr.code, structuredErr.message, hint)
                     traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = traceMsg)
@@ -1120,7 +1106,6 @@ internal object CodeModeBridge {
                 } else {
                     rawText
                 }
-                metrics.recordToolCall(tool.name, elapsedMs, ok = true)
                 traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = true)
                 return buildJsonObject {
                     put("type", "response")
@@ -1146,7 +1131,6 @@ internal object CodeModeBridge {
                     }
                 }
                 val elapsedMs = mark.elapsedNow().inWholeMilliseconds
-                metrics.recordToolCall(tool.name, elapsedMs, ok = false)
                 val rawMsg = "Tool '${tool.name}' timed out after ${effectiveTimeout}ms"
                 val traceMsg = formatTraceError("timeout", rawMsg, null)
                 traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = traceMsg)
@@ -1166,7 +1150,6 @@ internal object CodeModeBridge {
                     }
                 }
                 val elapsedMs = mark.elapsedNow().inWholeMilliseconds
-                metrics.recordToolCall(tool.name, elapsedMs, ok = false)
                 val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution failed"
                 val payloadHint = e.payload?.let(::detectStructuredToolError)?.hint
                 val hint = payloadHint ?: extractParameterHintIfApplicable(tool, rawMsg)
@@ -1191,7 +1174,6 @@ internal object CodeModeBridge {
                     }
                 }
                 val elapsedMs = mark.elapsedNow().inWholeMilliseconds
-                metrics.recordToolCall(tool.name, elapsedMs, ok = false)
                 val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution cancelled or timed out"
                 val hint = extractParameterHintIfApplicable(tool, rawMsg)
                 val traceMsg = formatTraceError("timeout", rawMsg, hint)
@@ -1213,7 +1195,6 @@ internal object CodeModeBridge {
                     }
                 }
                 val elapsedMs = mark.elapsedNow().inWholeMilliseconds
-                metrics.recordToolCall(tool.name, elapsedMs, ok = false)
                 val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
                 val hint = extractParameterHintIfApplicable(tool, rawMsg)
                 val traceMsg = formatTraceError(code, rawMsg, hint)

@@ -253,7 +253,6 @@ class CodeModeSessionManager(
         onLiveState: ((CodeModeLiveState) -> Unit)? = null,
         onEmit: (suspend (kind: String, resolvedPath: String, caption: String?) -> CodeModeEmitOutcome)? = null,
         requestApproval: (suspend (toolName: String, args: JsonObject) -> CodeModeApprovalDecision)? = null,
-        metrics: ToolHarnessMetrics = ToolHarnessMetrics.global,
         startProcess: suspend (command: String, cwd: String) -> WorkspaceProcess,
     ): CodeModeExecutionResult {
         if (!stateful) {
@@ -270,7 +269,6 @@ class CodeModeSessionManager(
                 onLiveState = onLiveState,
                 onEmit = onEmit,
                 requestApproval = requestApproval,
-                metrics = metrics,
                 startProcess = startProcess,
             )
         }
@@ -361,7 +359,6 @@ class CodeModeSessionManager(
                     onLiveState = onLiveState,
                     onEmit = onEmit,
                     requestApproval = requestApproval,
-                    metrics = metrics,
                     reader = activeWorker.reader,
                     sendLine = { activeWorker.sendLine(it) },
                     onAbort = { activeWorker.forceClose() },
@@ -406,12 +403,6 @@ class CodeModeSessionManager(
                     else -> null
                 },
                 reusedSession = reused,
-            )
-            metrics.recordCodeExecution(
-                ok = finalResult.ok,
-                timedOut = finalResult.timedOut,
-                reusedPersistentWorker = reused,
-                internalToolCallCount = finalResult.toolCalls.size,
             )
             finalResult
         }
