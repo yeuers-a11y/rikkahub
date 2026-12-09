@@ -50,6 +50,8 @@ class OAuthHttpClient(
         @SerialName("response_types") val responseTypes: List<String> = listOf("code"),
         @SerialName("token_endpoint_auth_method") val tokenEndpointAuthMethod: String = "none",
         @SerialName("scope") val scope: String? = null,
+        // OIDC 授权服务器缺省按 "web" 处理，会拒绝 localhost 回调；本机回环回调的应用须声明 native
+        @SerialName("application_type") val applicationType: String? = "native",
     )
 
     @Serializable

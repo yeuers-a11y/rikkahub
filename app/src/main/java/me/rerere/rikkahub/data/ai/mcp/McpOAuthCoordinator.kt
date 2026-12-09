@@ -13,6 +13,7 @@ import kotlinx.coroutines.withContext
 import me.rerere.oauth.OAuthAuthorizationLauncher
 import me.rerere.oauth.OAuthHttpClient
 import me.rerere.oauth.OAuthLoopbackCallbackServer
+import me.rerere.oauth.validateAuthorizationResponseIssuer
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import java.util.concurrent.ConcurrentHashMap
@@ -165,29 +166,27 @@ internal class McpOAuthCoordinator(
                 "OAuth 回调服务器地址不一致: $redirectUri"
             }
             val existing = config.commonOptions.oauth
-            val canReuseClient = existing?.redirectUri == redirectUri && !existing.clientId.isNullOrBlank()
-            var clientId = existing?.clientId.takeIf { canReuseClient }
-            var clientSecret = existing?.clientSecret.takeIf { canReuseClient }
-            if (clientId.isNullOrBlank() && metadata.registrationEndpoint == null &&
-                metadata.clientIdMetadataDocumentSupported
+            val expectedIssuer = metadata.issuer?.takeIf { it.isNotBlank() } ?: issuer
+            val (clientId, clientSecret) = when (
+                val choice = chooseOAuthClient(existing, redirectUri, expectedIssuer, metadata)
             ) {
-                // 无动态注册端点时，使用 Client ID Metadata Document（URL 即 client_id）
-                clientId = MCP_OAUTH_CLIENT_METADATA_URL
-                clientSecret = null
-            }
-            if (clientId.isNullOrBlank()) {
-                val registrationEndpoint = metadata.registrationEndpoint
-                    ?: error("授权服务器不支持动态注册，且未预配置 client_id")
-                val registration = oauthClient.registerClient(
-                    registrationEndpoint = registrationEndpoint,
-                    request = OAuthHttpClient.ClientRegistrationRequest(
-                        clientName = config.commonOptions.name.ifBlank { "Work" },
-                        redirectUris = listOf(redirectUri),
-                        scope = scope,
-                    ),
-                )
-                clientId = registration.clientId
-                clientSecret = registration.clientSecret
+                is McpOAuthClientChoice.Reuse -> choice.clientId to choice.clientSecret
+
+                // Client ID Metadata Document：URL 即 client_id，可跨授权服务器复用
+                McpOAuthClientChoice.ClientIdMetadataDocument -> MCP_OAUTH_CLIENT_METADATA_URL to null
+
+                is McpOAuthClientChoice.DynamicRegistration -> {
+                    // 动态客户端注册已在 2026-07-28 弃用，仅用于不支持 CIMD 的授权服务器
+                    val registration = oauthClient.registerClient(
+                        registrationEndpoint = choice.registrationEndpoint,
+                        request = OAuthHttpClient.ClientRegistrationRequest(
+                            clientName = config.commonOptions.name.ifBlank { "Work" },
+                            redirectUris = listOf(redirectUri),
+                            scope = scope,
+                        ),
+                    )
+                    registration.clientId to registration.clientSecret
+                }
             }
 
             persistOAuthState(
@@ -199,6 +198,7 @@ internal class McpOAuthCoordinator(
                     authorizationEndpoint = authorizationEndpoint,
                     tokenEndpoint = tokenEndpoint,
                     registrationEndpoint = metadata.registrationEndpoint,
+                    issuer = expectedIssuer,
                     redirectUri = redirectUri,
                     scope = scope,
                 )
@@ -221,6 +221,12 @@ internal class McpOAuthCoordinator(
 
             val callback = callbackSession.awaitCallback(OAUTH_CALLBACK_TIMEOUT)
                 ?: error("OAuth 授权超时")
+            // RFC 9207：兑换授权码之前校验 iss，防止授权服务器混淆攻击
+            validateAuthorizationResponseIssuer(
+                expectedIssuer = expectedIssuer,
+                receivedIssuer = callback.issuer,
+                issParameterSupported = metadata.authorizationResponseIssParameterSupported,
+            )?.let { error(it) }
             callback.error?.let { error(buildAuthorizationError(it, callback.errorDescription)) }
             val code = callback.code ?: error("授权失败: 未返回授权码")
 
@@ -244,6 +250,7 @@ internal class McpOAuthCoordinator(
                     authorizationEndpoint = authorizationEndpoint,
                     tokenEndpoint = tokenEndpoint,
                     registrationEndpoint = metadata.registrationEndpoint,
+                    issuer = expectedIssuer,
                     redirectUri = redirectUri,
                     scope = token.scope ?: scope,
                     accessToken = token.accessToken,
@@ -293,4 +300,40 @@ internal class McpOAuthCoordinator(
             message.contains("invalid access token") ||
             message.contains("missing or invalid")
     }
+}
+
+internal sealed interface McpOAuthClientChoice {
+    data class Reuse(val clientId: String, val clientSecret: String?) : McpOAuthClientChoice
+    data object ClientIdMetadataDocument : McpOAuthClientChoice
+    data class DynamicRegistration(val registrationEndpoint: String) : McpOAuthClientChoice
+}
+
+/**
+ * 按 MCP 授权规范 (2026-07-28) 的优先级选择客户端凭据：
+ * 已有且绑定到同一授权服务器的凭据 > Client ID Metadata Document > 动态客户端注册。
+ *
+ * 动态注册得到的凭据与签发它的授权服务器绑定，授权服务器变化后不得复用；
+ * CIMD 的 client_id 是自托管 URL，可跨授权服务器复用，但前提是授权服务器仍支持 CIMD。
+ */
+internal fun chooseOAuthClient(
+    existing: McpOAuthState?,
+    redirectUri: String,
+    issuer: String,
+    metadata: McpOAuthDiscoveryClient.AuthorizationServerMetadata,
+): McpOAuthClientChoice {
+    val existingClientId = existing?.clientId?.takeIf { it.isNotBlank() && existing.redirectUri == redirectUri }
+    if (existingClientId != null) {
+        val reusable = if (existingClientId == MCP_OAUTH_CLIENT_METADATA_URL) {
+            metadata.clientIdMetadataDocumentSupported
+        } else {
+            existing.issuer?.let { it == issuer }
+                // 旧版本未记录 issuer，退回用令牌端点判断是否仍是同一个授权服务器
+                ?: (existing.tokenEndpoint != null && existing.tokenEndpoint == metadata.tokenEndpoint)
+        }
+        if (reusable) return McpOAuthClientChoice.Reuse(existingClientId, existing.clientSecret)
+    }
+    if (metadata.clientIdMetadataDocumentSupported) return McpOAuthClientChoice.ClientIdMetadataDocument
+    val registrationEndpoint = metadata.registrationEndpoint
+        ?: error("授权服务器既不支持 Client ID Metadata Document 也不支持动态注册，且未预配置 client_id")
+    return McpOAuthClientChoice.DynamicRegistration(registrationEndpoint)
 }
