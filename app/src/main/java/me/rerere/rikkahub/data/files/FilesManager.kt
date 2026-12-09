@@ -8,10 +8,6 @@ import android.util.Log
 import androidx.core.content.FileProvider
 import androidx.core.net.toFile
 import androidx.core.net.toUri
-import java.io.File
-import java.io.OutputStream
-import java.net.HttpURLConnection
-import java.net.URL
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -26,6 +22,10 @@ import me.rerere.rikkahub.data.repository.FilesRepository
 import me.rerere.rikkahub.utils.exportImage
 import me.rerere.rikkahub.utils.exportImageFile
 import me.rerere.rikkahub.utils.getActivity
+import java.io.File
+import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
@@ -217,10 +217,8 @@ class FilesManager(
                                 val bitmap = BitmapFactory.decodeByteArray(sourceByteArray, 0, sourceByteArray.size)
                                 val byteArray = FileUtils.compressBitmapToPng(bitmap)
                                 val urls = createChatFilesByByteArrays(listOf(byteArray))
-                                Log.i(
-                                    TAG,
-                                    "convertBase64ImagePartToLocalFile: convert base64 img to ${urls.joinToString(", ")}"
-                                )
+                                val savedUrls = urls.joinToString(", ")
+                                Log.i(TAG, "convertBase64ImagePartToLocalFile: convert base64 img to $savedUrls")
                                 part.copy(
                                     url = urls.first().toString(),
                                 )
@@ -390,7 +388,8 @@ class FilesManager(
 
                 image.startsWith("content:") -> {
                     val uri = image.toUri()
-                    val mime = activityContext.contentResolver.getType(uri)?.takeIf { it.startsWith("image/") } ?: "image/png"
+                    val mime =
+                        activityContext.contentResolver.getType(uri)?.takeIf { it.startsWith("image/") } ?: "image/png"
                     val ext = mime.substringAfter("/", "png").substringBefore("+").ifBlank { "png" }
                     val target = File(dir, "share_$key.$ext")
                     val input = activityContext.contentResolver.openInputStream(uri) ?: error("无法读取图片")
@@ -454,7 +453,7 @@ class FilesManager(
         var inserted = 0
         val diskRelativePaths = HashSet<String>()
         diskFiles.forEach { file ->
-            val relativePath = "${folder}/${file.name}"
+            val relativePath = "$folder/${file.name}"
             diskRelativePaths.add(relativePath)
             val existing = repository.getByPath(relativePath)
             if (existing == null) {

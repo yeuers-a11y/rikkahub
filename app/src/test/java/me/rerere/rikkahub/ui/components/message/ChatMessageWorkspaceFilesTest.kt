@@ -63,7 +63,9 @@ class ChatMessageWorkspaceFilesTest {
             toolName = WORKSPACE_SEND_FILE_TOOL_NAME,
             input = """{"path":"/srv/rikkahub/892355/季度汇总.xlsx"}""",
             output = listOf(
-                UIMessagePart.Text("""{"success":true,"path":"/srv/rikkahub/892355/季度汇总.xlsx","fileName":"季度汇总.xlsx","sizeBytes":4096}"""),
+                UIMessagePart.Text(
+                    """{"success":true,"path":"/srv/rikkahub/892355/季度汇总.xlsx","fileName":"季度汇总.xlsx","sizeBytes":4096}"""
+                ),
                 UIMessagePart.Document(
                     url = "file:///tmp/abc.xlsx",
                     fileName = "季度汇总.xlsx",
