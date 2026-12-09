@@ -517,6 +517,43 @@ class SshWorkspaceBackendTest {
     }
 
     @Test
+    fun invalidateAllClosesIdleConnectionAndReconnectsOnNextUse() {
+        val backend = backend()
+        assertEquals("1", backend.executeCommand("echo 1", "", 10_000, null).stdout.trim())
+        assertEquals(1, server.activeSessions.size)
+
+        assertEquals(setOf(WORKSPACE_ID), pool.invalidateAll())
+
+        assertFalse(pool.isConnected(WORKSPACE_ID))
+        assertTrue(waitUntil(5_000) { server.activeSessions.isEmpty() })
+        assertEquals("2", backend.executeCommand("echo 2", "", 10_000, null).stdout.trim())
+        assertTrue(pool.isConnected(WORKSPACE_ID))
+        assertTrue(pool.invalidateAll().isNotEmpty())
+        assertTrue(pool.invalidateAll().isEmpty())
+    }
+
+    @Test
+    fun invalidateAllKeepsOpenShellUntilItCloses() {
+        val backend = backend()
+        val shell = backend.openShell(columns = 80, rows = 24)
+        val reader = shell.inputStream.bufferedReader()
+
+        assertEquals(setOf(WORKSPACE_ID), pool.invalidateAll())
+
+        // 正在使用的连接不被打断, 新操作走新连接
+        shell.outputStream.write("echo alive\n".toByteArray())
+        shell.outputStream.flush()
+        assertEquals("alive", reader.readLine())
+        assertEquals("fresh", backend.executeCommand("echo fresh", "", 10_000, null).stdout.trim())
+        assertEquals(2, server.activeSessions.size)
+
+        // 旧连接在最后一个使用方释放后关闭
+        shell.close()
+        assertTrue(waitUntil(5_000) { server.activeSessions.size == 1 })
+        assertTrue(pool.isConnected(WORKSPACE_ID))
+    }
+
+    @Test
     fun closedPoolReleasesConnectionsAndSweeperThread() {
         val existingSweepers = sweeperThreads()
         val closingPool = SshConnectionPool(sweepIntervalMillis = 20)

@@ -216,6 +216,30 @@ class CodeModeSessionManager(
         CodeModeStagedActionExecutor.releaseConversation(conversationId)
     }
 
+    /**
+     * 回收这些工作区上空闲的常驻 Worker（正在执行的跳过），用于网络切换后：
+     * Worker 的 channel 挂在旧网络的 SSH 连接上，旧网络不通时下一次 `exec` 会一直卡到超时。
+     * 被回收的会话下次执行透明重建，并在结果里标注 [reason]。
+     */
+    fun resetIdleWorkers(workspaceIds: Set<String>, reason: String): Int {
+        if (workspaceIds.isEmpty()) return 0
+        var reset = 0
+        for ((key, worker) in workers.entries.toList()) {
+            if (key.workspaceId !in workspaceIds) continue
+            val closed = withKeyLockIfIdle(key) {
+                if (workers.remove(key, worker)) {
+                    worker.forceClose()
+                    pendingResetReasons[key] = reason
+                    true
+                } else {
+                    false
+                }
+            }
+            if (closed == true) reset++
+        }
+        return reset
+    }
+
     fun releaseWorkspace(workspaceId: String) {
         for ((key, worker) in workers.entries.toList()) {
             if (key.workspaceId == workspaceId) {

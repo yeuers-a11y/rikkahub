@@ -90,6 +90,48 @@ class CodeModeSessionManagerTest {
     }
 
     @Test
+    fun `resetIdleWorkers only resets workers on the given workspaces and reports the reason`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+        val manager = CodeModeSessionManager(idleTimeoutMs = 5 * 60 * 1000L)
+        fun keyOf(workspaceId: String) = CodeModeSessionKey(
+            conversationId = Uuid.random(),
+            workspaceId = workspaceId,
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+        )
+        suspend fun run(key: CodeModeSessionKey, code: String) = manager.execute(
+            key = key,
+            code = code,
+            timeoutMillis = 10_000L,
+            allowedTools = emptyMap(),
+            startProcess = ::startHostProcess,
+        )
+
+        val remote = keyOf("ws-ssh")
+        val local = keyOf("ws-local")
+        try {
+            assertTrue(run(remote, "x = 1").ok)
+            assertTrue(run(local, "y = 2").ok)
+
+            assertEquals(1, manager.resetIdleWorkers(setOf("ws-ssh"), "network_changed"))
+            assertEquals(0, manager.resetIdleWorkers(emptySet(), "network_changed"))
+
+            val remoteAgain = run(remote, "1")
+            assertTrue(remoteAgain.ok)
+            assertFalse(remoteAgain.reusedSession)
+            assertEquals("network_changed", remoteAgain.resetReason)
+
+            // 不在名单里的工作区保留变量
+            val localAgain = run(local, "y")
+            assertTrue(localAgain.ok)
+            assertTrue(localAgain.reusedSession)
+            assertNull(localAgain.resetReason)
+        } finally {
+            manager.closeAll()
+        }
+    }
+
+    @Test
     fun `python persistent worker reuses variables across turns, isolates stdout, handles reset and timeout recovery`() =
         runBlocking {
             assumeTrue("python3 not installed", hasCommand("python3"))

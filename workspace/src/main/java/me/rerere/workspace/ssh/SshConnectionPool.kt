@@ -4,6 +4,7 @@ import java.io.Closeable
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -56,6 +57,28 @@ class SshConnectionPool(
         lockOf(id).withLock {
             connections.remove(id)?.connection?.close()
         }
+    }
+
+    /**
+     * 设备默认网络变化 (如 WiFi 切到流量、连上 VPN) 后调用, 让之后的操作在新网络上重新建连。
+     *
+     * 旧连接的 socket 仍绑在上一个网络上: 那个网络已经不通时, 要等 keepalive 连续超时
+     * (约 90 秒) 才会发现连接断开, 期间复用它的新操作都会卡住。这里把现有连接全部移出连接池:
+     * 空闲的立即关闭; 正在使用的 (终端、常驻进程、进行中的命令) 不打断, 等最后一个使用方释放后再关闭。
+     *
+     * @return 受影响的工作区 id, 调用方可据此重置挂在这些连接上的长连接资源
+     */
+    fun invalidateAll(): Set<String> {
+        val affected = mutableSetOf<String>()
+        for (id in connections.keys.toList()) {
+            lockOf(id).withLock {
+                connections.remove(id)?.let { pooled ->
+                    affected += id
+                    pooled.retire()
+                }
+            }
+        }
+        return affected
     }
 
     /** 停止空闲清理并关闭所有连接, 之后连接池不能再使用 */
@@ -217,6 +240,11 @@ class SshConnectionPool(
     private class PooledConnection(val connection: SshConnection) {
         private val activeUses = AtomicInteger()
 
+        // 已移出连接池: 不会再被 retain, 最后一个使用方释放时关闭
+        @Volatile
+        private var retired = false
+        private val closedOnRetire = AtomicBoolean(false)
+
         @Volatile
         private var lastUsedAt = System.nanoTime()
 
@@ -229,7 +257,20 @@ class SshConnectionPool(
 
         fun release() {
             lastUsedAt = System.nanoTime()
-            activeUses.decrementAndGet()
+            if (activeUses.decrementAndGet() == 0 && retired) closeRetired()
+        }
+
+        /**
+         * 只在持有该工作区锁、且已从连接池移除后调用。
+         * 与 [release] 并发时, 先改计数的一方和先置标记的一方至少有一个会看到对方, 不会漏关。
+         */
+        fun retire() {
+            retired = true
+            if (activeUses.get() == 0) closeRetired()
+        }
+
+        private fun closeRetired() {
+            if (closedOnRetire.compareAndSet(false, true)) connection.close()
         }
 
         fun isIdle(now: Long, timeoutMillis: Long): Boolean =
