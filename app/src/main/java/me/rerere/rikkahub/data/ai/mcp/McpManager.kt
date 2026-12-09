@@ -77,6 +77,7 @@ class McpManager(
     }
 
     private val statusStore = McpStatusStore()
+    private val elicitationBroker = McpElicitationBroker()
     private val oauthCallbackServer = OAuthLoopbackCallbackServer(
         port = MCP_OAUTH_CALLBACK_PORT,
         callbackPath = MCP_OAUTH_CALLBACK_PATH,
@@ -96,6 +97,7 @@ class McpManager(
         httpClient = httpClient,
         oauthCoordinator = oauthCoordinator,
         statusStore = statusStore,
+        elicitationBroker = elicitationBroker,
     )
 
     init {
@@ -109,6 +111,14 @@ class McpManager(
 
     val syncingStatus: StateFlow<Map<Uuid, McpStatus>>
         get() = statusStore.status
+
+    /** 等待用户处理的 elicitation，按到达顺序排列。 */
+    val pendingElicitations: StateFlow<List<McpElicitation>>
+        get() = elicitationBroker.pending
+
+    fun respondElicitation(id: Uuid, response: McpElicitationResponse) {
+        elicitationBroker.respond(id, response)
+    }
 
     fun getClient(config: McpServerConfig): Client? = sessionRegistry.getClient(config.id)
 
