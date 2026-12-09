@@ -25,7 +25,7 @@ private const val TAG = "DocumentAsPromptTransformer"
 class DocumentAsPromptTransformer(
     private val isSshWorkspace: suspend (workspaceId: String) -> Boolean = { false },
     private val syncFileToSsh: suspend (workspaceId: String, file: File) -> String? = { _, _ -> null },
-) : InputMessageTransformer {
+) : MessageLocalTransformer {
 
     constructor(workspaceRepository: WorkspaceRepository) : this(
         isSshWorkspace = { id -> workspaceRepository.getById(id)?.isSsh() == true },

@@ -37,6 +37,19 @@ interface MessageTransformer {
 
 interface InputMessageTransformer : MessageTransformer
 
+/**
+ * 只逐条改写消息的输入转换器，组装请求时它的结果按消息缓存，见 [TransformedMessageCache]。
+ *
+ * 实现必须满足：
+ * - 输出与输入一一对应、顺序不变，不增删消息；
+ * - 每条消息的结果只取决于这条消息本身和本轮固定的上下文（模型、助手、设置），与列表里的其他消息无关。
+ *
+ * 结果会随时间或设备状态变化的消息（比如带电量占位符）在 [isCacheable] 里返回 false，每次都重新计算。
+ */
+interface MessageLocalTransformer : InputMessageTransformer {
+    fun isCacheable(message: UIMessage): Boolean = true
+}
+
 interface OutputMessageTransformer : MessageTransformer {
     /**
      * 一个视觉的转换，例如转换think tag为reasoning parts

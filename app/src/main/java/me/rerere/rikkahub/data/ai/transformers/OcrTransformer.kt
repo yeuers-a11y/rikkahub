@@ -28,7 +28,7 @@ import kotlin.time.Duration.Companion.days
 
 private const val TAG = "OcrTransformer"
 
-object OcrTransformer : InputMessageTransformer, KoinComponent {
+object OcrTransformer : MessageLocalTransformer, KoinComponent {
     private val cache by lazy {
         val context = get<Context>()
         val json = Json { allowStructuredMapKeys = true }

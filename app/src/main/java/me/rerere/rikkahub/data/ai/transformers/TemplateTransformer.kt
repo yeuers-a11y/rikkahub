@@ -17,7 +17,7 @@ import kotlin.time.toJavaInstant
 class TemplateTransformer(
     private val engine: PebbleEngine,
     private val settingsStore: SettingsStore
-) : InputMessageTransformer {
+) : MessageLocalTransformer {
     override suspend fun transform(
         ctx: TransformerContext,
         messages: List<UIMessage>,
@@ -35,7 +35,8 @@ class TemplateTransformer(
                         is UIMessagePart.Text -> {
                             val result = StringWriter()
                             template.evaluate(
-                                result, mapOf(
+                                result,
+                                mapOf(
                                     "message" to part.text,
                                     "role" to message.role.name.lowercase(),
                                     "time" to createdAt.toLocalTime(),

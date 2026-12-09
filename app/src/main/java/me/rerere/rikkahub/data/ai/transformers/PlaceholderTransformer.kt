@@ -114,11 +114,17 @@ object DefaultPlaceholderProvider : PlaceholderProvider {
     }
 }
 
-object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
+object PlaceholderTransformer : MessageLocalTransformer, KoinComponent {
     private val defaultProvider = DefaultPlaceholderProvider
 
     /** 不随配置、只随时间或设备状态变化的占位符 */
     private val VOLATILE_PLACEHOLDERS = setOf("cur_date", "battery_level")
+
+    // 电量、日期的值由 PromptFreezer 决定，缓存冷了会重新取值；带这些占位符的消息不缓存，每次都跟着当前的值
+    override fun isCacheable(message: UIMessage): Boolean = message.parts.none { part ->
+        part is UIMessagePart.Text && '{' in part.text &&
+            VOLATILE_PLACEHOLDERS.any { part.text.contains("{$it}", ignoreCase = true) }
+    }
 
     override suspend fun transform(
         ctx: TransformerContext,

@@ -322,6 +322,8 @@ fun List<UIMessagePart>.toSortedMessageParts(): List<UIMessagePart> {
 }
 
 fun UIMessage.finishReasoning(): UIMessage {
+    // 没有要收尾的推理时原样返回：每轮结束会对整个会话调用一次，不必把每条消息都复制一遍
+    if (parts.none { it is UIMessagePart.Reasoning && it.finishedAt == null }) return this
     return copy(
         parts = parts.map { part ->
             when (part) {

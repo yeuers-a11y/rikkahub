@@ -41,10 +41,13 @@ import me.rerere.rikkahub.data.ai.transformers.RegexOutputTransformer
 import me.rerere.rikkahub.data.ai.transformers.TemplateTransformer
 import me.rerere.rikkahub.data.ai.transformers.ThinkTagTransformer
 import me.rerere.rikkahub.data.ai.transformers.TimeReminderTransformer
+import me.rerere.rikkahub.data.ai.transformers.TransformedMessageCache
+import me.rerere.rikkahub.data.ai.transformers.TransformerContext
 import me.rerere.rikkahub.data.ai.transformers.WorkspaceReminderTransformer
 import me.rerere.rikkahub.data.ai.transformers.onGenerationFinish
 import me.rerere.rikkahub.data.ai.transformers.transformThinkTags
 import me.rerere.rikkahub.data.ai.transformers.transforms
+import me.rerere.rikkahub.data.ai.transformers.transformsCached
 import me.rerere.rikkahub.data.ai.transformers.visualTransforms
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
@@ -110,8 +113,14 @@ class ChatRequestFactory(
 
     private val promptSnapshots = ConversationPromptSnapshots()
 
-    /** 会话删除后丢掉它冻结的提示词片段 */
-    fun releaseConversation(conversationId: Uuid) = promptSnapshots.release(conversationId)
+    // 历史消息逐条输入转换的结果，每一步、每一轮请求之间复用
+    private val transformedMessages = TransformedMessageCache()
+
+    /** 会话删除后丢掉它冻结的提示词片段和转换缓存 */
+    fun releaseConversation(conversationId: Uuid) {
+        promptSnapshots.release(conversationId)
+        transformedMessages.release(conversationId)
+    }
 
     /**
      * 这一轮的 [PromptFreezer]：值在提示词缓存还热（距上次使用不超过缓存时长）时保持不变，
@@ -304,15 +313,21 @@ class ChatRequestFactory(
                     .limitContext(assistant.contextMessageLimit)
                     .withContinuationHint()
             )
-        }.transforms(
+        }.transformsCached(
             transformers = inputTransformers,
-            context = context,
-            model = turn.model,
-            assistant = assistant,
-            settings = turn.settings,
-            processingStatus = processingStatus,
-            workspaceCwd = turn.workspaceCwd,
-            promptFreezer = turn.promptFreezer,
+            ctx = TransformerContext(
+                context = context,
+                model = turn.model,
+                assistant = assistant,
+                settings = turn.settings,
+                processingStatus = processingStatus,
+                workspaceCwd = turn.workspaceCwd,
+                promptFreezer = turn.promptFreezer,
+            ),
+            cache = transformedMessages,
+            conversationId = turn.conversationId,
+            // 逐条转换的结果只取决于这些；任何一个变了都整份重算
+            fingerprint = listOf(turn.model, assistant, turn.settings, turn.workspaceCwd),
         ).expandNotices()
         val params = TextGenerationParams(
             model = turn.model,
