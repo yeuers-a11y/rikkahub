@@ -43,7 +43,6 @@ import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.service.ChatError
-import me.rerere.rikkahub.service.ChatErrorSolution
 import me.rerere.rikkahub.ui.context.LocalNavController
 import kotlin.uuid.Uuid
 
@@ -109,10 +108,7 @@ fun ErrorCard(
     modifier: Modifier = Modifier,
 ) {
     val clipboard = LocalClipboard.current
-    val navController = LocalNavController.current
     val scope = rememberCoroutineScope()
-    val checkFastModelSettings = stringResource(R.string.chat_page_check_fast_model_settings)
-    val linkColor = MaterialTheme.colorScheme.primary
 
     // 5 秒后自动消失
     LaunchedEffect(error.id) {
@@ -152,31 +148,6 @@ fun ErrorCard(
                     color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f),
                     overflow = TextOverflow.Ellipsis,
                 )
-                if (error.solution == ChatErrorSolution.CheckFastModelSettings) {
-                    Text(
-                        text = buildAnnotatedString {
-                            withLink(
-                                LinkAnnotation.Clickable(
-                                    tag = "check_fast_model_settings",
-                                    styles = TextLinkStyles(
-                                        style = SpanStyle(
-                                            color = linkColor,
-                                            textDecoration = TextDecoration.Underline,
-                                        )
-                                    ),
-                                    linkInteractionListener = {
-                                        navController.navigate(Screen.SettingModels)
-                                    },
-                                )
-                            ) {
-                                append(checkFastModelSettings)
-                            }
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
             }
             IconButton(
                 onClick = {

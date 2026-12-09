@@ -29,10 +29,10 @@ phone app  --SSH(:22)-->  remote workspace host (can be the same machine)
 | --- | --- | --- |
 | **Config server** | A Node process on your machine (`tools/config-server/`) | **Yes** — one backend owns providers, MCP servers, assistants, skills and workspaces |
 | **Remote workspace (SSH)** | Any machine with `sshd`; can be the same one | Yes — just open SSH |
-| **Built-in web server** | A Ktor server inside the app (port 8080) | No — it ships with the app |
 
-The three are unrelated. The third one is an upstream feature: it is off by default here and its
-settings entry was removed, so it is rarely used. The first two are the point of this branch.
+The two are unrelated, and they are the point of this branch. The upstream built-in web server,
+media generation, terminal and the local configuration pages (providers, models, MCP, search,
+speech, assistants, workspaces) were removed: configuration comes from the backend.
 
 ## 🚀 Getting started
 
@@ -141,10 +141,9 @@ from upstream. This branch adds:
 
 - The app is displayed as **Work**; three cool-toned themes were added (default: "Glacier
   Slate", 10 themes in total) and AMOLED dark mode is on by default.
-- **No built-in providers**: AI providers come from the backend or from the user.
+- **No built-in providers**: AI providers come from the backend.
 - **No built-in web search**: the built-in Bing search was removed and the search service list
-  starts empty. Web search is provided by the search services you add yourself (Exa, Tavily,
-  Zhipu, LinkUp, Brave, Perplexity, …) or by an MCP server.
+  starts empty. Web search is provided by an MCP server pushed from the backend.
 - The whole update check was removed (no version lookups, no update prompts). The upstream
   scheduled build and release workflows are still in the repository, but they are gated on the
   upstream repository name, so they produce no artefacts here — build the APK yourself.
@@ -155,21 +154,14 @@ from upstream. This branch adds:
 ## 📦 Feature overview
 
 - 🎨 Material 3 Expressive design with 10 preset themes (including 3 new cool-toned ones)
-- 📦 Workspaces: a proot-based Linux agent environment (local) and SSH remote workspaces
+- 📦 Workspaces: SSH remote workspaces pushed from the backend
 - 🏢 Config push: one backend for providers, MCP, assistants, skills, workspaces and tool policy
 - 📱 Phone Use: the AI reads the screen and operates your other apps
-- 🎬 Media generation (images and video)
-- 🔄 Multiple provider types, custom API / URL / models (OpenAI, Google, Anthropic compatible)
-- 🖥️ Built-in web server (upstream feature, off by default here)
+- 🔄 Multiple provider types (OpenAI, Google, Anthropic compatible)
 - 🛠️ MCP and Skills support
 - 📝 Markdown rendering (code highlighting, formulas, tables, Mermaid)
-- 🔍 Search capabilities (Exa, Tavily, Zhipu, LinkUp, Brave, Perplexity, … — add them yourself)
 - 🧩 Prompt variables (model name, time, …)
-- 🤳 QR code export and import for providers
-- 🤖 Agent customization
 - 📝 AI translation
-- 🌐 Custom HTTP request headers and bodies
-- 💌 SillyTavern character card import
 
 ## 🔨 Building
 
@@ -217,7 +209,6 @@ Technology stack:
 | [docs/remote-config.example.json](docs/remote-config.example.json) | A complete sample configuration |
 | [tools/config-server/README.md](tools/config-server/README.md) | Server API reference and operational notes |
 | [docs/references/chat-generation-pipeline.md](docs/references/chat-generation-pipeline.md) | Reference for the message generation pipeline |
-| [terminal/README.md](terminal/README.md) | Terminal emulator core and its relation to the `terminal-view` aar |
 | [AGENTS.md](AGENTS.md) | Repository conventions for contributors and agents |
 
 ## 📄 License

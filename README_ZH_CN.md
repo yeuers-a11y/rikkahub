@@ -28,10 +28,9 @@
 | --- | --- | --- |
 | **配置下发服务** | 你的机器上一个 Node 进程（`tools/config-server/`） | **要**，一个后台统一维护供应商、MCP、助手、技能和工作区 |
 | **远程工作区（SSH）** | 任意一台开了 `sshd` 的机器，可以和上面同一台 | 要，只是开 SSH |
-| **客户端内置 Web 服务** | 手机 App 自带的 Ktor 服务（8080 端口） | 不用，它长在 App 里 |
 
-三者互不相干。第三个是上游功能，本分支默认关闭且已移除设置页入口，基本用不上；
-前两个才是这个分支的重点。
+两者互不相干，也是这个分支的重点。上游的内置 Web 服务、媒体生成、终端，以及供应商、模型、MCP、
+搜索、语音、助手、工作区这些本地配置页都已移除，配置统一由后台下发。
 
 ## 🚀 快速开始
 
@@ -111,10 +110,9 @@ SSH 工作区的基础形态（账号密码或私钥、跳板机、主机指纹�
 ### 🎨 产品口径定制
 
 - 应用显示名改为 **Work**；新增三套冷色主题（默认「冰川雾蓝」，主题共 10 套），AMOLED 暗色默认开启。
-- **不预置任何供应商**：AI 供应商只能由后台下发或用户自行添加。
+- **不预置任何供应商**：AI 供应商只能由后台下发。
 - **不再预置联网搜索**：内置 Bing 搜索已移除，搜索服务列表默认为空；
-  联网搜索改由你自行添加的搜索服务（Exa、Tavily、Zhipu、LinkUp、Brave、Perplexity 等）
-  或 MCP 服务提供。
+  联网搜索改由后台下发的 MCP 服务提供。
 - 整套更新检查已移除（不查新版本、不弹更新提醒）；仓库里保留了上游的定时构建与发布流水线，
   但加了仓库名门禁，在本仓库不会产出安装包，需要本地自行构建。
 - 设置页与侧边栏精简：删掉赞助弹窗、记忆入口、聊天建议开关、消息导航按钮等一批开关，
@@ -123,21 +121,14 @@ SSH 工作区的基础形态（账号密码或私钥、跳板机、主机指纹�
 ## 📦 功能总览
 
 - 🎨 Material 3 Expressive 设计，10 套预设主题（含 3 套新增冷色主题）
-- 📦 工作区：基于 proot 的 Linux 智能体环境（本地）与 SSH 远程工作区
+- 📦 工作区：后台下发的 SSH 远程工作区
 - 🏢 配置下发：后台统管供应商、MCP、助手、技能、工作区与工具调度策略
 - 📱 Phone Use：让 AI 读取屏幕并操作本机其它应用
-- 🎬 媒体生成（图片、视频）
-- 🔄 多种类型的供应商支持，自定义 API / URL / 模型（OpenAI、Google、Anthropic 兼容）
-- 🖥️ 内置 Web 服务（上游功能，本分支默认关闭）
+- 🔄 多种类型的供应商支持（OpenAI、Google、Anthropic 兼容）
 - 🛠️ MCP 与 Skills 支持
 - 📝 Markdown 渲染（代码高亮、数学公式、表格、Mermaid）
-- 🔍 搜索能力（Exa、Tavily、Zhipu、LinkUp、Brave、Perplexity 等，需自行添加）
 - 🧩 Prompt 变量（模型名称、时间等）
-- 🤳 二维码导出和导入供应商
-- 🤖 智能体自定义
 - 📝 AI 翻译
-- 🌐 自定义 HTTP 请求头和请求体
-- 💌 SillyTavern 角色卡导入
 
 ## 🔨 构建
 
@@ -182,7 +173,6 @@ SSH 工作区的基础形态（账号密码或私钥、跳板机、主机指纹�
 | [docs/remote-config.example.json](docs/remote-config.example.json) | 一份完整的配置样例 |
 | [tools/config-server/README.md](tools/config-server/README.md) | 配置下发后端的接口参考与运维细节 |
 | [docs/references/chat-generation-pipeline.md](docs/references/chat-generation-pipeline.md) | 消息生成链路参考 |
-| [terminal/README.md](terminal/README.md) | 终端模拟器内核及其与 `terminal-view` aar 的关系 |
 | [AGENTS.md](AGENTS.md) | 仓库约定（贡献者与 agent 都看这份） |
 
 ## 📄 许可证

@@ -15,14 +15,11 @@ import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.service.ChatFloatingTracker
 import me.rerere.rikkahub.service.ChatNotificationManager
 import me.rerere.rikkahub.service.ChatService
-import me.rerere.rikkahub.service.MediaCreationService
 import me.rerere.rikkahub.ui.floating.ChatFloatingWindows
-import me.rerere.rikkahub.ui.pages.extensions.workspace.WorkspaceTerminalSessionManager
 import me.rerere.rikkahub.utils.EmojiData
 import me.rerere.rikkahub.utils.EmojiUtils
 import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.utils.SoundEffectPlayer
-import me.rerere.rikkahub.web.WebServerManager
 import me.rerere.tts.provider.TTSManager
 import org.koin.dsl.module
 
@@ -63,10 +60,6 @@ val appModule = module {
 
     single {
         SoundEffectPlayer(get())
-    }
-
-    single {
-        WorkspaceTerminalSessionManager(get(), get(), get(), get())
     }
 
     // 生成通知与业务解耦：ChatService 只发事件，通知由这里消费；
@@ -157,30 +150,6 @@ val appModule = module {
             backgroundShellManager = get(),
             draftStore = get(),
             codeModeSessionManager = get(),
-        )
-    }
-
-    single {
-        MediaCreationService(
-            context = get(),
-            appScope = get(),
-            settingsStore = get(),
-            repository = get(),
-            manager = get(),
-            remoteFileStore = get(),
-            okHttpClient = get(),
-        )
-    }
-
-    single {
-        WebServerManager(
-            context = get(),
-            appScope = get(),
-            chatService = get(),
-            conversationRepo = get(),
-            folderRepo = get(),
-            settingsStore = get(),
-            filesManager = get()
         )
     }
 }

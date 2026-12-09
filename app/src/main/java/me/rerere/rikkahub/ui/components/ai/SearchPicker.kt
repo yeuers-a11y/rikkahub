@@ -59,14 +59,14 @@ import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.ArrowRight01
 import me.rerere.hugeicons.stroke.GlobalSearch
 import me.rerere.hugeicons.stroke.SearchRemove
-import me.rerere.hugeicons.stroke.Settings03
 import me.rerere.rikkahub.R
-import me.rerere.rikkahub.Screen
+import me.rerere.search.SearchServiceOptions
+import me.rerere.search.SearchService
+import me.rerere.rikkahub.ui.components.ui.TagType
+import me.rerere.rikkahub.ui.components.ui.Tag
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.ui.components.ui.AutoAIIcon
-import me.rerere.rikkahub.ui.context.LocalNavController
-import me.rerere.rikkahub.ui.pages.setting.SearchAbilityTagLine
 
 enum class SearchMode {
     OFF,
@@ -175,7 +175,6 @@ private fun SearchPicker(
     onSelectProvider: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val navBackStack = LocalNavController.current
 
     val provider = model?.findProvider(settings.providers)
     val supportsBuiltInSearch = provider?.supportsBuiltInSearch == true
@@ -315,21 +314,7 @@ private fun SearchPicker(
                     { SearchAbilityTagLine(options = it) }
                 },
                 trailingContent = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        // 搜索设置只和本地搜索的服务商有关，跟着这一行一起出现
-                        IconButton(
-                            onClick = {
-                                onDismiss()
-                                navBackStack.navigate(Screen.SettingSearch)
-                            }
-                        ) {
-                            Icon(
-                                imageVector = HugeIcons.Settings03,
-                                contentDescription = stringResource(R.string.search_picker_title),
-                            )
-                        }
-                        Icon(HugeIcons.ArrowRight01, contentDescription = null)
-                    }
+                    Icon(HugeIcons.ArrowRight01, contentDescription = null)
                 },
             ) {
                 Text(
@@ -402,6 +387,31 @@ internal fun SearchProviderPicker(
                 ) {
                     Text(service.displayName)
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchAbilityTagLine(
+    modifier: Modifier = Modifier,
+    options: SearchServiceOptions
+) {
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+    ) {
+        Tag(
+            type = TagType.DEFAULT,
+        ) {
+            Text(stringResource(R.string.search_ability_search))
+        }
+        if (SearchService.getService(options).scrapingParameters(options) != null) {
+            Tag(
+                type = TagType.DEFAULT,
+            ) {
+                Text(stringResource(R.string.search_ability_scrape))
             }
         }
     }

@@ -69,7 +69,7 @@ https://setup.xins.live/rikkahub.json
 | `assistants` | 数组 | 助手 |
 | `workspaces` | 数组 | SSH 工作区（远程工作区） |
 | `skills` | 数组 | 下发的技能清单（内容包按 `downloadPath` 增量下载） |
-| `defaults` | 对象，可选 | 设置页「默认模型和提示词」里的几个模型槽位（`chatModel` / `fastModel` / `translateModel` / `ocrModel`），不填就保留用户原来的选择 |
+| `defaults` | 对象，可选 | 客户端的几个默认模型槽位（`chatModel` / `fastModel` / `translateModel` / `ocrModel`），不填就保留用户原来的选择 |
 | `toolHarness` | 对象，可选 | 工具调度策略：`onDemandTools`（按需加载工具）、`onDemandThreshold`（工具数超过多少才按需加载，默认 8）、`codeMode`（工作区代码模式）。老后台不返回时客户端保留现有配置 |
 | `codeExpiresAt` | 字符串，可选 | 这个识别码的到期时间（ISO-8601）。只在按用户下发的响应里出现，老后台不返回 |
 
@@ -281,7 +281,7 @@ https://setup.xins.live/rikkahub.json
 
 ### defaults
 
-设置页「默认模型和提示词」里的四个模型槽位。不填就保留用户原来的选择：
+客户端的四个默认模型槽位。不填就保留用户原来的选择：
 
 ```json
 {

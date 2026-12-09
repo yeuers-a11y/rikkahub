@@ -8,8 +8,6 @@ import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FavoriteRepository
 import me.rerere.rikkahub.data.repository.FilesRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
-import me.rerere.rikkahub.data.repository.GenMediaRepository
-import me.rerere.rikkahub.data.repository.MediaCreationRepository
 import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.data.repository.TranslationHistoryRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -40,14 +38,6 @@ val repositoryModule = module {
 
     single {
         TranslationHistoryRepository(get())
-    }
-
-    single {
-        GenMediaRepository(get())
-    }
-
-    single {
-        MediaCreationRepository(context = get(), database = get(), dao = get(), json = get())
     }
 
     single {
