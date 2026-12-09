@@ -63,6 +63,7 @@ import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.DatabaseMigrationTracker
 import me.rerere.rikkahub.data.db.MigrationState
 import me.rerere.rikkahub.ui.activity.SafeModeActivity
+import me.rerere.rikkahub.ui.components.ai.McpElicitationHost
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.context.LocalSharedTransitionScope
@@ -449,6 +450,8 @@ class RouteActivity : ComponentActivity() {
                     ) {
                         RemoteConfigOnboardingPage()
                     }
+                    // MCP 工具调用中途向用户索要信息（elicitation），任何页面都能弹出
+                    McpElicitationHost()
                     Toaster(
                         state = toastState,
                         modifier = Modifier.align(Alignment.TopCenter),

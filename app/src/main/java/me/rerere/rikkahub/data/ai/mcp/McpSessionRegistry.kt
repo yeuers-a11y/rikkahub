@@ -6,6 +6,7 @@ import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.util.StringValues
 import io.modelcontextprotocol.kotlin.sdk.ExperimentalMcpApi
 import io.modelcontextprotocol.kotlin.sdk.client.Client
+import io.modelcontextprotocol.kotlin.sdk.client.ClientOptions
 import io.modelcontextprotocol.kotlin.sdk.client.SseClientTransport
 import io.modelcontextprotocol.kotlin.sdk.client.StreamableHttpClientTransport
 import io.modelcontextprotocol.kotlin.sdk.shared.AbstractTransport
@@ -13,6 +14,8 @@ import io.modelcontextprotocol.kotlin.sdk.shared.RequestOptions
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequest
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequestParams
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
+import io.modelcontextprotocol.kotlin.sdk.types.ClientCapabilities
+import io.modelcontextprotocol.kotlin.sdk.types.ElicitRequest
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
 import io.modelcontextprotocol.kotlin.sdk.types.Method
 import io.modelcontextprotocol.kotlin.sdk.types.SubscriptionFilter
@@ -128,6 +131,7 @@ internal class McpSessionRegistry(
     private val httpClient: HttpClient,
     private val oauthCoordinator: McpOAuthCoordinator,
     private val statusStore: McpStatusStore,
+    private val elicitationBroker: McpElicitationBroker,
 ) {
     private val sessions = ConcurrentHashMap<Uuid, McpSession>()
 
@@ -143,6 +147,7 @@ internal class McpSessionRegistry(
         (sessions.keys - activeConfigs.keys).forEach { configId ->
             val detached = sessions.remove(configId) ?: return@forEach
             oauthCoordinator.forget(configId)
+            elicitationBroker.cancelAll(configId)
             statusStore.remove(configId)
             appScope.launch { closeSession(detached) }
         }
@@ -223,6 +228,7 @@ internal class McpSessionRegistry(
     suspend fun removeClient(config: McpServerConfig) {
         val session = sessions.remove(config.id)
         oauthCoordinator.forget(config.id)
+        elicitationBroker.cancelAll(config.id)
         if (session != null) closeSession(session)
         statusStore.remove(config.id)
     }
@@ -265,7 +271,7 @@ internal class McpSessionRegistry(
             stopToolListSubscription(session)
             oldClient?.let { closeClient(it, config.commonOptions.name) }
 
-            val sdkClient = createSdkClient()
+            val sdkClient = createSdkClient(session)
             val transport = createTransport(config)
             installTransportCallbacks(config, sdkClient, transport)
             installToolListChangedHandler(session, sdkClient)
@@ -560,9 +566,22 @@ internal class McpSessionRegistry(
             .onFailure { Log.w(TAG, "Failed to close MCP client $serverName", it) }
     }
 
-    private fun createSdkClient(): Client = Client(
-        clientInfo = Implementation(name = MCP_CLIENT_NAME, version = BuildConfig.VERSION_NAME)
-    )
+    private fun createSdkClient(session: McpSession): Client {
+        val client = Client(
+            clientInfo = Implementation(name = MCP_CLIENT_NAME, version = BuildConfig.VERSION_NAME),
+            options = ClientOptions(capabilities = CLIENT_CAPABILITIES),
+        )
+        // 2026-07-28 下 elicitation 由 MRTR 的 input_required 结果携带，SDK 填好回应后自动重试原请求；
+        // 旧协议则是服务器主动发来的 elicitation/create。两种情况都走这个处理器，等待用户在界面上作答。
+        client.setRequestHandler<ElicitRequest>(Method.Defined.ElicitationCreate) { request, _ ->
+            val config = session.config
+            Log.i(TAG, "Elicitation requested by ${config.id} (${config.commonOptions.name})")
+            elicitationBroker
+                .request(request.toMcpElicitation(config.id, config.commonOptions.name))
+                .toElicitResult()
+        }
+        return client
+    }
 
     private fun createTransport(config: McpServerConfig): AbstractTransport = when (config) {
         is McpServerConfig.SseTransportServer -> SseClientTransport(
@@ -596,6 +615,14 @@ internal class McpSessionRegistry(
         return message.contains("Maximum reconnection attempts exceeded", ignoreCase = true)
     }
 }
+
+// 支持表单与链接两种 elicitation；Roots / Sampling 已在 2026-07-28 弃用，不声明
+private val CLIENT_CAPABILITIES = ClientCapabilities(
+    elicitation = ClientCapabilities.Elicitation(
+        form = JsonObject(emptyMap()),
+        url = JsonObject(emptyMap()),
+    ),
+)
 
 /** 只包含会影响实际连接的字段；工具开关和 Schema 变化不会触发重连。 */
 internal data class McpConnectionKey(
