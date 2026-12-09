@@ -5,14 +5,11 @@ import android.util.Log
 import androidx.annotation.StringRes
 import androidx.core.net.toUri
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.completeWith
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -224,9 +221,6 @@ class ChatService(
         _errors.value = emptyList()
     }
 
-    private val _generationDoneFlow = MutableSharedFlow<Uuid>()
-    val generationDoneFlow: SharedFlow<Uuid> = _generationDoneFlow.asSharedFlow()
-
     // 会话被删除后发出，还开着这个会话的页面据此清空输入框（草稿和附件已经删掉了）
     private val _conversationDeletedFlow = MutableSharedFlow<Uuid>(extraBufferCapacity = 16)
     val conversationDeletedFlow: SharedFlow<Uuid> = _conversationDeletedFlow.asSharedFlow()
@@ -284,9 +278,6 @@ class ChatService(
     private fun onSessionGenerationFinished(session: ConversationSession, cause: Throwable?) {
         // 取消只来自停止（已自行暂停）或删除，这里再暂停会盖掉停止后用户发送时恢复的队列
         if (cause != null && cause !is CancellationException) session.inbox.pause()
-        if (session.state.value.isAwaitingToolApproval) {
-            session.inbox.failReplyWaiters(context.getString(R.string.chat_page_voice_tool_approval))
-        }
         appScope.launch {
             // 先压缩再处理收件箱：压缩任务结束时会再回到这里
             if (cause == null && launchAutoCompressIfNeeded(session) != null) return@launch
@@ -502,25 +493,6 @@ class ChatService(
         }
     }
 
-    /** Enqueue immediately; the result belongs to this item even after edits or later turns. */
-    fun enqueueVoiceMessage(conversationId: Uuid, text: String): Deferred<String?> {
-        val session = sessionManager.getOrCreate(conversationId)
-        val reply = CompletableDeferred<String?>()
-        synchronized(session) {
-            check(text.isNotBlank()) { context.getString(R.string.chat_page_voice_empty) }
-            check(!session.inbox.state.value.paused || session.inbox.state.value.messages.isEmpty()) {
-                context.getString(R.string.chat_page_voice_resume_queue)
-            }
-            check(!session.state.value.isAwaitingToolApproval) {
-                context.getString(R.string.chat_page_voice_tools_before_resume)
-            }
-            if (session.inbox.state.value.messages.isEmpty()) session.inbox.resume()
-            session.inbox.enqueue(listOf(UIMessagePart.Text(text)), reply = reply)
-            dispatchInbox(conversationId)
-        }
-        return reply
-    }
-
     /**
      * 放入一条运行时通知，例如后台命令结束。
      * 正在生成时这一轮在下一步请求模型前取走；空闲时主动开一轮，不用等用户再发消息。
@@ -561,7 +533,6 @@ class ChatService(
                 val assistant = settingsStore.awaitLoaded().getStoredAssistantOf(session.state.value)
                 val processedContent = queued.parts.replaceUserRegexes(assistant)
 
-                val previousIds = session.state.value.currentMessages.mapTo(HashSet()) { it.id }
                 // 等待中的通知存成用户消息之前的节点：写进回复的话，重新生成时就丢了。
                 // 不回复时留在收件箱，这一轮结束后单独开一轮
                 val notices = if (queued.answer) session.inbox.takeNotices() else emptyList()
@@ -578,31 +549,13 @@ class ChatService(
                 session.flush()
                 session.submittingMessage = null
 
-                val result = if (queued.answer) runTurn(session) else null
-
-                queued.reply?.completeWith(runCatching {
-                    // 失败时错误详情写进了助手消息，语音不能把它当成回复读出来
-                    check(result != TurnResult.ErrorReported) {
-                        context.getString(R.string.chat_page_voice_generation_failed)
-                    }
-                    check((result as? TurnResult.Finished)?.reason !is AgentFinishReason.AwaitingApproval) {
-                        context.getString(R.string.chat_page_voice_tool_approval)
-                    }
-                    session.state.value.currentMessages
-                        .filter { it.id !in previousIds && it.role == MessageRole.ASSISTANT }
-                        .joinToString("\n") { it.toText() }
-                })
-                // Voice owns playback, including when its observer has already left the page.
-                // The ordinary autoplay collector must not read a late voice reply again.
-                if (queued.reply == null) _generationDoneFlow.emit(conversationId)
+                if (queued.answer) runTurn(session)
             } catch (e: Exception) {
-                queued.reply?.completeExceptionally(e)
                 e.printStackTrace()
                 reportFailure(session, e, R.string.error_title_send_message)
             }
         }
-        job.invokeOnCompletion { cause ->
-            if (cause != null) queued.reply?.completeExceptionally(cause)
+        job.invokeOnCompletion {
             synchronized(session) {
                 if (session.submittingMessage?.id == queued.id) session.submittingMessage = null
             }
@@ -630,7 +583,6 @@ class ChatService(
                 session.update { it.copy(messageNodes = it.messageNodes + notices.toNoticeNode()) }
                 session.flush()
                 runTurn(session)
-                _generationDoneFlow.emit(conversationId)
             } catch (e: NotFoundException) {
                 Log.w(TAG, "sendQueuedNotices: conversation $conversationId not found, dropping notices")
                 session.inbox.takeNotices()
@@ -679,8 +631,6 @@ class ChatService(
                     } else {
                         runTurn(session, regenerateNodeId = node.id)
                     }
-
-                    _generationDoneFlow.emit(conversationId)
                 } catch (e: Exception) {
                     reportFailure(session, e, R.string.error_title_regenerate_message)
                 }
@@ -728,8 +678,6 @@ class ChatService(
                         if (!updated.isAwaitingToolApproval) {
                             runTurn(session)
                         }
-
-                        _generationDoneFlow.emit(conversationId)
                     }
                 } catch (e: Exception) {
                     reportFailure(session, e, R.string.error_title_tool_approval)

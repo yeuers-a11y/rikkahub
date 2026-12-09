@@ -2,8 +2,6 @@
 <resources>
   <string name="add">Add</string>
   <string name="app_name">Work</string>
-  <string name="asr_button_content_description">Speech Recognition</string>
-  <string name="asr_button_stop">Stop</string>
   <string name="assistant_page_cancel">Cancel</string>
   <string name="assistant_page_current_assistant">Current Assistant</string>
   <string name="assistant_page_default_assistant">Default Assistant</string>
@@ -256,8 +254,6 @@
   <string name="permission_go_to_settings">Go to Setting</string>
   <string name="permission_local_network">Local Network</string>
   <string name="permission_local_network_desc">Required to connect to self-hosted services on your local network, and to let other devices access the web server</string>
-  <string name="permission_microphone">Microphone</string>
-  <string name="permission_microphone_desc">Microphone permission is required for speech recognition</string>
   <string name="permission_notification">Notification</string>
   <string name="permission_notification_desc">Send notifications</string>
   <string name="permission_notification_card_desc">Allow notifications to see the progress of background tasks such as AI generation and the web server</string>
@@ -574,29 +570,6 @@
   <string name="chat_generation_feedback_failed">Sorry, I couldn\'t complete this reply.\n\n**Error details:** %1$s\n\nPlease check the configuration or try again later.</string>
   <string name="search_page_scope_current_assistant">Current Assistant</string>
   <string name="search_page_scope_all_assistants">All Assistants</string>
-  <string name="chat_page_voice_title">Voice mode</string>
-  <string name="chat_page_voice_connecting">Connecting…</string>
-  <string name="chat_page_voice_listening_queued">Listening; new speech will be queued</string>
-  <string name="chat_page_voice_listening">Listening; your message will be sent when you finish speaking</string>
-  <string name="chat_page_voice_transcribing">Finalizing transcription…</string>
-  <string name="chat_page_voice_waiting">Waiting for the reply; listening will resume afterward</string>
-  <string name="chat_page_voice_paused">Paused</string>
-  <string name="chat_page_voice_retry">Retry</string>
-  <string name="chat_page_voice_end">End</string>
-  <string name="chat_page_voice_configure_asr">Configure ASR in speech settings first</string>
-  <string name="chat_page_voice_unsupported_asr">This ASR provider does not support server-side speech endpointing. Use OpenAI Realtime, DashScope, or Volcengine.</string>
-  <string name="chat_page_voice_select_model">Select a chat model first</string>
-  <string name="chat_page_voice_finish_dictation">Finish the current voice input first</string>
-  <string name="chat_page_voice_resume_queue">The message queue is paused. Resume it first.</string>
-  <string name="chat_page_voice_pending_tools">Resolve pending tool approvals first</string>
-  <string name="chat_page_voice_configure_key">Configure the ASR API key first</string>
-  <string name="chat_page_voice_no_endpointing">This ASR provider does not support server-side speech endpointing</string>
-  <string name="chat_page_voice_failed">Voice mode failed. Please restart it.</string>
-  <string name="chat_page_voice_tool_approval">Tool approval is required. Resolve it, then restart voice mode.</string>
-  <string name="chat_page_voice_empty">No speech was recognized</string>
-  <string name="chat_page_voice_tools_before_resume">Resolve pending tool approvals before resuming voice mode</string>
-  <string name="chat_page_voice_generation_failed">Model generation failed. Check the error in the chat.</string>
-  <string name="chat_page_voice_queue_paused">The message queue is paused. Resolve the issue, then restart voice mode.</string>
   <string name="chat_page_queue_resume">Resume sending</string>
   <string name="chat_page_queue_image">[Image]</string>
   <string name="chat_page_queue_file">[File]</string>

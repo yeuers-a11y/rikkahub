@@ -22,7 +22,7 @@
 ## 完整链路
 
 ```
-用户发送（聊天页 / 语音 / Web）
+用户发送（聊天页）
     │
     ▼
 ChatService.sendMessage()                       ChatService.kt:476

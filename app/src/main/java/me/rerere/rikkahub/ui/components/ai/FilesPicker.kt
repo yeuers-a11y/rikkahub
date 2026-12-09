@@ -98,7 +98,6 @@ internal fun FilesPicker(
     onPickAudio: () -> Unit,
     onPickFile: () -> Unit,
     onSketch: () -> Unit,
-    onStartVoiceMode: (() -> Unit)? = null,
 ) {
     val settings = LocalSettings.current
 

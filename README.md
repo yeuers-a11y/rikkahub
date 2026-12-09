@@ -31,8 +31,9 @@ phone app  --SSH(:22)-->  remote workspace host (can be the same machine)
 | **Remote workspace (SSH)** | Any machine with `sshd`; can be the same one | Yes — just open SSH |
 
 The two are unrelated, and they are the point of this branch. The upstream built-in web server,
-media generation, terminal and the local configuration pages (providers, models, MCP, search,
-speech, assistants, workspaces) were removed: configuration comes from the backend.
+media generation, terminal, speech (TTS and voice input), the floating chat window and the local
+configuration pages (providers, models, MCP, search, assistants, workspaces) were removed:
+configuration comes from the backend.
 
 ## 🚀 Getting started
 

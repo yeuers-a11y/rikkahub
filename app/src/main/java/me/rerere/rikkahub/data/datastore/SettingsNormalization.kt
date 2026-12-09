@@ -60,7 +60,6 @@ internal fun Settings.withoutInvalidReferences(): Settings {
     val validLorebookIds = settings.lorebooks.map { it.id }.toSet()
     val validQuickMessageIds = settings.quickMessages.map { it.id }.toSet()
     val validModelIds by lazy { settings.providers.flatMap { it.models }.mapTo(HashSet()) { it.id } }
-    val asrProviders = settings.asrProviders.distinctBy { it.id }
     return settings.copy(
         // 选中的助手被删除后改选第一个，避免直接读 assistantId 的地方拿到失效的 ID
         assistantId = settings.assistantId
@@ -90,10 +89,6 @@ internal fun Settings.withoutInvalidReferences(): Settings {
                 }.toSet()
             )
         },
-        asrProviders = asrProviders,
-        selectedASRProviderId = settings.selectedASRProviderId
-            ?.takeIf { id -> asrProviders.any { provider -> provider.id == id } }
-            ?: asrProviders.firstOrNull()?.id,
         favoriteModels = settings.favoriteModels.filter { it in validModelIds }.distinct(),
         modeInjections = settings.modeInjections.distinctBy { it.id },
         lorebooks = settings.lorebooks.distinctBy { it.id },

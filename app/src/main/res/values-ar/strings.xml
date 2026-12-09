@@ -2,8 +2,6 @@
 <resources>
   <string name="add">إضافة</string>
   <string name="app_name">Work</string>
-  <string name="asr_button_content_description">التعرف على الكلام</string>
-  <string name="asr_button_stop">إيقاف</string>
   <string name="assistant_page_cancel">إلغاء</string>
   <string name="assistant_page_current_assistant">المساعد الحالي</string>
   <string name="assistant_page_default_assistant">المساعد الافتراضي</string>
@@ -186,28 +184,6 @@
   <string name="chat_page_scroll_to_bottom">التمرير إلى الأسفل</string>
   <string name="chat_page_search_chats">البحث في الدردشات</string>
   <string name="chat_page_today">اليوم</string>
-  <string name="chat_page_voice_configure_asr">قم بضبط ASR في إعدادات الكلام أولاً</string>
-  <string name="chat_page_voice_configure_key">قم بضبط مفتاح API الخاص بـ ASR أولاً</string>
-  <string name="chat_page_voice_connecting">جارٍ الاتصال…</string>
-  <string name="chat_page_voice_empty">لم يتم التعرف على أي كلام</string>
-  <string name="chat_page_voice_end">إنهاء</string>
-  <string name="chat_page_voice_failed">فشل وضع الصوت. يرجى إعادة تشغيله.</string>
-  <string name="chat_page_voice_finish_dictation">أكمل الإدخال الصوتي الحالي أولاً</string>
-  <string name="chat_page_voice_generation_failed">فشل توليد النموذج. تحقق من الخطأ في الدردشة.</string>
-  <string name="chat_page_voice_listening">يستمع؛ سيتم إرسال رسالتك عند انتهاء حديثك</string>
-  <string name="chat_page_voice_listening_queued">يستمع؛ سيتم وضع الكلام الجديد في قائمة الانتظار</string>
-  <string name="chat_page_voice_no_endpointing">مزوّد ASR هذا لا يدعم تحديد نقاط نهاية الكلام من جانب الخادم</string>
-  <string name="chat_page_voice_paused">متوقف مؤقتًا</string>
-  <string name="chat_page_voice_pending_tools">عالج موافقات الأدوات المعلّقة أولاً</string>
-  <string name="chat_page_voice_queue_paused">قائمة انتظار الرسائل متوقفة مؤقتًا. عالج المشكلة، ثم أعد تشغيل وضع الصوت.</string>
-  <string name="chat_page_voice_resume_queue">قائمة انتظار الرسائل متوقفة مؤقتًا. استأنفها أولاً.</string>
-  <string name="chat_page_voice_retry">إعادة المحاولة</string>
-  <string name="chat_page_voice_select_model">اختر نموذج دردشة أولاً</string>
-  <string name="chat_page_voice_title">وضع الصوت</string>
-  <string name="chat_page_voice_tool_approval">يلزم اعتماد الأداة. عالج الأمر، ثم أعد تشغيل وضع الصوت.</string>
-  <string name="chat_page_voice_tools_before_resume">عالج الموافقات المعلّقة على الأدوات قبل استئناف وضع الصوت</string>
-  <string name="chat_page_voice_transcribing">جارٍ إنهاء النسخ النصي…</string>
-  <string name="chat_page_voice_unsupported_asr">مزوّد ASR هذا لا يدعم تحديد نقاط نهاية الكلام من جانب الخادم. استخدم OpenAI Realtime أو DashScope أو Volcengine.</string>
   <string name="chat_page_yesterday">أمس</string>
   <string name="citations_count">%1$d استشهادات</string>
   <string name="code_block_collapse">طي</string>
@@ -313,8 +289,6 @@
   <string name="permission_go_to_settings">الانتقال إلى الإعدادات</string>
   <string name="permission_local_network">الشبكة المحلية</string>
   <string name="permission_local_network_desc">مطلوب للاتصال بالخدمات المستضافة ذاتيًا على الشبكة المحلية، وللسماح للأجهزة الأخرى بالوصول إلى خادم الويب</string>
-  <string name="permission_microphone">الميكروفون</string>
-  <string name="permission_microphone_desc">إذن الميكروفون مطلوب للتعرف على الكلام</string>
   <string name="permission_notification">الإشعارات</string>
   <string name="permission_notification_desc">إرسال الإشعارات</string>
   <string name="permission_permanently_denied">مرفوض نهائيًا</string>
@@ -663,7 +637,6 @@
   <string name="setting_display_page_enable_quote_highlight_desc">تلوين النص داخل علامات الاقتباس بلون السمة لإبراز حوار الشخصيات</string>
   <string name="chat_input_edit_reasoning">تعديل الاستدلال</string>
   <string name="chat_input_reasoning_placeholder">محتوى الاستدلال</string>
-  <string name="chat_page_voice_waiting">في انتظار الرد؛ سيستأنف الاستماع بعد ذلك</string>
   <string name="chat_page_compress_nothing_to_compress">لا توجد رسائل جديدة لضغطها منذ آخر ملخّص</string>
   <string name="chat_page_compress_handle_pending_tools">عالج استدعاءات الأدوات المعلّقة قبل الضغط</string>
   <string name="chat_page_compress_tool_call_response">حاول النموذج استدعاء أداة بدلاً من كتابة الملخّص. يُرجى المحاولة مرة أخرى.</string>

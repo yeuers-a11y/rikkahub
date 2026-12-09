@@ -16,7 +16,6 @@ import me.rerere.rikkahub.service.ChatService
 import me.rerere.rikkahub.utils.EmojiData
 import me.rerere.rikkahub.utils.EmojiUtils
 import me.rerere.rikkahub.utils.JsonInstant
-import me.rerere.rikkahub.utils.SoundEffectPlayer
 import org.koin.dsl.module
 
 val appModule = module {
@@ -44,10 +43,6 @@ val appModule = module {
 
     single {
         Firebase.analytics
-    }
-
-    single {
-        SoundEffectPlayer(get())
     }
 
     // 生成通知与业务解耦：ChatService 只发事件，通知由这里消费；

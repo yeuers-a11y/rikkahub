@@ -3,7 +3,6 @@ package me.rerere.rikkahub.data.datastore
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ModelType
 import me.rerere.ai.provider.ProviderSetting
-import me.rerere.asr.ASRProviderSetting
 import me.rerere.rikkahub.data.model.Assistant
 import kotlin.uuid.Uuid
 
@@ -59,13 +58,6 @@ fun Settings.getAssistantById(id: Uuid): Assistant? {
 /** 该助手绑定的快捷消息，顺序跟随全局快捷消息列表。 */
 fun Settings.getQuickMessagesOfAssistant(assistant: Assistant) =
     quickMessages.filter { it.id in assistant.quickMessageIds }
-
-/** 当前选中的 ASR 提供商，未选择或选中的 ID 已不存在时回退到第一个。 */
-fun Settings.getSelectedASRProvider(): ASRProviderSetting? {
-    return selectedASRProviderId?.let { id ->
-        asrProviders.find { it.id == id }
-    } ?: asrProviders.firstOrNull()
-}
 
 /**
  * 翻译使用的模型。

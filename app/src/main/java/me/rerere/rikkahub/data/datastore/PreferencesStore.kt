@@ -157,9 +157,6 @@ class SettingsStore internal constructor(
         // 媒体生成
 
 
-        // ASR
-        val ASR_PROVIDERS = stringPreferencesKey("asr_providers")
-        val SELECTED_ASR_PROVIDER = stringPreferencesKey("selected_asr_provider")
 
         // Web Server
 

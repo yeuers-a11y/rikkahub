@@ -2,8 +2,6 @@
 <resources>
   <string name="add">เพิ่ม</string>
   <string name="app_name">Work</string>
-  <string name="asr_button_content_description">การรู้จำเสียงพูด</string>
-  <string name="asr_button_stop">หยุด</string>
   <string name="assistant_page_memory_desc">เมื่อเปิดใช้ความจำ ผู้ช่วยจะจดจำสิ่งที่คุณบอกและนำไปใช้ในการสนทนาครั้งถัดไป ความจำจะถูกจัดระเบียบเบื้องหลังเมื่อการแชทหยุดชั่วคราว ฟีเจอร์นี้ต้องให้โมเดลรองรับการเรียกใช้เครื่องมือจึงจะทำงานได้อย่างถูกต้อง</string>
   <string name="assistant_page_quick_message_content">เนื้อหา</string>
   <string name="assistant_page_quick_message_title">ชื่อเรื่อง</string>
@@ -249,8 +247,6 @@
   <string name="notification_live_update_title">กำลังสร้างคำตอบ...</string>
   <string name="notification_live_update_tool">กำลังเรียกใช้เครื่องมือ: %s</string>
   <string name="notification_live_update_writing">กำลังเขียนคำตอบ...</string>
-  <string name="permission_microphone">ไมโครโฟน</string>
-  <string name="permission_microphone_desc">ต้องได้รับสิทธิ์เข้าถึงไมโครโฟนสำหรับการรู้จำเสียงพูด</string>
   <string name="permission_notification">การแจ้งเตือน</string>
   <string name="permission_notification_desc">ส่งการแจ้งเตือน</string>
   <string name="permission_notification_card_desc">อนุญาตการแจ้งเตือนเพื่อดูความคืบหน้าของงานเบื้องหลัง เช่น การสร้างด้วย AI และเว็บเซิร์ฟเวอร์</string>
@@ -556,12 +552,6 @@
   <string name="chat_generation_network_disconnected">ขาดการเชื่อมต่อเครือข่าย</string>
   <string name="search_page_scope_current_assistant">ผู้ช่วยปัจจุบัน</string>
   <string name="search_page_scope_all_assistants">ผู้ช่วยทั้งหมด</string>
-  <string name="chat_page_voice_title">โหมดเสียง</string>
-  <string name="chat_page_voice_connecting">กำลังเชื่อมต่อ…</string>
-  <string name="chat_page_voice_listening_queued">กำลังฟัง เสียงใหม่จะถูกจัดคิว</string>
-  <string name="chat_page_voice_listening">กำลังฟัง ข้อความจะถูกส่งเมื่อคุณพูดจบ</string>
-  <string name="chat_page_voice_transcribing">กำลังถอดเสียงให้เสร็จ…</string>
-  <string name="chat_page_voice_waiting">กำลังรอคำตอบ ระบบจะกลับมาฟังอีกครั้งหลังจากนั้น</string>
   <string name="chat_page_queue_resume">ส่งต่อจากที่หยุดไว้</string>
   <string name="chat_page_queue_image">[รูปภาพ]</string>
   <string name="chat_page_queue_file">[ไฟล์]</string>
@@ -572,16 +562,6 @@
   <string name="chat_page_queue_edit_title">แก้ไขข้อความในคิว</string>
   <string name="chat_page_queue_paused_count">คิวหยุดชั่วคราว · %1$d</string>
   <string name="chat_page_queue_pending_count">อยู่ในคิว · %1$d</string>
-  <string name="chat_page_voice_paused">หยุดชั่วคราว</string>
-  <string name="chat_page_voice_retry">ลองอีกครั้ง</string>
-  <string name="chat_page_voice_end">สิ้นสุด</string>
-  <string name="chat_page_voice_configure_asr">กำหนดค่า ASR ในการตั้งค่าเสียงพูดก่อน</string>
-  <string name="chat_page_voice_unsupported_asr">ผู้ให้บริการ ASR รายนี้ไม่รองรับการตรวจจุดสิ้นสุดคำพูดฝั่งเซิร์ฟเวอร์ โปรดใช้ OpenAI Realtime, DashScope หรือ Volcengine</string>
-  <string name="chat_page_voice_select_model">เลือกโมเดลแชทก่อน</string>
-  <string name="chat_page_voice_finish_dictation">ทำการป้อนเสียงปัจจุบันให้เสร็จก่อน</string>
-  <string name="chat_page_voice_resume_queue">คิวข้อความถูกหยุดชั่วคราว โปรดดำเนินการต่อก่อน</string>
-  <string name="chat_page_voice_pending_tools">โปรดจัดการคำขออนุมัติเครื่องมือที่ค้างอยู่ก่อน</string>
-  <string name="chat_page_voice_configure_key">กำหนดค่าคีย์ API ของ ASR ก่อน</string>
   <string name="setting_display_page_background_effect_title">เอฟเฟกต์พื้นหลังแถบป้อนข้อมูล</string>
   <string name="setting_display_page_background_effect_desc">เปิดใช้เอฟเฟกต์เบลอหรือแก้วบนแถบป้อนข้อมูลแชท</string>
   <string name="setting_display_page_background_effect_type">ประเภทเอฟเฟกต์พื้นหลัง</string>
@@ -592,13 +572,6 @@
   <string name="chat_generation_network_unknown_host">ไม่สามารถค้นหาที่อยู่เซิร์ฟเวอร์ได้</string>
   <string name="chat_generation_network_timeout">การเชื่อมต่อหมดเวลา</string>
   <string name="chat_generation_network_unreachable">ไม่สามารถเชื่อมต่อกับเซิร์ฟเวอร์ได้</string>
-  <string name="chat_page_voice_no_endpointing">ผู้ให้บริการ ASR รายนี้ไม่รองรับการตรวจจุดสิ้นสุดเสียงพูดฝั่งเซิร์ฟเวอร์</string>
-  <string name="chat_page_voice_failed">โหมดเสียงล้มเหลว โปรดเริ่มใหม่</string>
-  <string name="chat_page_voice_tool_approval">ต้องมีการอนุมัติเครื่องมือ โปรดจัดการให้เรียบร้อย แล้วเริ่มโหมดเสียงใหม่</string>
-  <string name="chat_page_voice_empty">ไม่พบเสียงพูดที่รับรู้ได้</string>
-  <string name="chat_page_voice_tools_before_resume">จัดการคำขออนุมัติเครื่องมือที่ค้างอยู่ก่อนกลับเข้าสู่โหมดเสียง</string>
-  <string name="chat_page_voice_generation_failed">โมเดลสร้างคำตอบไม่สำเร็จ โปรดตรวจสอบข้อผิดพลาดในแชท</string>
-  <string name="chat_page_voice_queue_paused">คิวข้อความถูกหยุดชั่วคราว แก้ไขปัญหา แล้วเริ่มโหมดเสียงใหม่</string>
   <string name="assistant_page_time_reminder_interval">ระยะห่างการเตือนเวลา</string>
   <string name="assistant_page_time_reminder_interval_label">ช่วงเวลา (นาที)</string>
   <string name="assistant_page_time_reminder_interval_hint">ป้อนจำนวนเต็มบวก ระบบจะแทรกการเตือนเมื่อช่องว่างระหว่างข้อความเกินช่วงเวลานี้</string>

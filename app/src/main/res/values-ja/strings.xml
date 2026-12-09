@@ -2,8 +2,6 @@
 <resources>
   <string name="add">追加</string>
   <string name="app_name">Work</string>
-  <string name="asr_button_content_description">音声認識</string>
-  <string name="asr_button_stop">停止</string>
   <string name="assistant_page_cancel">キャンセル</string>
   <string name="assistant_page_current_assistant">現在のアシスタント</string>
   <string name="assistant_page_default_assistant">デフォルトアシスタント</string>
@@ -252,8 +250,6 @@
   <string name="permission_go_to_settings">アプリ設定へ移動</string>
   <string name="permission_local_network">ローカルネットワーク</string>
   <string name="permission_local_network_desc">ローカルネットワーク上のセルフホストサービスへの接続や、他のデバイスから Web サーバーへのアクセスに必要です</string>
-  <string name="permission_microphone">マイク</string>
-  <string name="permission_microphone_desc">音声認識にはマイクの権限が必要です</string>
   <string name="permission_notification">通知</string>
   <string name="permission_notification_desc">通知を送信する</string>
   <string name="permission_permanently_denied">永久に拒否されました</string>
@@ -556,16 +552,6 @@
   <string name="setting_files_page_clean_range_description">完全に削除するファイルを選択してください。この操作は元に戻せません。</string>
   <string name="search_page_scope_current_assistant">現在のアシスタント</string>
   <string name="search_page_scope_all_assistants">すべてのアシスタント</string>
-  <string name="chat_page_voice_title">音声モード</string>
-  <string name="chat_page_voice_connecting">接続中…</string>
-  <string name="chat_page_voice_listening_queued">聞き取り中；新しい発話はキューに追加されます</string>
-  <string name="chat_page_voice_listening">聞き取り中；話し終わるとメッセージが送信されます</string>
-  <string name="chat_page_voice_transcribing">文字起こしを確定中…</string>
-  <string name="chat_page_voice_paused">一時停止中</string>
-  <string name="chat_page_voice_retry">再試行</string>
-  <string name="chat_page_voice_end">終了</string>
-  <string name="chat_page_voice_configure_asr">まず音声設定でASRを設定してください</string>
-  <string name="chat_page_voice_unsupported_asr">このASRプロバイダーはサーバーサイドの発話終了検出をサポートしていません。OpenAI Realtime、DashScope、Volcengineを使用してください。</string>
   <string name="chat_page_queue_resume">送信を再開</string>
   <string name="chat_page_queue_image">[画像]</string>
   <string name="chat_page_queue_file">[ファイル]</string>
@@ -576,18 +562,6 @@
   <string name="chat_page_queue_edit_title">送信待ちメッセージを編集</string>
   <string name="chat_page_queue_paused_count">送信一時停止中 · %1$d</string>
   <string name="chat_page_queue_pending_count">送信待ち · %1$d</string>
-  <string name="chat_page_voice_select_model">最初にチャットモデルを選択してください</string>
-  <string name="chat_page_voice_finish_dictation">先に現在の音声入力を終了してください</string>
-  <string name="chat_page_voice_resume_queue">メッセージキューは一時停止されています。先に再開してください。</string>
-  <string name="chat_page_voice_pending_tools">先に保留中のツール承認を処理してください</string>
-  <string name="chat_page_voice_configure_key">先にASR APIキーを設定してください</string>
-  <string name="chat_page_voice_no_endpointing">このASRプロバイダーはサーバーサイドの音声エンドポインティングをサポートしていません</string>
-  <string name="chat_page_voice_failed">音声モードが失敗しました。再起動してください。</string>
-  <string name="chat_page_voice_tool_approval">ツールの承認が必要です。対応してから、音声モードを再起動してください。</string>
-  <string name="chat_page_voice_empty">音声が認識されませんでした</string>
-  <string name="chat_page_voice_tools_before_resume">音声モードを再開する前に、保留中のツール承認を処理してください</string>
-  <string name="chat_page_voice_generation_failed">モデルの応答生成に失敗しました。チャットでエラーを確認してください。</string>
-  <string name="chat_page_voice_queue_paused">メッセージキューが一時停止しています。問題を解決してから、音声モードを再起動してください。</string>
   <string name="assistant_page_time_reminder_interval">時間リマインダー間隔</string>
   <string name="assistant_page_time_reminder_interval_label">間隔（分）</string>
   <string name="assistant_page_time_reminder_interval_hint">正の整数を入力してください。メッセージ間隔がこの値を超えると、リマインダーが挿入されます。</string>
@@ -663,7 +637,6 @@
   <string name="setting_display_page_enable_quote_highlight_desc">引用符内のテキストをテーマカラーで着色し、キャラクターのセリフを目立たせます</string>
   <string name="chat_input_edit_reasoning">推論を編集</string>
   <string name="chat_input_reasoning_placeholder">推論内容</string>
-  <string name="chat_page_voice_waiting">応答を待機中です。終了後に聞き取りを再開します</string>
   <string name="chat_page_compress_nothing_to_compress">前回の要約以降、圧縮する新しいメッセージはありません</string>
   <string name="chat_page_compress_handle_pending_tools">圧縮する前に、保留中のツール呼び出しを処理してください</string>
   <string name="chat_page_compress_tool_call_response">モデルが要約を作成する代わりにツールを呼び出そうとしました。もう一度お試しください。</string>

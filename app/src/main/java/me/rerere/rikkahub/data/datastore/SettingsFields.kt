@@ -170,17 +170,6 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
 
         // 媒体生成
 
-        // ASR
-        json(ASR_PROVIDERS, Settings::asrProviders) { copy(asrProviders = it) },
-        SettingsField(
-            SELECTED_ASR_PROVIDER,
-            Settings::selectedASRProviderId,
-            { copy(selectedASRProviderId = it) },
-            // 没选时不存这个 key
-            encode = { it?.toString() },
-            decode = { Uuid.parse(it) },
-        ),
-
         // Web Server
 
         // 提示词注入

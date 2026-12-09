@@ -2,8 +2,6 @@
 <resources>
   <string name="add">Hinzufügen</string>
   <string name="app_name">Work</string>
-  <string name="asr_button_content_description">Spracherkennung</string>
-  <string name="asr_button_stop">Stopp</string>
   <string name="assistant_page_current_assistant">Aktueller Assistent</string>
   <string name="assistant_page_default_assistant">Standard-Assistent</string>
   <string name="assistant_page_global_memory">Globale Erinnerung</string>
@@ -251,8 +249,6 @@
   <string name="permission_go_to_settings">Zu den Einstellungen</string>
   <string name="permission_local_network">Lokales Netzwerk</string>
   <string name="permission_local_network_desc">Erforderlich, um eine Verbindung zu selbst gehosteten Diensten im lokalen Netzwerk herzustellen und anderen Geräten den Zugriff auf den Webserver zu ermöglichen</string>
-  <string name="permission_microphone">Mikrofon</string>
-  <string name="permission_microphone_desc">Die Mikrofonberechtigung wird für die Spracherkennung benötigt</string>
   <string name="permission_notification">Benachrichtigung</string>
   <string name="permission_notification_desc">Benachrichtigungen senden</string>
   <string name="permission_permanently_denied">Dauerhaft abgelehnt</string>
@@ -551,11 +547,6 @@
   <string name="chat_generation_network_disconnected">Netzwerkverbindung verloren</string>
   <string name="search_page_scope_current_assistant">Aktueller Assistent</string>
   <string name="search_page_scope_all_assistants">Alle Assistenten</string>
-  <string name="chat_page_voice_title">Sprachmodus</string>
-  <string name="chat_page_voice_connecting">Wird verbunden…</string>
-  <string name="chat_page_voice_listening_queued">Höre zu; neue Spracheingabe wird in die Warteschlange gestellt</string>
-  <string name="chat_page_voice_listening">Höre zu; deine Nachricht wird gesendet, wenn du mit Sprechen fertig bist</string>
-  <string name="chat_page_voice_transcribing">Transkription wird abgeschlossen…</string>
   <string name="chat_page_move_to_folder">In Ordner verschieben</string>
   <string name="chat_page_remove_from_folder">Aus Ordner entfernen</string>
   <string name="backup_page_import_overwrite_confirm">Beim Importieren eines Backups werden die App-Daten überschrieben. Fortfahren?</string>
@@ -572,15 +563,6 @@
   <string name="assistant_page_time_reminder_interval_hint">Gib eine positive ganze Zahl ein. Eine Erinnerung wird eingefügt, wenn der Abstand zwischen Nachrichten dieses Intervall überschreitet.</string>
   <string name="assistant_page_time_reminder_interval_desc">Fügt eine Erinnerung ein, wenn der Abstand zwischen Nachrichten dieses Intervall überschreitet. Vor der ersten Benutzernachricht wird immer erinnert.</string>
   <string name="assistant_page_time_reminder_interval_value">%1$d Min.</string>
-  <string name="chat_page_voice_waiting">Warte auf die Antwort; danach wird das Zuhören fortgesetzt</string>
-  <string name="chat_page_voice_paused">Pausiert</string>
-  <string name="chat_page_voice_retry">Erneut versuchen</string>
-  <string name="chat_page_voice_end">Beenden</string>
-  <string name="chat_page_voice_configure_asr">Konfiguriere zuerst ASR in den Spracheinstellungen</string>
-  <string name="chat_page_voice_unsupported_asr">Dieser ASR-Anbieter unterstützt kein serverseitiges Sprach-Endpointing. Verwende OpenAI Realtime, DashScope oder Volcengine.</string>
-  <string name="chat_page_voice_select_model">Wähle zuerst ein Chat-Modell aus</string>
-  <string name="chat_page_voice_finish_dictation">Schließe zuerst die aktuelle Spracheingabe ab</string>
-  <string name="chat_page_voice_resume_queue">Die Nachrichtenwarteschlange ist pausiert. Setze sie zuerst fort.</string>
   <string name="chat_page_queue_resume">Senden fortsetzen</string>
   <string name="chat_page_queue_image">[Bild]</string>
   <string name="chat_page_queue_file">[Datei]</string>
@@ -619,15 +601,6 @@
   <string name="assistant_page_memory_dream_hint">Verwandelt deine Chats in Erinnerungen, sobald sie pausieren</string>
   <string name="assistant_page_memory_dream_failed">Träumen fehlgeschlagen: %s</string>
   <string name="assistant_page_memory_dream_no_changes">Nichts Neues zu erinnern</string>
-  <string name="chat_page_voice_pending_tools">Löse zuerst ausstehende Tool-Freigaben.</string>
-  <string name="chat_page_voice_configure_key">Konfiguriere zuerst den ASR-API-Schlüssel.</string>
-  <string name="chat_page_voice_no_endpointing">Dieser ASR-Anbieter unterstützt keine serverseitige Sprach-Endpunktierung.</string>
-  <string name="chat_page_voice_failed">Sprachmodus fehlgeschlagen. Bitte starte ihn neu.</string>
-  <string name="chat_page_voice_tool_approval">Eine Tool-Freigabe ist erforderlich. Erledige sie und starte dann den Sprachmodus neu.</string>
-  <string name="chat_page_voice_empty">Keine Sprache erkannt.</string>
-  <string name="chat_page_voice_tools_before_resume">Löse ausstehende Tool-Freigaben, bevor du den Sprachmodus wieder aufnimmst.</string>
-  <string name="chat_page_voice_generation_failed">Modellgenerierung fehlgeschlagen. Prüfe den Fehler im Chat.</string>
-  <string name="chat_page_voice_queue_paused">Die Nachrichtenwarteschlange ist pausiert. Behebe das Problem und starte dann den Sprachmodus neu.</string>
   <string name="assistant_page_memory_dream_updated">Erinnerung aktualisiert: %s</string>
   <string name="assistant_page_memory_dream_removed">%s entfernt</string>
   <string name="assistant_page_memory_updated_at">Aktualisiert %s</string>

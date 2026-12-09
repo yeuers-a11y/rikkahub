@@ -298,7 +298,6 @@ dependencies {
     implementation(project(":ai"))
     implementation(project(":document"))
     implementation(project(":search"))
-    implementation(project(":speech"))
     implementation(project(":common"))
     implementation(project(":material3"))
     implementation(project(":ui"))

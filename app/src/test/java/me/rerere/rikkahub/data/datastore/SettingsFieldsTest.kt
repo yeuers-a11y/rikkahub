@@ -6,7 +6,6 @@ import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.descriptors.elementNames
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.ProviderSetting
-import me.rerere.asr.ASRProviderSetting
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Lorebook
@@ -18,7 +17,6 @@ import me.rerere.rikkahub.ui.theme.CustomTheme
 import me.rerere.search.SearchCommonOptions
 import me.rerere.search.SearchServiceOptions
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Test
 import kotlin.uuid.Uuid
 
@@ -70,7 +68,6 @@ class SettingsFieldsTest {
         assertEquals(DEFAULT_AUTO_MODEL_ID, settings.translateModeId)
         assertEquals(DEFAULT_MODE_INJECTIONS, settings.modeInjections)
         assertEquals(DEFAULT_ASSISTANT_ID, settings.assistantId)
-        assertEquals(null, settings.selectedASRProviderId)
         assertEquals(null, settings.memoryModelId)
         assertEquals(false, settings.dynamicColor)
     }
@@ -80,16 +77,6 @@ class SettingsFieldsTest {
         val preferences = mutablePreferencesOf(SettingsStore.FAST_MODEL_REASONING_LEVEL to "REMOVED_LEVEL")
 
         assertEquals(ReasoningLevel.AUTO, preferences.toSettings().fastModelReasoningLevel)
-    }
-
-    @Test
-    fun `clearing the asr provider removes its key`() {
-        val preferences = mutablePreferencesOf().apply { putSettings(SAMPLE) }
-
-        preferences.putSettings(SAMPLE.copy(selectedASRProviderId = null), persisted = SAMPLE)
-
-        assertFalse(SettingsStore.SELECTED_ASR_PROVIDER in preferences)
-        assertEquals(null, preferences.toSettings().selectedASRProviderId)
     }
 
     @Test
@@ -162,8 +149,6 @@ private val SAMPLE = Settings(
     mcpServers = listOf(McpServerConfig.SseTransportServer(id = id(8), url = "https://example.com/sse")),
     webDavConfig = WebDavConfig(url = "https://dav.example.com"),
     s3Config = S3Config(bucket = "backup"),
-    asrProviders = listOf(ASRProviderSetting.OpenAIRealtime(id = id(11))),
-    selectedASRProviderId = id(11),
     modeInjections = listOf(PromptInjection.ModeInjection(id = id(14), name = "mode")),
     lorebooks = listOf(Lorebook(id = id(12), name = "lorebook")),
     quickMessages = listOf(QuickMessage(id = id(13), title = "hi")),
@@ -215,8 +200,6 @@ private val STORED_KEYS = setOf(
     "mcp_servers",
     "webdav_config",
     "s3_config",
-    "asr_providers",
-    "selected_asr_provider",
     "mode_injections",
     "lorebooks",
     "quick_messages",

@@ -27,10 +27,13 @@ data class PermissionInfo(
 enum class PermissionStatus {
     /** 未请求 */
     NotRequested,
+
     /** 已授权 */
     Granted,
+
     /** 被拒绝但可以再次请求 */
     Denied,
+
     /** 被拒绝且用户选择"不再询问" */
     DeniedPermanently
 }
@@ -57,13 +60,6 @@ val PermissionCamera = PermissionInfo(
     permission = Manifest.permission.CAMERA,
     displayName = { Text(stringResource(R.string.permission_camera)) },
     usage = { Text(stringResource(R.string.permission_camera_desc)) },
-    required = true
-)
-
-val PermissionRecordAudio = PermissionInfo(
-    permission = Manifest.permission.RECORD_AUDIO,
-    displayName = { Text(stringResource(R.string.permission_microphone)) },
-    usage = { Text(stringResource(R.string.permission_microphone_desc)) },
     required = true
 )
 
