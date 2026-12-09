@@ -86,6 +86,37 @@ class OAuthHttpClientTest {
     }
 
     @Test
+    fun `dynamic client registration declares native application type`() = runBlocking {
+        var request: Request? = null
+        val registrationClient = OAuthHttpClient(
+            OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    request = chain.request()
+                    Response.Builder()
+                        .request(chain.request())
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(201)
+                        .message("Created")
+                        .body("""{"client_id":"registered"}""".toResponseBody("application/json".toMediaType()))
+                        .build()
+                }
+                .build()
+        )
+
+        val response = registrationClient.registerClient(
+            registrationEndpoint = "https://auth.example.com/register",
+            request = OAuthHttpClient.ClientRegistrationRequest(
+                clientName = "Work",
+                redirectUris = listOf("http://localhost:52134/oauth/callback"),
+            ),
+        )
+
+        val body = Json.parseToJsonElement(request!!.bodyString()).jsonObject
+        assertEquals("native", body["application_type"]!!.jsonPrimitive.content)
+        assertEquals("registered", response.clientId)
+    }
+
+    @Test
     fun `authorization url contains pkce state scope and resources`() {
         val url = client.buildAuthorizationUrl(
             OAuthHttpClient.AuthorizationRequest(

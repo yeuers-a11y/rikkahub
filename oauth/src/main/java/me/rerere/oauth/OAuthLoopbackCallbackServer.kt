@@ -28,6 +28,8 @@ data class OAuthCallback(
     val state: String,
     val error: String?,
     val errorDescription: String?,
+    /** RFC 9207 授权响应中的 `iss` 参数；授权服务器未返回时为 null。 */
+    val issuer: String? = null,
 )
 
 /**
@@ -171,6 +173,7 @@ class OAuthLoopbackCallbackServer(
             state = state,
             error = error,
             errorDescription = call.request.queryParameters["error_description"],
+            issuer = call.request.queryParameters["iss"],
         )
         val responseHtml = if (error == null) successHtml() else errorHtml()
         if (!registration.claimed.compareAndSet(false, true)) {

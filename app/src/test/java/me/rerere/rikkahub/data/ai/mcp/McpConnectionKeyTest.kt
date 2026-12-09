@@ -33,6 +33,14 @@ class McpConnectionKeyTest {
     }
 
     @Test
+    fun `renaming the server does not affect connection key`() {
+        // clientInfo 固定标识客户端应用，与用户给服务器起的名字无关，改名不必重连
+        val renamed = base.copy(commonOptions = base.commonOptions.copy(name = "renamed"))
+
+        assertEquals(base.connectionKey(), renamed.connectionKey())
+    }
+
+    @Test
     fun `url transport and headers affect connection key`() {
         assertNotEquals(base.connectionKey(), base.copy(url = "https://example.com/other").connectionKey())
         assertNotEquals(

@@ -17,10 +17,12 @@ data class McpCommonOptions(
 )
 
 /**
- * OAuth 2.1 授权状态，遵循 MCP 授权规范 (2025-11-25)。
+ * OAuth 2.1 授权状态，遵循 MCP 授权规范 (2026-07-28)。
  *
- * 持久化了动态客户端注册结果、授权服务器端点以及令牌，用于对需要
- * OAuth 授权的 MCP Server 注入 `Authorization: Bearer` 请求头并支持刷新。
+ * 持久化了客户端凭据、授权服务器端点以及令牌，用于对需要 OAuth 授权的
+ * MCP Server 注入 `Authorization: Bearer` 请求头并支持刷新。
+ *
+ * 客户端凭据与签发它的授权服务器绑定（[issuer]），授权服务器变化后不得复用，须重新注册。
  */
 @Serializable
 data class McpOAuthState(
@@ -30,6 +32,8 @@ data class McpOAuthState(
     val authorizationEndpoint: String? = null,
     val tokenEndpoint: String? = null,
     val registrationEndpoint: String? = null,
+    // 签发 clientId 的授权服务器 issuer；旧版本保存的状态没有该字段
+    val issuer: String? = null,
     val redirectUri: String? = null,
     val scope: String? = null,
     val accessToken: String? = null,
@@ -42,7 +46,7 @@ data class McpOAuthState(
     override fun toString(): String =
         "McpOAuthState(enabled=$enabled, clientId=$clientId, clientSecret=${clientSecret.masked()}, " +
             "authorizationEndpoint=$authorizationEndpoint, tokenEndpoint=$tokenEndpoint, " +
-            "registrationEndpoint=$registrationEndpoint, redirectUri=$redirectUri, scope=$scope, " +
+            "registrationEndpoint=$registrationEndpoint, issuer=$issuer, redirectUri=$redirectUri, scope=$scope, " +
             "accessToken=${accessToken.masked()}, refreshToken=${refreshToken.masked()}, expiresAt=$expiresAt)"
 
     private fun String?.masked(): String = when {

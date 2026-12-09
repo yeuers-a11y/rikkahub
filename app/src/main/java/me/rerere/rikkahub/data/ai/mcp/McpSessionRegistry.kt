@@ -4,6 +4,7 @@ import android.util.Log
 import io.ktor.client.HttpClient
 import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.util.StringValues
+import io.modelcontextprotocol.kotlin.sdk.ExperimentalMcpApi
 import io.modelcontextprotocol.kotlin.sdk.client.Client
 import io.modelcontextprotocol.kotlin.sdk.client.SseClientTransport
 import io.modelcontextprotocol.kotlin.sdk.client.StreamableHttpClientTransport
@@ -13,8 +14,13 @@ import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequest
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequestParams
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
+import io.modelcontextprotocol.kotlin.sdk.types.Method
+import io.modelcontextprotocol.kotlin.sdk.types.SubscriptionFilter
 import io.modelcontextprotocol.kotlin.sdk.types.Tool
+import io.modelcontextprotocol.kotlin.sdk.types.ToolListChangedNotification
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -40,9 +46,11 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import me.rerere.rikkahub.AppScope
+import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
 
@@ -52,6 +60,14 @@ private const val BASE_RECONNECT_DELAY_MS = 1000L
 private const val MAX_RECONNECT_DELAY_MS = 30000L
 private val MCP_CONNECT_TIMEOUT = 45.seconds
 private val MCP_TOKEN_REFRESH_TIMEOUT = 30.seconds
+
+// clientInfo 标识客户端应用本身；2026-07-28 起随每个请求的 _meta 发送
+internal const val MCP_CLIENT_NAME = "Work"
+
+// 合并短时间内连续到达的 tools/list_changed，避免重复拉取工具列表
+private const val TOOL_RESYNC_DEBOUNCE_MS = 500L
+private const val MAX_LISTEN_FAILURES = 5
+private const val STABLE_LISTEN_DURATION_MS = 60_000L
 
 /** 单个 MCP Server 的全部运行时状态。 */
 private class McpSession(initialConfig: McpServerConfig) {
@@ -67,6 +83,12 @@ private class McpSession(initialConfig: McpServerConfig) {
     val lifecycleMutex = Mutex()
     var reconnectJob: Job? = null
     var reconnectAttempt: Int = 0
+
+    /** 接收 tools/list_changed 的订阅（新协议为 subscriptions/listen）；在 [lifecycleMutex] 内读写。 */
+    var listenJob: Job? = null
+
+    /** 收到工具列表变更后待执行的重新同步；通知回调不持锁，因此用原子引用。 */
+    val toolResyncJob = AtomicReference<Job?>(null)
 }
 
 private sealed interface ConnectResult {
@@ -240,11 +262,13 @@ internal class McpSessionRegistry(
             val oldClient = session.client
             session.client = null
             session.connectedConfig = null
+            stopToolListSubscription(session)
             oldClient?.let { closeClient(it, config.commonOptions.name) }
 
-            val sdkClient = createSdkClient(config)
+            val sdkClient = createSdkClient()
             val transport = createTransport(config)
             installTransportCallbacks(config, sdkClient, transport)
+            installToolListChangedHandler(session, sdkClient)
 
             try {
                 val syncedConfig = withTimeout(MCP_CONNECT_TIMEOUT) {
@@ -262,6 +286,7 @@ internal class McpSessionRegistry(
                 session.connectedConfig = syncedConfig
                 session.client = sdkClient
                 session.reconnectAttempt = 0
+                startToolListSubscription(session, sdkClient)
                 statusStore.update(config.id, McpStatus.Connected)
                 Log.i(TAG, "Connected MCP server ${config.id} (${config.commonOptions.name})")
                 ConnectResult.Success
@@ -347,6 +372,95 @@ internal class McpSessionRegistry(
         return updatedConfig
     }
 
+    /**
+     * 服务器工具列表变化时自动重新同步。
+     *
+     * 旧协议下通知随 GET 流推送；2026-07-28 起需通过 `subscriptions/listen` 主动订阅，
+     * 两者都由 [startToolListSubscription] 里的 [Client.listen] 处理。
+     */
+    private fun installToolListChangedHandler(session: McpSession, sdkClient: Client) {
+        sdkClient.setNotificationHandler<ToolListChangedNotification>(
+            Method.Defined.NotificationsToolsListChanged,
+        ) {
+            scheduleToolResync(session, sdkClient)
+            CompletableDeferred(Unit)
+        }
+    }
+
+    @OptIn(ExperimentalMcpApi::class)
+    private fun startToolListSubscription(session: McpSession, sdkClient: Client) {
+        session.listenJob?.cancel()
+        session.listenJob = null
+        if (sdkClient.serverCapabilities?.tools?.listChanged != true) return
+
+        val serverName = session.config.commonOptions.name
+        session.listenJob = appScope.launch {
+            var failures = 0
+            while (isActive && session.client === sdkClient) {
+                val startedAt = System.currentTimeMillis()
+                var honored = true
+                try {
+                    sdkClient.listen(SubscriptionFilter(toolsListChanged = true)) { acknowledged ->
+                        honored = acknowledged.toolsListChanged == true
+                    }
+                    if (!honored) {
+                        Log.i(TAG, "Server $serverName declined tools/list_changed subscription")
+                        return@launch
+                    }
+                    // 服务器主动结束订阅：短时间内反复结束视为异常，避免无限重连
+                    val stable = System.currentTimeMillis() - startedAt >= STABLE_LISTEN_DURATION_MS
+                    failures = if (stable) 1 else failures + 1
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    failures++
+                    Log.w(TAG, "tools/list_changed subscription for $serverName failed ($failures)", e)
+                }
+                if (failures > MAX_LISTEN_FAILURES) {
+                    Log.w(TAG, "Giving up tools/list_changed subscription for $serverName")
+                    return@launch
+                }
+                delay(calculateBackoffDelay(failures.coerceAtLeast(1)))
+                // 订阅中断期间可能错过变更，重新订阅前补一次同步
+                if (session.client === sdkClient) scheduleToolResync(session, sdkClient)
+            }
+        }
+    }
+
+    private fun stopToolListSubscription(session: McpSession) {
+        session.listenJob?.cancel()
+        session.listenJob = null
+        session.toolResyncJob.getAndSet(null)?.cancel()
+    }
+
+    private fun scheduleToolResync(session: McpSession, sourceClient: Client) {
+        val job = appScope.launch(start = CoroutineStart.LAZY) {
+            delay(TOOL_RESYNC_DEBOUNCE_MS)
+            resyncTools(session, sourceClient)
+        }
+        session.toolResyncJob.getAndSet(job)?.cancel()
+        job.start()
+    }
+
+    /** 只重新拉取工具列表，不改变连接状态；连接参数若随之变化，由配置流触发重连。 */
+    private suspend fun resyncTools(session: McpSession, sourceClient: Client) = withContext(Dispatchers.IO) {
+        session.lifecycleMutex.withLock {
+            if (sessions[session.config.id] !== session || session.client !== sourceClient) return@withLock
+            val connectedConfig = session.connectedConfig ?: return@withLock
+            try {
+                Log.i(TAG, "Tool list changed on ${session.config.id}, resyncing")
+                val syncedConfig = syncTools(session, sourceClient, session.config)
+                if (hasSameConnectionParameters(connectedConfig, syncedConfig)) {
+                    session.connectedConfig = syncedConfig
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to resync tools for ${session.config.id}", e)
+            }
+        }
+    }
+
     private fun installTransportCallbacks(
         config: McpServerConfig,
         sdkClient: Client,
@@ -383,6 +497,7 @@ internal class McpSessionRegistry(
                     val failedClient = session.client
                     session.client = null
                     session.connectedConfig = null
+                    stopToolListSubscription(session)
                     failedClient?.let { closeClient(it, session.config.commonOptions.name) }
                     statusStore.update(configId, McpStatus.Error("连接断开，已达最大重连次数"))
                     return@withLock
@@ -435,6 +550,7 @@ internal class McpSessionRegistry(
             val sdkClient = session.client
             session.client = null
             session.connectedConfig = null
+            stopToolListSubscription(session)
             sdkClient?.let { closeClient(it, session.config.commonOptions.name) }
         }
     }
@@ -444,8 +560,8 @@ internal class McpSessionRegistry(
             .onFailure { Log.w(TAG, "Failed to close MCP client $serverName", it) }
     }
 
-    private fun createSdkClient(config: McpServerConfig): Client = Client(
-        clientInfo = Implementation(name = config.commonOptions.name, version = "1.0")
+    private fun createSdkClient(): Client = Client(
+        clientInfo = Implementation(name = MCP_CLIENT_NAME, version = BuildConfig.VERSION_NAME)
     )
 
     private fun createTransport(config: McpServerConfig): AbstractTransport = when (config) {
@@ -485,7 +601,6 @@ internal class McpSessionRegistry(
 internal data class McpConnectionKey(
     val transportType: String,
     val serverUrl: String,
-    val clientName: String,
     val headers: List<Pair<String, String>>,
 )
 
@@ -495,7 +610,6 @@ internal fun McpServerConfig.connectionKey(): McpConnectionKey = McpConnectionKe
         is McpServerConfig.StreamableHTTPServer -> "streamable_http"
     },
     serverUrl = serverUrl,
-    clientName = commonOptions.name,
     headers = resolvedHeaders(),
 )
 
