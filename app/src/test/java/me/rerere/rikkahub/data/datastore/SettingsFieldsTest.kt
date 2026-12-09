@@ -53,7 +53,6 @@ class SettingsFieldsTest {
         assertEquals(STORED_KEYS, stored.keys)
         assertEquals(true, stored["dynamic_color"])
         assertEquals(1024, stored["translate_thinking_budget"])
-        assertEquals(1.5f, stored["default_tts_playback_speed"])
         assertEquals(0.9f, stored["auto_compress_threshold"])
         assertEquals("title", stored["title_prompt"])
         assertEquals("00000000-0000-0000-0000-000000000001", stored["chat_model"])
@@ -71,7 +70,6 @@ class SettingsFieldsTest {
         assertEquals(DEFAULT_AUTO_MODEL_ID, settings.translateModeId)
         assertEquals(DEFAULT_MODE_INJECTIONS, settings.modeInjections)
         assertEquals(DEFAULT_ASSISTANT_ID, settings.assistantId)
-        assertEquals(DEFAULT_SYSTEM_TTS_ID, settings.selectedTTSProviderId)
         assertEquals(null, settings.selectedASRProviderId)
         assertEquals(null, settings.memoryModelId)
         assertEquals(false, settings.dynamicColor)
@@ -164,9 +162,6 @@ private val SAMPLE = Settings(
     mcpServers = listOf(McpServerConfig.SseTransportServer(id = id(8), url = "https://example.com/sse")),
     webDavConfig = WebDavConfig(url = "https://dav.example.com"),
     s3Config = S3Config(bucket = "backup"),
-    ttsProviders = DEFAULT_TTS_PROVIDERS.take(1),
-    selectedTTSProviderId = id(10),
-    defaultTTSPlaybackSpeed = 1.5f,
     asrProviders = listOf(ASRProviderSetting.OpenAIRealtime(id = id(11))),
     selectedASRProviderId = id(11),
     modeInjections = listOf(PromptInjection.ModeInjection(id = id(14), name = "mode")),
@@ -220,9 +215,6 @@ private val STORED_KEYS = setOf(
     "mcp_servers",
     "webdav_config",
     "s3_config",
-    "tts_providers",
-    "selected_tts_provider",
-    "default_tts_playback_speed",
     "asr_providers",
     "selected_asr_provider",
     "mode_injections",

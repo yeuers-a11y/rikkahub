@@ -13,7 +13,6 @@ import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
-import me.rerere.rikkahub.data.ai.tools.local.PHONE_USE_TOOL_NAME
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
@@ -34,8 +33,6 @@ private const val CODE_MODE_MAX_TIMEOUT_SECONDS = 300L
 internal val CODE_MODE_EXCLUDED_TOOLS: Set<String> = setOf(
     ASK_USER_TOOL_NAME,
     "chart_display",
-    PHONE_USE_TOOL_NAME,
-    "text_to_speech",
     "eval_javascript",
     "workspace_shell",
     "workspace_shell_output",

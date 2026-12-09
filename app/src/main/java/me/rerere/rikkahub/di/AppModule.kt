@@ -10,17 +10,13 @@ import me.rerere.rikkahub.data.ai.tools.ChatToolFactory
 import me.rerere.rikkahub.data.ai.tools.CodeModeSessionManager
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
 import me.rerere.rikkahub.data.event.AppEventBus
-import me.rerere.rikkahub.phoneuse.PhoneUseManager
 import me.rerere.rikkahub.service.BackgroundShellManager
-import me.rerere.rikkahub.service.ChatFloatingTracker
 import me.rerere.rikkahub.service.ChatNotificationManager
 import me.rerere.rikkahub.service.ChatService
-import me.rerere.rikkahub.ui.floating.ChatFloatingWindows
 import me.rerere.rikkahub.utils.EmojiData
 import me.rerere.rikkahub.utils.EmojiUtils
 import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.utils.SoundEffectPlayer
-import me.rerere.tts.provider.TTSManager
 import org.koin.dsl.module
 
 val appModule = module {
@@ -31,11 +27,7 @@ val appModule = module {
     }
 
     single {
-        PhoneUseManager()
-    }
-
-    single {
-        LocalTools(get(), get(), get(), get(), get(), get())
+        LocalTools()
     }
 
     single {
@@ -44,10 +36,6 @@ val appModule = module {
 
     single<EmojiData> {
         EmojiUtils.loadEmoji(get())
-    }
-
-    single {
-        TTSManager(get())
     }
 
     single {
@@ -70,26 +58,6 @@ val appModule = module {
             appScope = get(),
             eventBus = get(),
             settingsStore = get(),
-        )
-    }
-
-    // ChatService 只在后台才用到，延迟创建
-    single {
-        ChatFloatingTracker(
-            appScope = get(),
-            lazyChatService = lazy { get() },
-            settingsStore = get(),
-        )
-    }
-
-    // 同上，进程启动即开始监听前后台切换
-    single(createdAtStart = true) {
-        ChatFloatingWindows(
-            context = get(),
-            appScope = get(),
-            tracker = get(),
-            phoneUseManager = get(),
-            lazyChatService = lazy { get() },
         )
     }
 

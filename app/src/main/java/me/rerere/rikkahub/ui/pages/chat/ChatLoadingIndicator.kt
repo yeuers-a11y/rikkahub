@@ -12,7 +12,6 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -278,9 +277,9 @@ private fun classifyClientToolKind(toolName: String): WorkingKind = when (toolNa
     "conversation_read",
     ANNOTATE_TOOL_NAME,
     -> WorkingKind.RECALLING
-    "calendar_query", "calendar_create", "get_time_info" -> WorkingKind.SCHEDULING
+    "get_time_info" -> WorkingKind.SCHEDULING
     "chart_display" -> WorkingKind.CHARTING
-    "use_skill", "phone_use" -> WorkingKind.SKILL
+    "use_skill" -> WorkingKind.SKILL
     else -> WorkingKind.TOOL_GENERIC
 }
 

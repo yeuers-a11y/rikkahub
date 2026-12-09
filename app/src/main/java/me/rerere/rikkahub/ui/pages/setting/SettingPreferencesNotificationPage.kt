@@ -8,18 +8,13 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LargeFlexibleTopAppBar
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -41,15 +36,12 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.DisplaySetting
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
-import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceButtons
-import me.rerere.rikkahub.ui.components.ui.ConnectedChoiceLabel
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionManager
 import me.rerere.rikkahub.ui.components.ui.permission.PermissionNotification
 import me.rerere.rikkahub.ui.components.ui.permission.rememberPermissionState
 import me.rerere.rikkahub.ui.components.ui.switchItem
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
-import me.rerere.rikkahub.utils.toLocalDateTime
 import org.koin.androidx.compose.koinViewModel
 
 @Composable
@@ -72,19 +64,11 @@ fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
     PermissionManager(permissionState = permissionState)
 
     val context = LocalContext.current
-    var canDrawOverlays by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
     var ignoringBatteryOptimizations by remember { mutableStateOf(isIgnoringBatteryOptimizations(context)) }
     // 从系统设置页授权回来后刷新
     LifecycleResumeEffect(Unit) {
-        canDrawOverlays = Settings.canDrawOverlays(context)
         ignoringBatteryOptimizations = isIgnoringBatteryOptimizations(context)
         onPauseOrDispose {}
-    }
-
-    fun requestOverlayPermission() {
-        context.startActivity(
-            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, "package:${context.packageName}".toUri())
-        )
     }
 
     Scaffold(
@@ -129,27 +113,6 @@ fun SettingPreferencesNotificationPage(vm: SettingVM = koinViewModel()) {
                             },
                             supportingContent = { Text(stringResource(R.string.setting_display_page_live_update_notification_desc)) },
                             headlineContent = { Text(stringResource(R.string.setting_display_page_live_update_notification)) },
-                        )
-                    }
-                    switchItem(
-                        checked = displaySetting.enableFloatingChatWindow,
-                        onCheckedChange = {
-                            if (it && !canDrawOverlays) requestOverlayPermission()
-                            updateDisplaySetting(displaySetting.copy(enableFloatingChatWindow = it))
-                        },
-                        supportingContent = {
-                            Text(stringResource(R.string.setting_page_preferences_notification_floating_window_desc))
-                        },
-                        headlineContent = { Text(stringResource(R.string.setting_page_preferences_notification_floating_window)) },
-                    )
-                    if (displaySetting.enableFloatingChatWindow && !canDrawOverlays) {
-                        item(
-                            onClick = ::requestOverlayPermission,
-                            headlineContent = { Text(stringResource(R.string.setting_page_preferences_notification_overlay_permission)) },
-                            supportingContent = { Text(stringResource(R.string.setting_page_preferences_notification_overlay_permission_desc)) },
-                            trailingContent = {
-                                Icon(HugeIcons.ArrowRight01, contentDescription = null)
-                            },
                         )
                     }
                     item(

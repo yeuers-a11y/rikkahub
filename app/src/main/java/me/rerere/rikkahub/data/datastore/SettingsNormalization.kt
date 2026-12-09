@@ -4,7 +4,7 @@ package me.rerere.rikkahub.data.datastore
 internal fun Settings.normalized(): Settings =
     withBuiltInDefaults().withoutInvalidReferences().withValuesInRange()
 
-// 补齐缺失的内置提供商/助手/TTS，内置提供商和推荐提供商的描述信息始终以代码里的为准
+// 补齐缺失的内置提供商/助手，内置提供商和推荐提供商的描述信息始终以代码里的为准
 internal fun Settings.withBuiltInDefaults(): Settings {
     var providers = this.providers.ifEmpty { DEFAULT_PROVIDERS }.toMutableList()
     DEFAULT_PROVIDERS.forEach { defaultProvider ->
@@ -33,17 +33,10 @@ internal fun Settings.withBuiltInDefaults(): Settings {
     }.toMutableList()
     // 内置助手可以删除，只在一个都不剩时补回，不按 id 逐个补齐
     val assistants = this.assistants.ifEmpty { DEFAULT_ASSISTANTS }
-    val ttsProviders = this.ttsProviders.ifEmpty { DEFAULT_TTS_PROVIDERS }.toMutableList()
-    DEFAULT_TTS_PROVIDERS.forEach { defaultTTSProvider ->
-        if (ttsProviders.none { provider -> provider.id == defaultTTSProvider.id }) {
-            ttsProviders.add(defaultTTSProvider.copyProvider())
-        }
-    }
     return copy(
         providers = providers,
         // 助手统一使用助手头像，盘上遗留的旧值一律按开启处理
         assistants = assistants.map { it.copy(useAssistantAvatar = true) },
-        ttsProviders = ttsProviders,
         // 聊天建议在公司版本里停用，盘上遗留的旧值一律按关闭处理
         enableSuggestion = false,
         // 动态颜色在公司版本里停用，盘上遗留的旧值一律按关闭处理
@@ -97,7 +90,6 @@ internal fun Settings.withoutInvalidReferences(): Settings {
                 }.toSet()
             )
         },
-        ttsProviders = settings.ttsProviders.distinctBy { it.id },
         asrProviders = asrProviders,
         selectedASRProviderId = settings.selectedASRProviderId
             ?.takeIf { id -> asrProviders.any { provider -> provider.id == id } }
@@ -112,7 +104,6 @@ internal fun Settings.withoutInvalidReferences(): Settings {
 // 把取值收回合法范围，比如删掉搜索服务后选中的下标可能越界
 private fun Settings.withValuesInRange(): Settings = copy(
     searchServiceSelected = searchServiceSelected.coerceIn(0, (searchServices.size - 1).coerceAtLeast(0)),
-    defaultTTSPlaybackSpeed = defaultTTSPlaybackSpeed.coerceIn(0.5f, 2.0f),
     autoCompressThreshold = autoCompressThreshold.coerceIn(AUTO_COMPRESS_THRESHOLD_RANGE),
 )
 

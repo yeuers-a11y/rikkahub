@@ -122,7 +122,6 @@ SSH 工作區的基本樣貌（帳號密碼或私鑰、跳板機、主機指紋�
 - 🎨 Material 3 Expressive 設計，10 套預設主題（含 3 套新增冷色主題）
 - 📦 工作區：後台下發的 SSH 遠端工作區
 - 🏢 配置下發：後台統管供應商、MCP、助手、技能、工作區與工具調度策略
-- 📱 Phone Use：讓 AI 讀取螢幕並操作本機其它應用
 - 🔄 多種類型的供應商支援（OpenAI、Google、Anthropic 相容）
 - 🛠️ MCP 與 Skills 支援
 - 📝 Markdown 渲染（程式碼高亮、數學公式、表格、Mermaid）
@@ -144,7 +143,7 @@ SSH 工作區的基本樣貌（帳號密碼或私鑰、跳板機、主機指紋�
 
 - App 有一個 `distribution` 維度的 product flavor：`github`（預設）和 `play`，共用同一個
   applicationId；渠道差異用 `BuildConfig.IS_PLAY_STORE` 判斷（Play 版不提供外部儲存掛載、
-  不彈電池最佳化提示、停用 Phone Use 螢幕操作能力）。
+  不彈電池最佳化提示）。
 - 本分支只產出 **arm64-v8a** 的單一 APK，不做 ABI 拆包，x86_64 模擬器裝不上。
 
 > [!TIP]

@@ -92,8 +92,7 @@ ChatService.sendMessage()                       ChatService.kt:476
 1. 记忆工具（`assistant.enableMemory`）：`memory_read` / `memory_write` / `memory_str_replace` / `memory_append` /
    `memory_delete` / `memory_list`（`MemoryTools.kt:23`）；外部搜索（`shouldUseExternalWebSearch`）：`search_web`、
    `scrape_web`（`SearchTools.kt`）；
-2. 本地工具（`assistant.localTools`）：`eval_javascript`、`get_time_info`、`clipboard_tool`、`text_to_speech`、
-   `ask_user`、`get_screen_time`、`calendar_query`、`calendar_create`、`chart_display`、`phone_use`；
+2. 本地工具（`assistant.localTools`）：`eval_javascript`、`get_time_info`、`ask_user`、`chart_display`；
 3. 会话工具（`assistant.enableRecentChatsReference`）：`recent_chats`、`conversation_search`、`conversation_read`；
 4. 工作区工具（工作区 Shell 已就绪）：`workspace_read_file` / `workspace_write_file` / `workspace_edit_file` /
    `workspace_shell` / `workspace_shell_output` / `workspace_shell_kill` / `workspace_send_file`；

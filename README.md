@@ -156,7 +156,6 @@ from upstream. This branch adds:
 - 🎨 Material 3 Expressive design with 10 preset themes (including 3 new cool-toned ones)
 - 📦 Workspaces: SSH remote workspaces pushed from the backend
 - 🏢 Config push: one backend for providers, MCP, assistants, skills, workspaces and tool policy
-- 📱 Phone Use: the AI reads the screen and operates your other apps
 - 🔄 Multiple provider types (OpenAI, Google, Anthropic compatible)
 - 🛠️ MCP and Skills support
 - 📝 Markdown rendering (code highlighting, formulas, tables, Mermaid)
@@ -178,8 +177,7 @@ The project is developed with [Android Studio](https://developer.android.com/stu
 
 - The app has a `distribution` product flavor: `github` (default) and `play`. They share the same
   applicationId; channel differences are decided by `BuildConfig.IS_PLAY_STORE` (the Play build
-  offers no external storage mounting, shows no battery optimisation prompt and disables the
-  Phone Use screen control).
+  offers no external storage mounting and shows no battery optimisation prompt).
 - This branch produces a single **arm64-v8a** APK with no ABI splits, so it cannot be installed on
   x86_64 emulators.
 

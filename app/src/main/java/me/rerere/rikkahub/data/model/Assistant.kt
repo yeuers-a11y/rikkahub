@@ -9,6 +9,7 @@ import me.rerere.ai.provider.CustomHeader
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.local.LocalToolOption
+import me.rerere.rikkahub.data.ai.tools.local.LocalToolOptionListSerializer
 import me.rerere.rikkahub.utils.SimpleCache
 import java.util.concurrent.TimeUnit
 import kotlin.uuid.Uuid
@@ -40,7 +41,7 @@ data class Assistant(
     val customHeaders: List<CustomHeader> = emptyList(),
     val customBodies: List<CustomBody> = emptyList(),
     val mcpServers: Set<Uuid> = emptySet(),
-    // 默认只开这四个本地工具，其余（剪贴板、TTS、屏幕时间、日历、手机操作）默认关闭
+    @Serializable(with = LocalToolOptionListSerializer::class)
     val localTools: List<LocalToolOption> = listOf(
         LocalToolOption.JavascriptEngine,
         LocalToolOption.TimeInfo,

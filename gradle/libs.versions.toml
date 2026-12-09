@@ -12,7 +12,6 @@ lifecycleRuntimeKtx = "2.11.0"
 activityCompose = "1.13.0"
 composeBom = "2026.09.00"
 material3 = "1.5.0-rc01"
-media3 = "1.11.1"
 nav3Core = "1.2.1"
 material3AdaptiveNav3 = "1.3.0"
 lifecycleViewmodelNav3 = "2.11.0"
@@ -40,7 +39,6 @@ reorderable = "3.1.0"
 mcp = "0.15.0-rikka.4"
 pebble = "4.1.1"
 browser = "1.10.0"
-floatingx = "3.0.0"
 haze = "2.1.0"
 uiautomator = "2.4.0"
 benchmarkMacroJunit4 = "1.5.0"
@@ -68,9 +66,6 @@ androidx-ink-brush = { group = "androidx.ink", name = "ink-brush", version.ref =
 androidx-ink-geometry = { group = "androidx.ink", name = "ink-geometry", version.ref = "ink" }
 androidx-ink-rendering = { group = "androidx.ink", name = "ink-rendering", version.ref = "ink" }
 androidx-ink-strokes = { group = "androidx.ink", name = "ink-strokes", version.ref = "ink" }
-androidx-media3-common = { module = "androidx.media3:media3-common", version.ref = "media3" }
-androidx-media3-exoplayer = { module = "androidx.media3:media3-exoplayer", version.ref = "media3" }
-androidx-media3-ui = { module = "androidx.media3:media3-ui", version.ref = "media3" }
 bettertext-bom = { module = "com.github.re-ovo.bettertext:bom", version.ref = "bettertext" }
 bettertext-text = { module = "com.github.re-ovo.bettertext:text" }
 bettertext-latex = { module = "com.github.re-ovo.bettertext:latex" }
@@ -136,9 +131,6 @@ pebble = { module = "io.pebbletemplates:pebble", version.ref = "pebble" }
 diffutils = { module = "io.github.java-diff-utils:java-diff-utils", version.ref = "diffutils" }
 snakeyaml = { module = "org.yaml:snakeyaml", version.ref = "snakeyaml" }
 androidx-browser = { group = "androidx.browser", name = "browser", version.ref = "browser" }
-floatingx-app = { group = "io.github.petterpx", name = "floatingx-app", version.ref = "floatingx" }
-floatingx-compose = { group = "io.github.petterpx", name = "floatingx-compose", version.ref = "floatingx" }
-floatingx-system = { group = "io.github.petterpx", name = "floatingx-system", version.ref = "floatingx" }
 haze = { module = "dev.chrisbanes.haze:haze", version.ref = "haze" }
 haze-blur = { module = "dev.chrisbanes.haze:haze-blur", version.ref = "haze" }
 haze-blur-material3 = { module = "dev.chrisbanes.haze:haze-blur-material3", version.ref = "haze" }

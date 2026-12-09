@@ -6,7 +6,6 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -24,7 +23,7 @@ import me.rerere.asr.ASRStatus
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.service.MessageQueuePausedException
 
-enum class VoicePhase { Off, Connecting, Listening, Transcribing, Waiting, Speaking, Error }
+enum class VoicePhase { Off, Connecting, Listening, Transcribing, Waiting, Error }
 
 data class VoiceSessionState(
     val phase: VoicePhase = VoicePhase.Off,
@@ -35,7 +34,7 @@ data class VoiceSessionState(
     val isActive: Boolean get() = phase != VoicePhase.Off && phase != VoicePhase.Error
 }
 
-/** Capture and generation run independently. Only TTS owns an exclusive microphone pause. */
+/** Capture and generation run independently. */
 class VoiceSessionController(
     private val scope: CoroutineScope,
     private val getString: (Int) -> String,
@@ -47,23 +46,20 @@ class VoiceSessionController(
 
     private sealed interface Event {
         data class Utterance(val text: String) : Event
-        data class Reply(val text: String?) : Event
+        data object Reply : Event
         data class Failed(val error: Exception) : Event
     }
 
     fun start(
         createAsr: () -> ASRController,
-        speak: (suspend (String) -> Unit)?,
-        stopSpeaking: () -> Unit,
         listenWhileReplying: Boolean = true,
     ) {
         if (job?.isCompleted == false) return
         mutableState.value = VoiceSessionState(VoicePhase.Connecting)
         job = scope.launch {
             try {
-                stopSpeaking()
                 delay(200)
-                runSession(createAsr, speak, listenWhileReplying)
+                runSession(createAsr, listenWhileReplying)
             } catch (e: Exception) {
                 if (e is CancellationException && !currentCoroutineContext().isActive) throw e
                 mutableState.update {
@@ -76,27 +72,25 @@ class VoiceSessionController(
                         },
                     )
                 }
-            } finally {
-                stopSpeaking()
             }
         }
     }
 
     private suspend fun runSession(
         createAsr: () -> ASRController,
-        speak: (suspend (String) -> Unit)?,
         listenWhileReplying: Boolean,
     ) = coroutineScope {
         val events = Channel<Event>(Channel.UNLIMITED)
         val submitted = Channel<Deferred<String?>>(Channel.UNLIMITED)
-        val replies = ArrayDeque<String>()
-        var asr: ASRController? = null
         var capture: Job? = null
 
         // Await replies in submission order, without blocking capture. Queue removal returns null.
         launch {
             try {
-                for (reply in submitted) events.send(Event.Reply(reply.await()))
+                for (reply in submitted) {
+                    reply.await()
+                    events.send(Event.Reply)
+                }
             } catch (e: Exception) {
                 if (e is CancellationException && !isActive) throw e
                 events.send(Event.Failed(e))
@@ -105,23 +99,12 @@ class VoiceSessionController(
 
         try {
             while (isActive) {
-                // Finish any sentence already in progress before giving TTS the microphone pause.
-                if (speak != null && replies.isNotEmpty() && asr?.state?.value?.voiceTurn?.itemId == null) {
-                    capture?.cancelAndJoin()
-                    capture = null
-                    asr = null
-                    mutableState.update { it.copy(phase = VoicePhase.Speaking) }
-                    speak(replies.removeFirst())
-                    delay(300) // Let the loudspeaker's tail decay before opening the microphone.
-                    continue
-                }
-                // Turn-based mode keeps the microphone closed until every reply has arrived and been spoken.
+                // Turn-based mode keeps the microphone closed until every reply has arrived.
                 if (capture == null && !listenWhileReplying && state.value.pendingReplies > 0) {
                     mutableState.update { it.copy(phase = VoicePhase.Waiting) }
                 } else if (capture == null) {
                     mutableState.update { it.copy(phase = VoicePhase.Connecting, transcript = "") }
                     val recorder = createAsr()
-                    asr = recorder
                     capture = launch(start = CoroutineStart.UNDISPATCHED) {
                         try {
                             events.send(Event.Utterance(listen(recorder)))
@@ -135,7 +118,6 @@ class VoiceSessionController(
                     is Event.Utterance -> {
                         capture?.join()
                         capture = null
-                        asr = null
                         if (event.text.isNotBlank()) {
                             val reply = enqueueMessage(event.text)
                             mutableState.update {
@@ -145,9 +127,8 @@ class VoiceSessionController(
                             submitted.send(reply)
                         }
                     }
-                    is Event.Reply -> {
+                    Event.Reply -> {
                         mutableState.update { it.copy(pendingReplies = (it.pendingReplies - 1).coerceAtLeast(0)) }
-                        event.text?.takeIf { speak != null && it.isNotBlank() }?.let { replies.addLast(it) }
                     }
                     is Event.Failed -> throw event.error
                 }

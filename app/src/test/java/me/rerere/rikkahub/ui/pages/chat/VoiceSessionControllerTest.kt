@@ -44,10 +44,6 @@ class VoiceSessionControllerTest {
         val queue = ConversationInbox()
         val asrs = mutableListOf<FakeAsr>()
         val replies = mutableListOf<CompletableDeferred<String?>>()
-        val spoken = mutableListOf<String>()
-        val playback = CompletableDeferred<Unit>()
-        var stopCount = 0
-        var failPlayback = false
         val voice = VoiceSessionController(scope, getString = { it.toString() }) { text ->
             assertTrue(asrs.last().disposed)
             CompletableDeferred<String?>().also {
@@ -57,13 +53,6 @@ class VoiceSessionControllerTest {
         }
         fun start(listenWhileReplying: Boolean = true) = voice.start(
             { FakeAsr().also { asrs.add(it) } },
-            {
-                assertTrue(asrs.all { asr -> asr.disposed })
-                spoken.add(it)
-                if (failPlayback) error("playback failed")
-                playback.await()
-            },
-            { stopCount++ },
             listenWhileReplying,
         )
         suspend fun recorder(after: FakeAsr? = null): FakeAsr {
@@ -75,14 +64,10 @@ class VoiceSessionControllerTest {
         fun close() { voice.stop(); scope.cancel() }
     }
 
-    @Test fun `without TTS replies do not interrupt listening`() = runBlocking<Unit> {
+    @Test fun `replies do not interrupt listening`() = runBlocking<Unit> {
         val rig = Rig()
         try {
-            rig.voice.start(
-                createAsr = { FakeAsr().also { rig.asrs.add(it) } },
-                speak = null,
-                stopSpeaking = {},
-            )
+            rig.start()
             val first = rig.recorder()
             first.end("first")
             val second = rig.recorder(first)
@@ -114,19 +99,13 @@ class VoiceSessionControllerTest {
                 (it.parts.single() as UIMessagePart.Text).text
             })
             assertEquals(3, rig.voice.state.value.pendingReplies)
-            assertTrue(rig.spoken.isEmpty())
         } finally { rig.close() }
     }
 
-    @Test fun `turn-based mode without TTS reopens the microphone only after the reply`() = runBlocking<Unit> {
+    @Test fun `turn-based mode reopens the microphone only after the reply`() = runBlocking<Unit> {
         val rig = Rig()
         try {
-            rig.voice.start(
-                createAsr = { FakeAsr().also { rig.asrs.add(it) } },
-                speak = null,
-                stopSpeaking = {},
-                listenWhileReplying = false,
-            )
+            rig.start(listenWhileReplying = false)
             val first = rig.recorder()
             first.end("first")
             awaitCondition { rig.voice.state.value.phase == VoicePhase.Waiting }
@@ -135,22 +114,6 @@ class VoiceSessionControllerTest {
             rig.replies.single().complete("reply")
             rig.recorder(first)
             assertEquals(0, rig.voice.state.value.pendingReplies)
-        } finally { rig.close() }
-    }
-
-    @Test fun `turn-based mode with TTS reopens the microphone only after playback`() = runBlocking<Unit> {
-        val rig = Rig()
-        try {
-            rig.start(listenWhileReplying = false)
-            val first = rig.recorder()
-            first.end("first")
-            awaitCondition { rig.voice.state.value.phase == VoicePhase.Waiting }
-            rig.replies.single().complete("reply")
-            awaitCondition { rig.voice.state.value.phase == VoicePhase.Speaking }
-            assertEquals(1, rig.asrs.size)
-            rig.playback.complete(Unit)
-            rig.recorder(first)
-            assertEquals(listOf("reply"), rig.spoken)
         } finally { rig.close() }
     }
 
@@ -163,7 +126,6 @@ class VoiceSessionControllerTest {
             awaitCondition { rig.voice.state.value.phase == VoicePhase.Waiting }
             rig.queue.remove(rig.queue.state.value.messages.single().id)
             rig.recorder(first)
-            assertTrue(rig.spoken.isEmpty())
         } finally { rig.close() }
     }
 
@@ -185,55 +147,7 @@ class VoiceSessionControllerTest {
         } finally { rig.close() }
     }
 
-    @Test fun `reply during speech waits until current sentence is enqueued`() = runBlocking<Unit> {
-        val rig = Rig()
-        try {
-            rig.start()
-            val first = rig.recorder()
-            first.end("first")
-            val speaking = rig.recorder(first)
-            speaking.begin()
-            rig.replies.first().complete("reply one")
-            awaitCondition { rig.voice.state.value.pendingReplies == 0 }
-            assertFalse(speaking.disposed)
-            assertTrue(rig.spoken.isEmpty())
-            speaking.end()
-            awaitCondition { rig.voice.state.value.phase == VoicePhase.Transcribing }
-            assertTrue(rig.spoken.isEmpty())
-            speaking.end("second")
-            awaitCondition { rig.spoken.size == 1 }
-            assertEquals(2, rig.replies.size)
-            assertTrue(speaking.disposed)
-            assertEquals(VoicePhase.Speaking, rig.voice.state.value.phase)
-            rig.playback.complete(Unit)
-            rig.recorder(speaking)
-        } finally { rig.close() }
-    }
-
-    @Test fun `replies are spoken in order and capture resumes only after playback`() = runBlocking<Unit> {
-        val rig = Rig()
-        try {
-            rig.start()
-            val first = rig.recorder()
-            first.end("first")
-            val second = rig.recorder(first)
-            second.end("second")
-            val idle = rig.recorder(second)
-            rig.replies[1].complete("reply two")
-            assertTrue(rig.spoken.isEmpty())
-            rig.replies[0].complete("reply one")
-            awaitCondition { rig.spoken.size == 1 }
-            assertTrue(idle.disposed)
-            assertEquals(listOf("reply one"), rig.spoken)
-            assertEquals(VoicePhase.Speaking, rig.voice.state.value.phase)
-            rig.playback.complete(Unit)
-            awaitCondition { rig.spoken.size == 2 }
-            assertEquals(listOf("reply one", "reply two"), rig.spoken)
-            rig.recorder(idle)
-        } finally { rig.close() }
-    }
-
-    @Test fun `withdrawing a queued utterance does not stop voice mode or speak it`() = runBlocking<Unit> {
+    @Test fun `withdrawing a queued utterance does not stop voice mode`() = runBlocking<Unit> {
         val rig = Rig()
         try {
             rig.start()
@@ -245,10 +159,8 @@ class VoiceSessionControllerTest {
             val removed = rig.queue.state.value.messages.last()
             rig.queue.remove(removed.id)
             assertNull(rig.replies[1].await())
-            rig.playback.complete(Unit)
             rig.replies[0].complete("reply one")
             awaitCondition { rig.voice.state.value.pendingReplies == 0 && rig.voice.state.value.phase == VoicePhase.Listening }
-            assertEquals(listOf("reply one"), rig.spoken)
             assertTrue(rig.voice.state.value.isActive)
         } finally { rig.close() }
     }
@@ -277,8 +189,8 @@ class VoiceSessionControllerTest {
         } finally { rig.close() }
     }
 
-    @Test fun `ASR generation and playback errors stop capture and pause voice mode`() = runBlocking<Unit> {
-        for (failure in listOf("asr", "generation", "playback")) {
+    @Test fun `ASR and generation errors stop capture and pause voice mode`() = runBlocking<Unit> {
+        for (failure in listOf("asr", "generation")) {
             val rig = Rig()
             try {
                 rig.start()
@@ -288,11 +200,7 @@ class VoiceSessionControllerTest {
                 } else {
                     asr.end("hello")
                     rig.recorder(asr)
-                    if (failure == "generation") rig.replies[0].completeExceptionally(IllegalStateException("failed"))
-                    else {
-                        rig.failPlayback = true
-                        rig.replies[0].complete("reply")
-                    }
+                    rig.replies[0].completeExceptionally(IllegalStateException("failed"))
                 }
                 awaitCondition { rig.voice.state.value.phase == VoicePhase.Error }
                 if (failure == "asr") assertEquals("offline", rig.voice.state.value.error)
@@ -314,26 +222,6 @@ class VoiceSessionControllerTest {
             assertEquals(1, rig.queue.state.value.messages.size)
             rig.replies.single().complete("late reply")
             assertEquals(VoicePhase.Off, rig.voice.state.value.phase)
-            assertTrue(rig.spoken.isEmpty())
-        } finally { rig.close() }
-    }
-
-    @Test fun `ending during playback does not reopen the microphone`() = runBlocking<Unit> {
-        val rig = Rig()
-        try {
-            rig.start()
-            val asr = rig.recorder()
-            asr.end("hello")
-            rig.recorder(asr)
-            rig.replies.single().complete("reply")
-            awaitCondition { rig.voice.state.value.phase == VoicePhase.Speaking }
-            val recorderCount = rig.asrs.size
-            rig.voice.stop()
-            awaitCondition { rig.stopCount == 2 }
-            rig.playback.complete(Unit)
-            assertEquals(VoicePhase.Off, rig.voice.state.value.phase)
-            assertTrue(rig.asrs.all { it.disposed })
-            assertEquals(recorderCount, rig.asrs.size)
         } finally { rig.close() }
     }
 
