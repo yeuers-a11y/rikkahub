@@ -13,6 +13,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.TokenUsage
 import me.rerere.ai.core.Tool
@@ -419,6 +420,8 @@ class AgentLoopTest {
         provider.stream {
             emit(StreamChunk.TextStart("text"))
             emit(StreamChunk.TextDelta("text", "hel"))
+            // 分开到达的分片各自预览一次；同时到达的会合批，见下面的测试
+            delay(10.milliseconds)
             emit(StreamChunk.TextDelta("text", "lo"))
             emit(StreamChunk.TextEnd("text"))
             finish()
@@ -431,6 +434,214 @@ class AgentLoopTest {
         assertTrue(listOf("HELLO") in previews)
         // 这一步结束时拿到的是原始内容，预览时的改动不会混进去
         assertEquals(listOf("hello"), events.finished().message.texts())
+    }
+
+    @Test
+    fun `chunks that arrive together are merged into one preview with the same result`() = runTest {
+        var previews = 0
+        val countingHooks = object : AgentHooks by hooks {
+            override suspend fun previewStep(message: UIMessage, newPartsFrom: Int): UIMessage {
+                previews++
+                return message
+            }
+        }
+        provider.stream {
+            emit(StreamChunk.ReasoningStart("r"))
+            repeat(100) { emit(StreamChunk.ReasoningDelta("r", "t")) }
+            emit(StreamChunk.ReasoningEnd("r"))
+            emit(StreamChunk.TextStart("text"))
+            repeat(100) { emit(StreamChunk.TextDelta("text", "a")) }
+            emit(StreamChunk.TextEnd("text"))
+            emit(StreamChunk.ToolCallStart("call-1", "search"))
+            """{"q":"kotlin"}""".forEach { emit(StreamChunk.ToolCallDelta("call-1", inputDelta = it.toString())) }
+            emit(StreamChunk.ToolCallEnd("call-1"))
+            finish()
+        }
+        provider.stream {
+            text("done")
+            finish()
+        }
+
+        val message = runToEnd(request(tools = listOf(tool("search"))), countingHooks).finished().message
+
+        val reasoning = message.parts.filterIsInstance<UIMessagePart.Reasoning>().single()
+        assertEquals("t".repeat(100), reasoning.reasoning)
+        assertNotNull(reasoning.finishedAt)
+        assertEquals(listOf("a".repeat(100), "done"), message.texts())
+        assertEquals("""{"q":"kotlin"}""", message.tool("call-1").input)
+        // 两百多个分片同时就绪，不能每个分片都跑一次预览转换
+        assertTrue("previews = $previews", previews < 20)
+    }
+
+    @Test
+    fun `coalescing deltas matches merging them one by one`() {
+        val meta = kotlinx.serialization.json.buildJsonObject { put("sig", "x") }
+        val chunks = listOf(
+            StreamChunk.TextStart("a"),
+            StreamChunk.TextDelta("a", "he"),
+            StreamChunk.TextDelta("a", "l", metadata = meta),
+            StreamChunk.TextDelta("a", "lo"),
+            StreamChunk.TextDelta("b", "other"),
+            StreamChunk.TextDelta("a", "!"),
+            StreamChunk.ReasoningDelta("r", "x"),
+            StreamChunk.ReasoningDelta("r", "y", reasoningType = me.rerere.ai.ui.ReasoningType.REASONING_TEXT),
+            StreamChunk.ToolCallStart("c", "to"),
+            StreamChunk.ToolCallDelta("c", toolNameDelta = "ol", inputDelta = "{"),
+            StreamChunk.ToolCallDelta("c", inputDelta = "}"),
+            StreamChunk.ToolCallDelta("missing", inputDelta = "dropped"),
+        )
+        val coalesced = chunks.coalesceDeltas()
+        assertTrue(coalesced.size < chunks.size)
+
+        fun mergeAll(list: List<StreamChunk>): UIMessage {
+            val handler = me.rerere.ai.ui.StreamChunkHandler(model)
+            var message = UIMessage(role = MessageRole.ASSISTANT, parts = emptyList())
+            list.forEach { message = handler.handle(listOf(message), it).single() }
+            return message
+        }
+
+        val one = mergeAll(chunks)
+        val merged = mergeAll(coalesced)
+
+        // Reasoning 的 createdAt 取当前时间，比较时去掉
+        fun UIMessage.comparable() = parts.map {
+            if (it is UIMessagePart.Reasoning) {
+                it.copy(
+                    createdAt = kotlin.time.Instant.DISTANT_PAST
+                )
+            } else {
+                it
+            }
+        }
+        assertEquals(one.comparable(), merged.comparable())
+    }
+
+    @Test
+    fun `concurrency safe tools in the same batch run in parallel and keep their order`() = runTest {
+        val running = mutableSetOf<String>()
+        var maxRunning = 0
+        val order = mutableListOf<String>()
+        fun reader(name: String, wait: Long) = Tool(
+            name = name,
+            description = name,
+            concurrencySafe = { true },
+            execute = {
+                running += name
+                maxRunning = maxOf(maxRunning, running.size)
+                delay(wait)
+                running -= name
+                order += name
+                listOf(UIMessagePart.Text("$name done"))
+            },
+        )
+        val writer = tool("write") {
+            order += "write"
+            assertTrue("write must not overlap the readers", running.isEmpty())
+            ok()
+        }
+        provider.stream {
+            toolCall("call-1", "slow")
+            toolCall("call-2", "fast")
+            toolCall("call-3", "write")
+            toolCall("call-4", "slow")
+            finish()
+        }
+        provider.stream {
+            text("done")
+            finish()
+        }
+
+        val start = testScheduler.currentTime
+        val message = runToEnd(
+            request(tools = listOf(reader("slow", 100), reader("fast", 10), writer))
+        ).finished().message
+        val elapsed = testScheduler.currentTime - start
+
+        assertEquals(2, maxRunning)
+        // fast 先完成；写入要等前面的读取都结束，之后的读取要等写入
+        assertEquals(listOf("fast", "slow", "write", "slow"), order)
+        assertEquals(listOf("call-1", "call-2", "call-3", "call-4"), message.getTools().map { it.toolCallId })
+        assertEquals("slow done", message.tool("call-1").outputText())
+        assertEquals("fast done", message.tool("call-2").outputText())
+        assertTrue(message.getTools().all { it.isExecuted && it.startedAt != null && it.finishedAt != null })
+        // 并发执行：第一组只等最慢的那个
+        assertEquals(200L, elapsed)
+    }
+
+    @Test
+    fun `stopping during parallel tools keeps results that already finished`() = runTest {
+        val slowStarted = CompletableDeferred<Unit>()
+        val tools = listOf(
+            Tool(
+                name = "fast",
+                description = "",
+                concurrencySafe = { true },
+                execute = { listOf(UIMessagePart.Text("fast done")) }
+            ),
+            Tool(name = "slow", description = "", concurrencySafe = { true }, execute = {
+                slowStarted.complete(Unit)
+                awaitCancellation()
+            }),
+        )
+        provider.stream {
+            toolCall("call-1", "slow")
+            toolCall("call-2", "fast")
+            finish()
+        }
+
+        val events = mutableListOf<AgentEvent>()
+        val job = launch { runAgent(request(tools = tools), hooks).toList(events) }
+        slowStarted.await()
+        testScheduler.advanceUntilIdle()
+        job.cancelAndJoin()
+
+        val last = (events.last() as AgentEvent.MessageUpdated).message
+        assertEquals("fast done", last.tool("call-2").outputText())
+        assertFalse(last.tool("call-1").isExecuted)
+        assertNotNull(last.tool("call-1").startedAt)
+    }
+
+    @Test
+    fun `unexpected tool errors are reported without the whole stack trace`() = runTest {
+        fun deep(n: Int): Nothing = if (n ==
+            0) {
+            throw IllegalStateException("boom", IOException("socket closed"))
+        } else {
+            deep(n - 1)
+        }
+        val tools = listOf(tool("broken") { deep(100) })
+        provider.stream {
+            toolCall("call-1", "broken")
+            finish()
+        }
+        provider.stream {
+            text("sorry")
+            finish()
+        }
+
+        val output = runToEnd(request(tools = tools)).finished().message.tool("call-1").outputText()
+
+        assertTrue(output.contains("boom"))
+        assertTrue(output.contains("Caused by: [java.io.IOException] socket closed"))
+        assertTrue("output = $output", output.split("\\tat ").size - 1 <= 5)
+    }
+
+    @Test
+    fun `unknown tool error lists the tools that are available`() = runTest {
+        provider.stream {
+            toolCall("call-1", "serch")
+            finish()
+        }
+        provider.stream {
+            text("ok")
+            finish()
+        }
+
+        val output = runToEnd(request(tools = listOf(tool("search"), tool("read")))).finished()
+            .message.tool("call-1").outputText()
+
+        assertTrue(output.contains("Tool serch not found"))
+        assertTrue(output.contains("Available tools: search, read"))
     }
 
     @Test

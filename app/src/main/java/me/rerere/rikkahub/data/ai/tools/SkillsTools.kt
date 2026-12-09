@@ -24,6 +24,8 @@ fun createSkillTools(
     return listOf(
         Tool(
             name = "use_skill",
+            // 只读，同一批里可以和其他只读调用并发执行
+            concurrencySafe = { true },
             description = """
                 Load and apply a skill to get specialized instructions or capabilities.
                 Call this tool when the user's request matches one of the available skills.
@@ -31,13 +33,19 @@ fun createSkillTools(
             systemPrompt = { _, _ ->
                 buildString {
                     appendLine("**Skills**")
-                    appendLine("You have access to the following skills. Use the `use_skill` tool to load a skill's instructions when the user's request matches.")
+                    appendLine(
+                        "You have access to the following skills. Use the `use_skill` tool to load a skill's instructions when the user's request matches."
+                    )
                     appendLine("<available_skills>")
                     available.forEach { skill ->
                         appendLine("  <skill>")
                         // 技能可能来自第三方导入，转义并限长，防止 name/description 闭合标签注入任意系统提示
                         appendLine("    <name>${skill.name.escapeXml()}</name>")
-                        appendLine("    <description>${skill.description.take(MAX_SKILL_DESCRIPTION_LENGTH).escapeXml()}</description>")
+                        appendLine(
+                            "    <description>${skill.description.take(
+                                MAX_SKILL_DESCRIPTION_LENGTH
+                            ).escapeXml()}</description>"
+                        )
                         appendLine("  </skill>")
                     }
                     append("</available_skills>")

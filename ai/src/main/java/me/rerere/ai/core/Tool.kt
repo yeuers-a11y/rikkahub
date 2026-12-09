@@ -17,6 +17,11 @@ data class Tool(
     val parameters: () -> InputSchema? = { null },
     val systemPrompt: (model: Model, messages: List<UIMessage>) -> String = { _, _ -> "" },
     val needsApproval: (JsonElement) -> Boolean = { false },
+    /**
+     * 这次调用能否和同一批里其他同样安全的调用并发执行：只读、不依赖同批其他调用的结果、乱序完成也没有副作用。
+     * 默认 false，按调用顺序逐个执行。
+     */
+    val concurrencySafe: (JsonElement) -> Boolean = { false },
     val execute: suspend (JsonElement) -> List<UIMessagePart>
 )
 

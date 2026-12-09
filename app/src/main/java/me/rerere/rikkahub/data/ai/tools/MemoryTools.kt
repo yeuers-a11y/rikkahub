@@ -48,6 +48,8 @@ fun buildMemoryTools(
 ): List<Tool> = listOf(
     Tool(
         name = MemoryToolNames.READ,
+        // 只读，同一批里可以和其他只读调用并发执行
+        concurrencySafe = { true },
         description = "Read one or more memory files. Returns each file's content and version.",
         parameters = {
             InputSchema.Obj(

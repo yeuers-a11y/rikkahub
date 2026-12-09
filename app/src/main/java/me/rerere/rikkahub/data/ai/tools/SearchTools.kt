@@ -30,6 +30,8 @@ fun createSearchTools(settings: Settings): Set<Tool> {
         add(
             Tool(
                 name = "search_web",
+                // 只读，同一批里可以和其他只读调用并发执行
+                concurrencySafe = { true },
                 description = """
                     Search the web for up-to-date or specific information.
                     Use this when the user asks for the latest news, current facts, or needs verification.
@@ -93,6 +95,8 @@ fun createSearchTools(settings: Settings): Set<Tool> {
         if (service.scrapingParameters(options) != null) {
             add(Tool(
                 name = "scrape_web",
+                // 只读，同一批里可以和其他只读调用并发执行
+                concurrencySafe = { true },
                 description = """
                         Scrape a URL for detailed page content.
                         Use this when the user requests content from a specific page, when search snippets are insufficient,

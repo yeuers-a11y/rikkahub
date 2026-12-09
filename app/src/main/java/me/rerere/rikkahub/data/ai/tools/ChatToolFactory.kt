@@ -377,6 +377,10 @@ internal fun assembleChatTools(
                 description = tool.description ?: "",
                 parameters = { tool.inputSchema },
                 needsApproval = { tool.needsApproval },
+                // 只认服务端明确声明的只读注解，不按名字猜
+                concurrencySafe = {
+                    tool.annotations?.readOnlyHint == true && tool.annotations.destructiveHint != true
+                },
                 execute = { rawInput ->
                     val rawArgs = coerceArgumentsObject(rawInput)
                     val normalized = normalizeArgumentsForSchema(tool.inputSchema, rawArgs)

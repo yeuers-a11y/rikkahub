@@ -1,12 +1,14 @@
 package me.rerere.ai.agent
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
@@ -32,6 +34,15 @@ import kotlin.time.TimeSource
 // 输出为空的工具会被当成没执行过，之后每一步都会再执行一次，所以换成占位文本
 private const val EMPTY_TOOL_OUTPUT = "(no output)"
 private const val MAX_TOOL_ERROR_CHARS = 32 * 1024
+private const val MAX_ERROR_FRAMES = 5
+private const val MAX_ERROR_CAUSES = 3
+private const val MAX_LISTED_TOOLS = 50
+
+// 一次预览最多合并的分片数：服务端持续成批推送时也能定期刷新界面
+private const val MAX_CHUNKS_PER_PREVIEW = 256
+
+// 同一组并发执行的工具数上限
+private const val MAX_CONCURRENT_TOOLS = 8
 
 private class StreamChunkHandlingException(override val cause: Throwable) : RuntimeException(cause)
 
@@ -162,15 +173,22 @@ internal class AgentLoop(
                                 StreamTimeoutPhase.CHUNK_IDLE -> request.timeouts.chunkIdle
                                 StreamTimeoutPhase.NON_STREAMING -> request.timeouts.nonStreaming
                             }
-                            val chunk = pollNextMeaningfulChunk(channel, timeout, phase) ?: break
-                            when (chunk) {
-                                is StreamChunk.ServerToolStart -> openServerTools += chunk.id
-                                is StreamChunk.ServerToolEnd -> openServerTools -= chunk.id
-                                else -> Unit
+                            val first = pollNextMeaningfulChunk(channel, timeout, phase) ?: break
+                            // 已经到达、还没处理的分片一起合并，只发一次预览：处理跟得上时逐个分片更新，
+                            // 跟不上时（长回复、预览转换变慢、服务端成批推送）自动合批，不会越积越慢
+                            val batch = drainReadyChunks(channel, first)
+                            for (chunk in batch) {
+                                when (chunk) {
+                                    is StreamChunk.ServerToolStart -> openServerTools += chunk.id
+                                    is StreamChunk.ServerToolEnd -> openServerTools -= chunk.id
+                                    else -> Unit
+                                }
                             }
                             try {
                                 val mark = firstChunk ?: TimeSource.Monotonic.markNow().also { firstChunk = it }
-                                attempt = handler.handle(listOf(attempt), chunk).single()
+                                for (chunk in batch.coalesceDeltas()) {
+                                    attempt = handler.handle(listOf(attempt), chunk).single()
+                                }
                                 preview(attempt.withStepStats(base, mark.elapsedNow()), newPartsFrom = base.parts.size)
                             } catch (e: CancellationException) {
                                 if (!currentCoroutineContext().isActive) throw e
@@ -209,6 +227,17 @@ internal class AgentLoop(
             is StreamPollResult.Chunk -> result.chunk
             StreamPollResult.Closed -> null
         }
+    }
+
+    // 不挂起地取出通道里已经缓冲的有效分片；通道关闭或出错时停下，留给下一次 poll 处理
+    private fun drainReadyChunks(channel: ReceiveChannel<StreamChunk>, first: StreamChunk): List<StreamChunk> {
+        var batch: MutableList<StreamChunk>? = null
+        while ((batch?.size ?: 1) < MAX_CHUNKS_PER_PREVIEW) {
+            val next = channel.tryReceive().getOrNull() ?: break
+            if (!next.isMeaningfulProgress()) continue
+            (batch ?: mutableListOf(first).also { batch = it }) += next
+        }
+        return batch ?: listOf(first)
     }
 
     private suspend fun receiveNextMeaningful(channel: ReceiveChannel<StreamChunk>): StreamPollResult {
@@ -257,26 +286,66 @@ internal class AgentLoop(
         return generated
     }
 
-    // 按调用顺序逐个执行，每执行完一个就更新一次，中途取消时已经执行的结果不会丢
+    /**
+     * 按调用顺序执行，每执行完一个就更新一次，中途取消时已经执行的结果不会丢。
+     * 相邻的、声明了 [me.rerere.ai.core.Tool.concurrencySafe] 的调用（只读搜索、读文件这类）并发执行，
+     * 每组最多 [MAX_CONCURRENT_TOOLS] 个；其余调用和它们之间保持原来的先后顺序。
+     */
     private suspend fun executeTools() {
         val tools = checkNotNull(message).getTools().filter { !it.isExecuted }
-        for (tool in tools) {
-            // 只给真正运行的工具计时；开始时先写一次，界面才能在执行中实时显示耗时
-            val runs = tool.approvalState == ToolApprovalState.Auto || tool.approvalState == ToolApprovalState.Approved
-            if (runs) updateTool(tool.toolCallId) { it.copy(startedAt = Clock.System.now(), finishedAt = null) }
-            val output = execute(tool)
-            updateTool(tool.toolCallId) {
-                it.copy(output = output, finishedAt = if (runs) Clock.System.now() else it.finishedAt)
+        var index = 0
+        while (index < tools.size) {
+            var end = index
+            while (end < tools.size && end - index < MAX_CONCURRENT_TOOLS && canRunConcurrently(tools[end])) end++
+            if (end - index >= 2) {
+                executeConcurrently(tools.subList(index, end))
+                index = end
+            } else {
+                executeOne(tools[index])
+                index++
             }
         }
     }
 
-    private suspend fun updateTool(toolCallId: String, transform: (UIMessagePart.Tool) -> UIMessagePart.Tool) {
+    private suspend fun executeOne(tool: UIMessagePart.Tool) {
+        // 只给真正运行的工具计时；开始时先写一次，界面才能在执行中实时显示耗时
+        val runs = tool.approvalState.runs()
+        if (runs) updateTools(setOf(tool.toolCallId)) { it.copy(startedAt = Clock.System.now(), finishedAt = null) }
+        val output = execute(tool)
+        updateTools(setOf(tool.toolCallId)) {
+            it.copy(output = output, finishedAt = if (runs) Clock.System.now() else it.finishedAt)
+        }
+    }
+
+    // 工具在子协程里执行，结果经通道交回当前协程再更新：Flow 只能从收集它的协程发出事件，更新也不会互相覆盖
+    private suspend fun executeConcurrently(batch: List<UIMessagePart.Tool>) {
+        val startedAt = Clock.System.now()
+        updateTools(batch.mapTo(HashSet()) { it.toolCallId }) { it.copy(startedAt = startedAt, finishedAt = null) }
+        coroutineScope {
+            val results = Channel<Pair<String, List<UIMessagePart>>>(Channel.UNLIMITED)
+            for (tool in batch) {
+                launch { results.send(tool.toolCallId to runTool(tool)) }
+            }
+            repeat(batch.size) {
+                val (toolCallId, output) = results.receive()
+                updateTools(setOf(toolCallId)) { it.copy(output = output, finishedAt = Clock.System.now()) }
+            }
+        }
+    }
+
+    private fun canRunConcurrently(tool: UIMessagePart.Tool): Boolean {
+        if (!tool.approvalState.runs()) return false
+        val definition = findTool(tool.toolName) ?: return false
+        val args = runCatching { json.parseToJsonElement(tool.input.ifBlank { "{}" }) }.getOrNull() ?: return false
+        return runCatching { definition.concurrencySafe(args) }.getOrDefault(false)
+    }
+
+    private suspend fun updateTools(toolCallIds: Set<String>, transform: (UIMessagePart.Tool) -> UIMessagePart.Tool) {
         val current = checkNotNull(message)
         update(
             current.copy(
                 parts = current.parts.map { part ->
-                    if (part is UIMessagePart.Tool && part.toolCallId == toolCallId) transform(part) else part
+                    if (part is UIMessagePart.Tool && part.toolCallId in toolCallIds) transform(part) else part
                 }
             )
         )
@@ -293,20 +362,42 @@ internal class AgentLoop(
             ToolApprovalState.Pending -> error("Tool ${tool.toolCallId} is still waiting for approval")
         }
 
-    private suspend fun runTool(tool: UIMessagePart.Tool): List<UIMessagePart> = try {
-        val definition = findTool(tool.toolName) ?: error("Tool ${tool.toolName} not found")
+    private suspend fun runTool(tool: UIMessagePart.Tool): List<UIMessagePart> {
+        // 名字写错、参数不是 JSON 是模型自己能改正的错误：直接告诉它怎么改，不附堆栈
+        val definition = findTool(tool.toolName) ?: return errorOutput(unknownToolMessage(tool.toolName))
         val args = runCatching { json.parseToJsonElement(tool.input.ifBlank { "{}" }) }
-            .getOrElse { error("Invalid tool arguments JSON for ${tool.toolName}: ${it.message}") }
-        definition.execute(args).ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
-    } catch (e: ToolExecutionException) {
-        // 工具主动上报的业务/协议错误：保留错误信号、错误码与原始载荷，并对超大错误体做硬截断保护上下文
-        e.toErrorMessageParts(maxChars = MAX_TOOL_ERROR_CHARS)
-    } catch (e: CancellationException) {
-        // 只有协程本身被取消（如用户主动停止生成）才向上传播；工具内部超时/取消转成工具错误交给助手反馈
-        if (!currentCoroutineContext().isActive) throw e
-        errorOutput("[${e.javaClass.name}] ${e.message ?: "Tool execution timed out or was cancelled"}")
-    } catch (e: Throwable) {
-        errorOutput("[${e.javaClass.name}] ${e.message}\n${e.stackTraceToString()}")
+            .getOrElse {
+                return errorOutput(
+                    "Invalid tool arguments JSON for ${tool.toolName}: ${it.message}. " +
+                        "Call the tool again with a single valid JSON object as its arguments."
+                )
+            }
+        return try {
+            definition.execute(args).ifEmpty { listOf(UIMessagePart.Text(EMPTY_TOOL_OUTPUT)) }
+        } catch (e: ToolExecutionException) {
+            // 工具主动上报的业务/协议错误：保留错误信号、错误码与原始载荷，并对超大错误体做硬截断保护上下文
+            e.toErrorMessageParts(maxChars = MAX_TOOL_ERROR_CHARS)
+        } catch (e: CancellationException) {
+            // 只有协程本身被取消（如用户主动停止生成）才向上传播；工具内部超时/取消转成工具错误交给助手反馈
+            if (!currentCoroutineContext().isActive) throw e
+            errorOutput("[${e.javaClass.name}] ${e.message ?: "Tool execution timed out or was cancelled"}")
+        } catch (e: Throwable) {
+            errorOutput(e.toToolErrorText())
+        }
+    }
+
+    private fun unknownToolMessage(name: String): String {
+        val available = request.tools.map { it.name }
+        return buildString {
+            append("Tool $name not found.")
+            if (available.isEmpty()) {
+                append(" No tools are available in this conversation.")
+            } else {
+                append(" Available tools: ")
+                append(available.take(MAX_LISTED_TOOLS).joinToString(", "))
+                if (available.size > MAX_LISTED_TOOLS) append(", ... (${available.size - MAX_LISTED_TOOLS} more)")
+            }
+        }
     }
 
     private fun findTool(name: String) = request.tools.find { it.name == name }
@@ -340,6 +431,88 @@ private fun StreamChunk.isMeaningfulProgress(): Boolean = when (this) {
 
 private fun errorOutput(error: String): List<UIMessagePart> =
     listOf(UIMessagePart.Text(buildJsonObject { put("error", error) }.toString()))
+
+private fun ToolApprovalState.runs() = this == ToolApprovalState.Auto || this == ToolApprovalState.Approved
+
+/**
+ * 工具抛出的意外异常写给模型看的内容：类型、消息、cause 链和最上面几帧。
+ * 完整堆栈动辄几十上百帧（协程、OkHttp 的调用链），对模型没有帮助，只会占满上下文。
+ */
+internal fun Throwable.toToolErrorText(): String {
+    val error = this
+    val text = buildString {
+        append('[').append(error.javaClass.name).append("] ").append(error.message.orEmpty())
+        val seen = HashSet<Throwable>().apply { add(error) }
+        var cause = error.cause
+        var depth = 0
+        while (cause != null && seen.add(cause) && depth < MAX_ERROR_CAUSES) {
+            append("\nCaused by: [").append(cause.javaClass.name).append("] ").append(cause.message.orEmpty())
+            cause = cause.cause
+            depth++
+        }
+        error.stackTrace.take(MAX_ERROR_FRAMES).forEach { append("\n\tat ").append(it) }
+    }
+    return if (text.length > MAX_TOOL_ERROR_CHARS) text.take(MAX_TOOL_ERROR_CHARS) + "\n[truncated]" else text
+}
+
+/**
+ * 把同一个 part 上连续的增量分片合成一个，结果与逐个交给 [StreamChunkHandler] 完全相同，
+ * 但长文本、长工具参数只拼接一次字符串，不必每个分片都复制一遍已有内容。
+ * metadata 取最后一个非空值，推理类型取最后一个，与逐个合并的覆盖规则一致。
+ */
+internal fun List<StreamChunk>.coalesceDeltas(): List<StreamChunk> {
+    if (size < 2) return this
+    val result = ArrayList<StreamChunk>(size)
+    var start = 0
+    while (start < size) {
+        val first = this[start]
+        var end = start + 1
+        while (end < size && canCoalesce(first, this[end])) end++
+        result += if (end - start == 1) first else mergeDeltas(subList(start, end))
+        start = end
+    }
+    return result
+}
+
+private fun canCoalesce(first: StreamChunk, next: StreamChunk): Boolean = when (first) {
+    is StreamChunk.TextDelta -> next is StreamChunk.TextDelta && next.id == first.id
+    is StreamChunk.ReasoningDelta -> next is StreamChunk.ReasoningDelta && next.id == first.id
+    is StreamChunk.ToolCallDelta -> next is StreamChunk.ToolCallDelta && next.id == first.id
+    else -> false
+}
+
+private fun mergeDeltas(run: List<StreamChunk>): StreamChunk = when (val first = run.first()) {
+    is StreamChunk.TextDelta -> {
+        val deltas = run.map { it as StreamChunk.TextDelta }
+        StreamChunk.TextDelta(
+            id = first.id,
+            text = deltas.joinToString("") { it.text },
+            metadata = deltas.lastOrNull { it.metadata != null }?.metadata,
+        )
+    }
+
+    is StreamChunk.ReasoningDelta -> {
+        val deltas = run.map { it as StreamChunk.ReasoningDelta }
+        StreamChunk.ReasoningDelta(
+            id = first.id,
+            text = deltas.joinToString("") { it.text },
+            metadata = deltas.lastOrNull { it.metadata != null }?.metadata,
+            reasoningType = deltas.last().reasoningType,
+        )
+    }
+
+    is StreamChunk.ToolCallDelta -> {
+        val deltas = run.map { it as StreamChunk.ToolCallDelta }
+        StreamChunk.ToolCallDelta(
+            id = first.id,
+            toolNameDelta = deltas.joinToString("") { it.toolNameDelta },
+            inputDelta = deltas.joinToString("") { it.inputDelta },
+            metadata = deltas.lastOrNull { it.metadata != null }?.metadata,
+        )
+    }
+
+    else -> error("Unsupported chunk for coalescing: $first")
+}
 
 // 把本步的 usage 和生成耗时累加到之前步骤的统计上；接收者只带本步的 usage
 private fun UIMessage.withStepStats(stepBase: UIMessage, stepTime: Duration): UIMessage = copy(
