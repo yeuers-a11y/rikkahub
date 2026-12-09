@@ -2,9 +2,9 @@ package me.rerere.rikkahub.ui.components.ai
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -12,7 +12,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
@@ -36,20 +37,22 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.util.fastForEach
 import androidx.core.net.toUri
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Cancel01
-import me.rerere.hugeicons.stroke.Files02
 import me.rerere.hugeicons.stroke.MusicNote03
 import me.rerere.hugeicons.stroke.PaintBoard
 import me.rerere.hugeicons.stroke.Video01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.ui.components.ui.FileKind
 import me.rerere.rikkahub.ui.components.ui.ImagePreviewDialog
+import me.rerere.rikkahub.ui.components.ui.fileKindOf
+import me.rerere.rikkahub.ui.components.ui.icon
+import me.rerere.rikkahub.ui.components.ui.tileColors
 import me.rerere.ui.sketch.SketchDialog
 import me.rerere.rikkahub.ui.hooks.ChatInputState
 import org.koin.compose.koinInject
@@ -126,74 +129,97 @@ internal fun MediaFileInputRow(
         )
     }
 
-    Row(
+    // 只展示附件类的 part；同一个文件加了两次时 key 要区分开，LazyRow 不允许重复 key
+    val attachments = state.messageContent.filter {
+        it is UIMessagePart.Image || it is UIMessagePart.Video || it is UIMessagePart.Audio || it is UIMessagePart.Document
+    }
+    val keys = remember(attachments) {
+        val seen = mutableMapOf<String, Int>()
+        attachments.map { part ->
+            val base = when (part) {
+                is UIMessagePart.Image -> part.url
+                is UIMessagePart.Video -> part.url
+                is UIMessagePart.Audio -> part.url
+                is UIMessagePart.Document -> part.url
+                else -> part.hashCode().toString()
+            }
+            val n = seen.merge(base, 1, Int::plus) ?: 1
+            if (n == 1) base else "$base#$n"
+        }
+    }
+
+    // 增删附件时其余胶囊平滑挪位，新加的淡入
+    LazyRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 6.dp, vertical = 6.dp)
-            .horizontalScroll(rememberScrollState())
+        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+        modifier = Modifier.fillMaxWidth(),
     ) {
-        state.messageContent.fastForEach { part ->
-            when (part) {
-                is UIMessagePart.Image -> {
-                    AttachmentChip(
-                        // 已经有缩略图预览，不再重复显示文件名
-                        title = null,
-                        leading = { AttachmentThumbnail(url = part.url) },
-                        onRemove = { removePart(part, part.url) },
-                        onClick = { previewing = part },
-                    )
-                }
-
-                is UIMessagePart.Video -> {
-                    AttachmentChip(
-                        title = attachmentNameFromUrl(
-                            url = part.url,
-                            fallback = "video",
-                            displayNameByRelativePath = displayNameByRelativePath,
-                            displayNameByFileName = displayNameByFileName
-                        ),
-                        leading = { AttachmentLeadingIcon(icon = HugeIcons.Video01) },
-                        onRemove = { removePart(part, part.url) }
-                    )
-                }
-
-                is UIMessagePart.Audio -> {
-                    AttachmentChip(
-                        title = attachmentNameFromUrl(
-                            url = part.url,
-                            fallback = "audio",
-                            displayNameByRelativePath = displayNameByRelativePath,
-                            displayNameByFileName = displayNameByFileName
-                        ),
-                        leading = { AttachmentLeadingIcon(icon = HugeIcons.MusicNote03) },
-                        onRemove = { removePart(part, part.url) }
-                    )
-                }
-
-                is UIMessagePart.Document -> {
-                    if (part.isImage()) {
-                        // 图片已经有缩略图预览，不再重复显示文件名
+        itemsIndexed(attachments, key = { index, _ -> keys[index] }) { _, part ->
+            Box(modifier = Modifier.animateItem()) {
+                when (part) {
+                    is UIMessagePart.Image -> {
                         AttachmentChip(
+                            // 已经有缩略图预览，不再重复显示文件名
                             title = null,
                             leading = { AttachmentThumbnail(url = part.url) },
-                            onRemove = { removePart(part, part.url) }
+                            onRemove = { removePart(part, part.url) },
+                            onClick = { previewing = part },
                         )
-                    } else {
+                    }
+
+                    is UIMessagePart.Video -> {
                         AttachmentChip(
                             title = attachmentNameFromUrl(
                                 url = part.url,
-                                fallback = part.fileName,
+                                fallback = "video",
                                 displayNameByRelativePath = displayNameByRelativePath,
                                 displayNameByFileName = displayNameByFileName
                             ),
-                            leading = { AttachmentLeadingIcon(icon = HugeIcons.Files02) },
+                            leading = { AttachmentLeadingIcon(icon = HugeIcons.Video01, kind = FileKind.Video) },
                             onRemove = { removePart(part, part.url) }
                         )
                     }
-                }
 
-                else -> Unit
+                    is UIMessagePart.Audio -> {
+                        AttachmentChip(
+                            title = attachmentNameFromUrl(
+                                url = part.url,
+                                fallback = "audio",
+                                displayNameByRelativePath = displayNameByRelativePath,
+                                displayNameByFileName = displayNameByFileName
+                            ),
+                            leading = { AttachmentLeadingIcon(icon = HugeIcons.MusicNote03, kind = FileKind.Audio) },
+                            onRemove = { removePart(part, part.url) }
+                        )
+                    }
+
+                    is UIMessagePart.Document -> {
+                        if (part.isImage()) {
+                            // 图片已经有缩略图预览，不再重复显示文件名
+                            AttachmentChip(
+                                title = null,
+                                leading = { AttachmentThumbnail(url = part.url) },
+                                onRemove = { removePart(part, part.url) }
+                            )
+                        } else {
+                            AttachmentChip(
+                                title = attachmentNameFromUrl(
+                                    url = part.url,
+                                    fallback = part.fileName,
+                                    displayNameByRelativePath = displayNameByRelativePath,
+                                    displayNameByFileName = displayNameByFileName
+                                ),
+                                leading = {
+                                    val kind = fileKindOf(part.fileName, part.mime)
+                                    AttachmentLeadingIcon(icon = kind.icon(part.fileName), kind = kind)
+                                },
+                                onRemove = { removePart(part, part.url) }
+                            )
+                        }
+                    }
+
+                    else -> Unit
+                }
             }
         }
     }
@@ -272,11 +298,14 @@ private fun AttachmentThumbnail(
 @Composable
 private fun AttachmentLeadingIcon(
     icon: ImageVector,
+    kind: FileKind,
 ) {
+    val (container, content) = kind.tileColors(MaterialTheme.colorScheme)
     Surface(
         modifier = Modifier.size(34.dp),
         shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        color = container,
+        contentColor = content,
     ) {
         Box(
             modifier = Modifier.fillMaxSize(),
@@ -285,7 +314,7 @@ private fun AttachmentLeadingIcon(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                modifier = Modifier.size(20.dp),
             )
         }
     }

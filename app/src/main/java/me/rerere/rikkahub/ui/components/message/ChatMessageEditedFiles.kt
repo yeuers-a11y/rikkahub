@@ -13,23 +13,19 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SheetValue
@@ -47,7 +43,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -65,11 +60,12 @@ import kotlinx.serialization.json.longOrNull
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Download04
-import me.rerere.hugeicons.stroke.File02
 import me.rerere.hugeicons.stroke.FileView
-import me.rerere.hugeicons.stroke.Image02
 import me.rerere.hugeicons.stroke.Share08
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.ui.components.ui.fileKindOf
+import me.rerere.rikkahub.ui.components.ui.icon
+import me.rerere.rikkahub.ui.components.ui.tileColors
 import me.rerere.rikkahub.data.ai.tools.CODE_EXECUTE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.WORKSPACE_SEND_FILE_TOOL_NAME
 import me.rerere.rikkahub.data.model.Assistant
@@ -448,6 +444,11 @@ internal fun DeliveredWorkspaceFileCard(
         ).joinToString(" · ")
     }
 
+    val fileKind = remember(fileInfo.fileName, fileInfo.mimeType) {
+        fileKindOf(fileInfo.fileName, fileInfo.mimeType)
+    }
+    val (tileContainer, tileContent) = fileKind.tileColors(MaterialTheme.colorScheme)
+
     // 图片文件不包在卡片内，直接圆角占满聊天回复宽度展示（点击仍可进入全屏预览与保存），并接入 1 秒等高加载铺垫
     if (isImage && localFile != null) {
         ChatReplyImage(
@@ -467,133 +468,81 @@ internal fun DeliveredWorkspaceFileCard(
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
     ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, top = 12.dp, bottom = 12.dp, end = 8.dp),
         ) {
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                modifier = Modifier.fillMaxWidth(),
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(tileContainer),
+                contentAlignment = Alignment.Center,
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(MaterialTheme.colorScheme.primaryContainer),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (busy) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        )
-                    } else {
-                        WorkspaceFileTypeIcon(
-                            fileName = fileInfo.fileName,
-                            mimeType = fileInfo.mimeType,
-                        )
-                    }
-                }
-
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Text(
-                        text = fileInfo.fileName,
-                        style = MaterialTheme.typography.titleSmallEmphasized,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
+                if (busy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(20.dp),
+                        strokeWidth = 2.dp,
+                        color = tileContent,
                     )
-                    if (subtitle.isNotBlank()) {
-                        Text(
-                            text = subtitle,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-
-                if (isImage && localFile != null) {
-                    IconButton(
-                        onClick = { saveLauncher.launch(fileInfo.fileName) },
-                        enabled = !busy,
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.Download04,
-                            contentDescription = "保存",
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                    IconButton(
-                        onClick = { shareFile() },
-                        enabled = !busy,
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.Share08,
-                            contentDescription = stringResource(R.string.common_share),
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
+                } else {
+                    Icon(
+                        imageVector = fileKind.icon(fileInfo.fileName),
+                        contentDescription = null,
+                        modifier = Modifier.size(22.dp),
+                        tint = tileContent,
+                    )
                 }
             }
 
-            if (!isImage || localFile == null) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = fileInfo.fileName,
+                    style = MaterialTheme.typography.titleSmallEmphasized,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (subtitle.isNotBlank()) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            // 点卡片本身就是打开，行尾只留保存和分享
+            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                FilledTonalIconButton(
+                    onClick = { saveLauncher.launch(fileInfo.fileName) },
+                    enabled = !busy,
+                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    ),
                 ) {
-                    FilledTonalButton(
-                        onClick = { openFile() },
-                        enabled = !busy,
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.FileView,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text("打开", maxLines = 1)
-                    }
-                    FilledTonalButton(
-                        onClick = { saveLauncher.launch(fileInfo.fileName) },
-                        enabled = !busy,
-                        modifier = Modifier.weight(1f),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.Download04,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text("保存", maxLines = 1)
-                    }
-                    FilledTonalButton(
-                        onClick = { shareFile() },
-                        enabled = !busy,
-                        modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.filledTonalButtonColors(
-                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                        ),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Icon(
-                            imageVector = HugeIcons.Share08,
-                            contentDescription = null,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(stringResource(R.string.common_share), maxLines = 1)
-                    }
+                    Icon(
+                        imageVector = HugeIcons.Download04,
+                        contentDescription = "保存",
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                FilledTonalIconButton(
+                    onClick = { shareFile() },
+                    enabled = !busy,
+                ) {
+                    Icon(
+                        imageVector = HugeIcons.Share08,
+                        contentDescription = stringResource(R.string.common_share),
+                        modifier = Modifier.size(20.dp),
+                    )
                 }
             }
         }
@@ -604,52 +553,6 @@ internal fun DeliveredWorkspaceFileCard(
             images = listOf(path),
             onDismissRequest = { previewImagePath = null },
         )
-    }
-}
-
-@Composable
-private fun WorkspaceFileTypeIcon(
-    fileName: String,
-    mimeType: String,
-) {
-    val ext = fileName.substringAfterLast('.', "").lowercase()
-    when {
-        mimeType == "application/pdf" || ext == "pdf" -> {
-            Icon(
-                painter = painterResource(R.drawable.pdf),
-                contentDescription = null,
-                modifier = Modifier.size(22.dp),
-                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-            )
-        }
-
-        mimeType == "application/vnd.openxmlformats-officedocument.wordprocessingml.document" ||
-            ext == "docx" || ext == "doc" -> {
-            Icon(
-                painter = painterResource(R.drawable.docx),
-                contentDescription = null,
-                modifier = Modifier.size(22.dp),
-                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-            )
-        }
-
-        isRasterImageFile(fileName, mimeType) -> {
-            Icon(
-                imageVector = HugeIcons.Image02,
-                contentDescription = null,
-                modifier = Modifier.size(22.dp),
-                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-            )
-        }
-
-        else -> {
-            Icon(
-                imageVector = HugeIcons.File02,
-                contentDescription = null,
-                modifier = Modifier.size(22.dp),
-                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-            )
-        }
     }
 }
 
@@ -695,7 +598,7 @@ internal fun EditedFilesList(
                 onClick = { selectedPath = path },
                 icon = {
                     Icon(
-                        imageVector = HugeIcons.File02,
+                        imageVector = fileKindOf(fileName).icon(fileName),
                         contentDescription = null,
                         modifier = Modifier.size(16.dp),
                     )

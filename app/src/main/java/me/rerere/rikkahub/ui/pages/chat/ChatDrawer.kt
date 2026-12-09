@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.ui.pages.chat
 
 import androidx.activity.ComponentActivity
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -16,13 +18,20 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ContainedLoadingIndicator
-import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuGroup
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.DropdownMenuPopup
+import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.ListItemShapes
+import androidx.compose.material3.SegmentedListItem
+import androidx.compose.material3.SelectableDropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalDrawerSheet
@@ -58,6 +67,7 @@ import me.rerere.hugeicons.stroke.ChartColumn
 import me.rerere.hugeicons.stroke.Delete01
 import me.rerere.hugeicons.stroke.Folder01
 import me.rerere.hugeicons.stroke.FolderAdd
+import me.rerere.hugeicons.stroke.FolderRemove
 import me.rerere.hugeicons.stroke.InLove
 import me.rerere.hugeicons.stroke.LanguageCircle
 import me.rerere.hugeicons.stroke.PencilEdit01
@@ -320,63 +330,32 @@ fun ChatDrawerContent(
                     modifier = Modifier.padding(bottom = 8.dp)
                 )
 
-                // 移出文件夹（未归类）
-                Surface(
-                    onClick = { doMove(null) },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = MaterialTheme.shapes.medium,
-                    color = if (conversationToMoveFolder?.folderId == null) {
-                        MaterialTheme.colorScheme.surfaceVariant
-                    } else {
-                        MaterialTheme.colorScheme.surface
-                    },
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Icon(HugeIcons.Folder01, null)
-                        Text(
-                            text = stringResource(R.string.chat_page_remove_from_folder),
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                    }
-                }
-
+                // 第一项是"移出文件夹"（未归类），后面是各个文件夹；当前所在的那项高亮并打勾
+                val currentFolderId = conversationToMoveFolder?.folderId
+                val targets = listOf<Folder?>(null) + folders
                 LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
                 ) {
-                    items(folders) { folder ->
-                        val isCurrent = folder.id == conversationToMoveFolder?.folderId
-                        Surface(
-                            onClick = { doMove(folder.id) },
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = MaterialTheme.shapes.medium,
-                            color = if (isCurrent) {
-                                MaterialTheme.colorScheme.surfaceVariant
-                            } else {
-                                MaterialTheme.colorScheme.surface
+                    itemsIndexed(targets, key = { _, folder -> folder?.id?.toString() ?: "none" }) { index, folder ->
+                        val isCurrent = folder?.id == currentFolderId
+                        SegmentedListItem(
+                            selected = isCurrent,
+                            onClick = { doMove(folder?.id) },
+                            shapes = ListItemDefaults.segmentedShapes(index = index, count = targets.size),
+                            leadingContent = {
+                                Icon(if (folder == null) HugeIcons.FolderRemove else HugeIcons.Folder01, null)
                             },
-                            tonalElevation = if (isCurrent) 2.dp else 0.dp
+                            trailingContent = if (isCurrent) {
+                                { Icon(HugeIcons.Tick01, null) }
+                            } else {
+                                null
+                            },
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(16.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                Icon(HugeIcons.Folder01, null)
-                                Text(
-                                    text = folder.name,
-                                    style = MaterialTheme.typography.titleMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+                            Text(
+                                text = folder?.name ?: stringResource(R.string.chat_page_remove_from_folder),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
@@ -496,12 +475,13 @@ fun ChatDrawerContent(
                 )
 
                 LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
                 ) {
-                    items(settings.assistants) { assistant ->
+                    itemsIndexed(settings.assistants, key = { _, assistant -> assistant.id.toString() }) { index, assistant ->
                         AssistantItem(
                             assistant = assistant,
                             isCurrentAssistant = assistant.id == conversationToMove?.assistantId,
+                            shapes = ListItemDefaults.segmentedShapes(index = index, count = settings.assistants.size),
                             onClick = {
                                 conversationToMove?.let { conversation ->
                                     vm.moveConversationToAssistant(conversation, assistant.id)
@@ -692,26 +672,37 @@ private fun FolderBar(
                     onClick = { onSelect(folder.id) },
                     onLongClick = { menuExpanded = true },
                 )
-                DropdownMenu(
+                DropdownMenuPopup(
                     expanded = menuExpanded,
                     onDismissRequest = { menuExpanded = false },
                 ) {
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.chat_page_rename)) },
-                        leadingIcon = { Icon(HugeIcons.PencilEdit01, null) },
-                        onClick = {
-                            onRename(folder)
-                            menuExpanded = false
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.chat_page_delete)) },
-                        leadingIcon = { Icon(HugeIcons.Delete01, null) },
-                        onClick = {
-                            onDelete(folder)
-                            menuExpanded = false
-                        }
-                    )
+                    DropdownMenuGroup(shapes = MenuDefaults.groupShape(index = 0, count = 2)) {
+                        DropdownMenuItem(
+                            onClick = {
+                                menuExpanded = false
+                                onRename(folder)
+                            },
+                            text = { Text(stringResource(R.string.chat_page_rename)) },
+                            shape = MenuDefaults.itemShape(index = 0, count = 1).shape,
+                            leadingIcon = { Icon(HugeIcons.PencilEdit01, null) },
+                        )
+                    }
+                    Spacer(Modifier.height(MenuDefaults.GroupSpacing))
+                    DropdownMenuGroup(shapes = MenuDefaults.groupShape(index = 1, count = 2)) {
+                        DropdownMenuItem(
+                            onClick = {
+                                menuExpanded = false
+                                onDelete(folder)
+                            },
+                            text = { Text(stringResource(R.string.chat_page_delete)) },
+                            shape = MenuDefaults.itemShape(index = 0, count = 1).shape,
+                            leadingIcon = { Icon(HugeIcons.Delete01, null) },
+                            colors = MenuDefaults.itemColors(
+                                textColor = MaterialTheme.colorScheme.error,
+                                leadingIconColor = MaterialTheme.colorScheme.error,
+                            ),
+                        )
+                    }
                 }
             }
         }
@@ -751,32 +742,38 @@ private fun ConversationSortButton(
                 )
             }
         }
-        DropdownMenu(
+        DropdownMenuPopup(
             expanded = menuExpanded,
             onDismissRequest = { menuExpanded = false },
         ) {
-            ConversationSortOrder.entries.forEach { option ->
-                DropdownMenuItem(
-                    text = {
-                        Text(
-                            stringResource(
-                                when (option) {
-                                    ConversationSortOrder.UPDATE_TIME -> R.string.chat_page_sort_by_update_time
-                                    ConversationSortOrder.CREATE_TIME -> R.string.chat_page_sort_by_create_time
-                                }
+            val options = ConversationSortOrder.entries
+            DropdownMenuGroup(shapes = MenuDefaults.groupShape(index = 0, count = 1)) {
+                options.forEachIndexed { index, option ->
+                    SelectableDropdownMenuItem(
+                        selected = option == sortOrder,
+                        onClick = {
+                            menuExpanded = false
+                            if (option != sortOrder) onSortOrderChange(option)
+                        },
+                        text = {
+                            Text(
+                                stringResource(
+                                    when (option) {
+                                        ConversationSortOrder.UPDATE_TIME -> R.string.chat_page_sort_by_update_time
+                                        ConversationSortOrder.CREATE_TIME -> R.string.chat_page_sort_by_create_time
+                                    }
+                                )
                             )
-                        )
-                    },
-                    trailingIcon = {
-                        if (option == sortOrder) {
-                            Icon(HugeIcons.Tick01, null, modifier = Modifier.size(18.dp))
-                        }
-                    },
-                    onClick = {
-                        menuExpanded = false
-                        if (option != sortOrder) onSortOrderChange(option)
-                    }
-                )
+                        },
+                        shapes = MenuDefaults.itemShape(index = index, count = options.size),
+                        // 选中项有自带的高亮底色和选中形状，前面再加一个勾
+                        leadingIcon = if (option == sortOrder) {
+                            { Icon(HugeIcons.Tick01, null, modifier = Modifier.size(18.dp)) }
+                        } else {
+                            null
+                        },
+                    )
+                }
             }
         }
     }
@@ -790,13 +787,18 @@ private fun FolderChip(
     onLongClick: () -> Unit,
     icon: ImageVector? = null,
 ) {
-    Surface(
-        shape = CircleShape,
-        color = if (selected) {
+    val containerColor by animateColorAsState(
+        targetValue = if (selected) {
             MaterialTheme.colorScheme.secondaryContainer
         } else {
             MaterialTheme.colorScheme.surfaceContainerLow
         },
+        animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
+        label = "folder_chip_container",
+    )
+    Surface(
+        shape = CircleShape,
+        color = containerColor,
         modifier = Modifier
             .clip(CircleShape)
             .combinedClickable(
@@ -826,49 +828,36 @@ private fun FolderChip(
 private fun AssistantItem(
     assistant: Assistant,
     isCurrentAssistant: Boolean,
+    shapes: ListItemShapes,
     onClick: () -> Unit
 ) {
-    Surface(
+    SegmentedListItem(
+        selected = isCurrentAssistant,
         onClick = onClick,
-        modifier = Modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        color = if (isCurrentAssistant) {
-            MaterialTheme.colorScheme.surfaceVariant
-        } else {
-            MaterialTheme.colorScheme.surface
-        },
-        tonalElevation = if (isCurrentAssistant) 2.dp else 0.dp
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
+        shapes = shapes,
+        leadingContent = {
             UIAvatar(
                 name = assistant.name,
                 value = assistant.avatar,
                 onUpdate = {},
                 modifier = Modifier.size(40.dp),
             )
-            Column(
-                modifier = Modifier.weight(1f)
-            ) {
-                Text(
-                    text = assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) },
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (isCurrentAssistant) {
-                    Text(
-                        text = stringResource(R.string.assistant_page_current_assistant),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
+        },
+        supportingContent = if (isCurrentAssistant) {
+            { Text(stringResource(R.string.assistant_page_current_assistant)) }
+        } else {
+            null
+        },
+        trailingContent = if (isCurrentAssistant) {
+            { Icon(HugeIcons.Tick01, null) }
+        } else {
+            null
+        },
+    ) {
+        Text(
+            text = assistant.name.ifBlank { stringResource(R.string.assistant_page_default_assistant) },
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }

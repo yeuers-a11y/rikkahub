@@ -1,14 +1,20 @@
 package me.rerere.rikkahub.ui.components.ai
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateIntAsState
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.content.MediaType
 import androidx.compose.foundation.content.ReceiveContentListener
 import androidx.compose.foundation.content.consume
@@ -42,7 +48,9 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.BasicAlertDialog
-import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuGroup
+import androidx.compose.material3.DropdownMenuPopup
+import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -89,6 +97,7 @@ import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
 import me.rerere.hugeicons.stroke.ArrowUp02
 import me.rerere.hugeicons.stroke.Cancel01
+import me.rerere.hugeicons.stroke.Stop
 import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.hugeicons.stroke.Edit01
 import me.rerere.hugeicons.stroke.Fullscreen
@@ -586,6 +595,10 @@ private fun SendButton(
     modifier: Modifier = Modifier,
 ) {
     val showStop = loading && empty
+    val motionScheme = MaterialTheme.motionScheme
+    val haptic = LocalHapticFeedback.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val pressed by interactionSource.collectIsPressedAsState()
     val targetContainerColor = when {
         showStop -> MaterialTheme.colorScheme.errorContainer
         empty -> MaterialTheme.colorScheme.surfaceContainerHigh
@@ -598,38 +611,63 @@ private fun SendButton(
     }
     val containerColor by animateColorAsState(
         targetValue = targetContainerColor,
-        animationSpec = tween(180),
+        animationSpec = motionScheme.defaultEffectsSpec(),
         label = "send_button_container",
     )
     val contentColor by animateColorAsState(
         targetValue = targetContentColor,
-        animationSpec = tween(180),
+        animationSpec = motionScheme.defaultEffectsSpec(),
         label = "send_button_content",
     )
+    // 停止态收成圆角方块，和发送态的圆形一眼能区分；按下时再收一点，给出按压反馈
+    val cornerPercent by animateIntAsState(
+        targetValue = when {
+            pressed -> 26
+            showStop -> 32
+            else -> 50
+        },
+        animationSpec = motionScheme.fastSpatialSpec(),
+        label = "send_button_corner",
+    )
+    val shape = RoundedCornerShape(percent = cornerPercent)
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
             .size(ComposerActionSize)
             .testTag("chat_send_button")
-            .clip(CircleShape)
+            .clip(shape)
+            .background(containerColor)
             .combinedClickable(
+                interactionSource = interactionSource,
+                indication = LocalIndication.current,
                 enabled = showStop || !empty,
-                onClick = onClick,
-                onLongClick = onLongClick,
+                onClick = {
+                    haptic.performHapticFeedback(
+                        if (showStop) HapticFeedbackType.ContextClick else HapticFeedbackType.Confirm
+                    )
+                    onClick()
+                },
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    onLongClick()
+                },
             ),
     ) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            shape = CircleShape,
-            color = containerColor,
-            content = {},
-        )
-        Icon(
-            imageVector = if (showStop) HugeIcons.Cancel01 else HugeIcons.ArrowUp02,
-            contentDescription = stringResource(if (showStop) R.string.stop else R.string.send),
-            tint = contentColor,
-            modifier = Modifier.size(20.dp),
-        )
+        AnimatedContent(
+            targetState = showStop,
+            transitionSpec = {
+                (fadeIn(motionScheme.fastEffectsSpec()) + scaleIn(motionScheme.fastSpatialSpec(), initialScale = 0.5f))
+                    .togetherWith(fadeOut(motionScheme.fastEffectsSpec()) + scaleOut(motionScheme.fastSpatialSpec(), targetScale = 0.5f))
+            },
+            label = "send_button_icon",
+        ) { stop ->
+            Icon(
+                imageVector = if (stop) HugeIcons.Stop else HugeIcons.ArrowUp02,
+                contentDescription = stringResource(if (stop) R.string.stop else R.string.send),
+                tint = contentColor,
+                modifier = Modifier.size(20.dp),
+            )
+        }
     }
 }
 
@@ -783,35 +821,36 @@ private fun QuickMessageButton(
                 modifier = Modifier.size(20.dp),
             )
         }
-        DropdownMenu(
+        DropdownMenuPopup(
             expanded = expanded,
             onDismissRequest = { expanded = false },
-            modifier = Modifier.widthIn(min = 200.dp, max = 360.dp),
         ) {
-            quickMessages.forEach { quickMessage ->
-                // 短按追加到输入框末尾，长按替换输入框内容
-                Surface(
-                    color = Color.Transparent,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .combinedClickable(
-                            onClick = {
-                                state.appendText(quickMessage.content)
-                                expanded = false
-                            },
-                            onLongClick = {
-                                hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                                state.setMessageText(quickMessage.content)
-                                expanded = false
-                            },
-                        ),
-                ) {
+            DropdownMenuGroup(
+                shapes = MenuDefaults.groupShape(index = 0, count = 1),
+                modifier = Modifier.widthIn(min = 200.dp, max = 360.dp),
+            ) {
+                quickMessages.forEachIndexed { index, quickMessage ->
+                    // 短按追加到输入框末尾，长按替换输入框内容
                     Column(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(MenuDefaults.itemShape(index = index, count = quickMessages.size).shape)
+                            .combinedClickable(
+                                onClick = {
+                                    state.appendText(quickMessage.content)
+                                    expanded = false
+                                },
+                                onLongClick = {
+                                    hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    state.setMessageText(quickMessage.content)
+                                    expanded = false
+                                },
+                            )
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                     ) {
                         Text(
                             text = quickMessage.title,
-                            style = MaterialTheme.typography.titleSmall,
+                            style = MaterialTheme.typography.titleSmallEmphasized,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
