@@ -198,7 +198,8 @@ class ToolOutputIndexingTest {
         assertTrue(text.contains("--- chunk 0:"))
         assertTrue(text.contains("$CONTEXT_SEARCH_TOOL_NAME(queries="))
         assertTrue(text.contains("$CONTEXT_READ_TOOL_NAME(source=\"oabc12345\""))
-        assertTrue(text.endsWith("/tool_outputs/x.txt"))
+        // 工作区副本排在检索工具前面
+        assertTrue(text.indexOf("/tool_outputs/x.txt") in 0 until text.indexOf("$CONTEXT_SEARCH_TOOL_NAME(queries="))
         assertTrue(text.length < DEFAULT_CONTEXT_INDEX_THRESHOLD)
     }
 

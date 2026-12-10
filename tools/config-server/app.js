@@ -954,7 +954,7 @@
               <input type="checkbox" data-path="toolHarness.contextIndex"${th.contextIndex ? " checked" : ""} />
               <span>大工具输出进索引（context_search）</span>
             </label>
-            <p style="margin:0 0 10px;font-size:12px;color:var(--muted)">超过阈值的工具输出完整写入会话级全文索引，上下文里只放大纲和与提问最相关的几段，模型需要时用 <code>context_search</code> / <code>context_read</code> 取回其余部分。没有工作区时也生效。</p>
+            <p style="margin:0 0 10px;font-size:12px;color:var(--muted)">超过阈值的工具输出完整写入会话级全文索引，上下文里只放大纲和与提问最相关的几段，模型需要时用 <code>context_search</code> / <code>context_read</code> 取回其余部分；完整副本同时保存在工作区里，供 <code>code_execute</code> 和 shell 直接读取。</p>
             ${
               th.contextIndex
                 ? `<div class="field-label"><span>触发阈值（字符数）</span><span style="font-size:11.5px;color:var(--muted)">2048-262144，默认 16384</span></div>

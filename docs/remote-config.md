@@ -303,7 +303,7 @@ https://setup.xins.live/rikkahub.json
 | `onDemandTools` | `true` | 工具按需加载：工具很多时只把索引给模型，需要时再拉取完整定义 |
 | `onDemandThreshold` | `8` | 工具数量超过这个值才启用按需加载 |
 | `codeMode` | `true` | 工作区代码模式：让模型写脚本通过桥接执行，而不是逐个调工具 |
-| `contextIndex` | `true` | 大工具输出进索引：超过阈值的工具输出完整写入本会话的全文索引，上下文里只放大纲和与提问最相关的几段，模型用 `context_search` / `context_read` 取回其余部分。没有工作区时也生效 |
+| `contextIndex` | `true` | 大工具输出进索引：超过阈值的工具输出完整写入本会话的全文索引，上下文里只放大纲和与提问最相关的几段，模型用 `context_search` / `context_read` 取回其余部分。完整副本同时保存在会话绑定的工作区里，脚本可以直接读 |
 | `contextIndexThreshold` | `16384` | 工具输出超过多少字符才进索引，范围 2048-262144。`code_execute` 的输出至少要超过 32768 字符才进索引 |
 
 ## 用户专属配置
