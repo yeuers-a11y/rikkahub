@@ -1,0 +1,229 @@
+name: Release APK
+
+# fork 自己的出包流水线，不用再拉到本地编译：
+# - 每次合并到 master：打一个签名 APK，更新固定的「latest-master」预发布，下载链接不变
+# - 推送 v 开头的 tag（如 v3.3.3-1），或手动运行时填了 tag：发正式 Release
+# - 手动运行不填 tag：master 上等同于合并后的构建，其他分支只上传 Actions 构件
+# - 改到出包相关文件的 PR：用临时密钥试打一次包，确认流水线能跑通，不发布
+# 签名密钥可选：配了仓库 Secrets（KEYSTORE_BASE64 / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD）就用它签，
+# 没配时每次临时生成一把密钥签名，包能正常安装，但每次签名都不同，不能覆盖安装，只能卸载后全新安装。
+# GOOGLE_SERVICES_JSON 也可选，没配时用占位配置，Firebase 统计和崩溃上报不生效
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '发正式 Release 用的 tag（如 v3.3.3-1），留空则只更新 latest-master 预发布'
+        required: false
+        default: ''
+  pull_request:
+    paths:
+      - '.github/workflows/release-apk.yml'
+      - '.github/ci/**'
+      - 'app/build.gradle.kts'
+
+concurrency:
+  group: release-apk-${{ github.event.pull_request.number || github.ref }}
+  # 连续合并时只保留最新一次；tag 和手动发版不能被打断
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch') }}
+
+permissions:
+  contents: write
+
+env:
+  ROLLING_TAG: latest-master
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Decide mode
+        id: mode
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          HAS_KEYSTORE: ${{ secrets.KEYSTORE_BASE64 != '' && secrets.KEYSTORE_PASSWORD != '' && secrets.KEY_ALIAS != '' && secrets.KEY_PASSWORD != '' }}
+        run: |
+          # mode: check = PR 试打包；rolling = 更新 latest-master；release = 正式 Release；artifact = 只传构件
+          if [ "$EVENT" = "pull_request" ]; then
+            mode=check
+          elif [ "$EVENT" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            mode=release; tag="$REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            mode=release; tag="$INPUT_TAG"
+          elif [ "$REF_NAME" = "master" ]; then
+            mode=rolling
+          else
+            mode=artifact
+          fi
+
+          # PR 试打包不碰正式密钥；没配密钥 Secrets 时也用临时密钥
+          if [ "$mode" != "check" ] && [ "$HAS_KEYSTORE" = "true" ]; then
+            signing=release
+          else
+            signing=temp
+            if [ "$mode" != "check" ]; then
+              echo "::notice::未配置签名密钥 Secrets，用临时密钥签名：可以安装，但不能覆盖安装之前的包"
+            fi
+          fi
+
+          version=$(sed -n 's/^ *versionName = "\(.*\)"/\1/p' app/build.gradle.kts)
+          short=$(git rev-parse --short HEAD)
+          {
+            echo "mode=$mode"
+            echo "tag=${tag:-}"
+            echo "signing=$signing"
+            echo "version=$version"
+            echo "short=$short"
+          } >> "$GITHUB_OUTPUT"
+          echo "mode=$mode signing=$signing tag=${tag:-} version=$version commit=$short"
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'jetbrains'
+          java-version: '21'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # 密钥只写到 runner 临时目录，不进工作区
+      - name: Prepare signing and Firebase config
+        env:
+          MODE: ${{ steps.mode.outputs.mode }}
+          SIGNING: ${{ steps.mode.outputs.signing }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          keystore="$RUNNER_TEMP/release.jks"
+          if [ "$SIGNING" = "temp" ]; then
+            # 一次性密钥，随 runner 一起销毁
+            KEYSTORE_PASSWORD=$(openssl rand -hex 16)
+            KEY_PASSWORD=$KEYSTORE_PASSWORD
+            KEY_ALIAS=temp
+            keytool -genkeypair -keystore "$keystore" -storetype PKCS12 \
+              -storepass "$KEYSTORE_PASSWORD" -keypass "$KEY_PASSWORD" -alias "$KEY_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 36500 -dname "CN=Work temporary key" >/dev/null
+          else
+            # 兼容带换行的 base64
+            printf '%s' "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > "$keystore"
+          fi
+
+          # local.properties 里反斜杠是转义符，写之前先转义
+          esc() { printf '%s' "${1//\\/\\\\}"; }
+          {
+            echo "storeFile=$(esc "$keystore")"
+            echo "storePassword=$(esc "$KEYSTORE_PASSWORD")"
+            echo "keyAlias=$(esc "$KEY_ALIAS")"
+            echo "keyPassword=$(esc "$KEY_PASSWORD")"
+          } > local.properties
+
+          if [ "$MODE" != "check" ] && [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            echo "GRADLE_EXTRA=" >> "$GITHUB_ENV"
+          else
+            cp .github/ci/google-services.placeholder.json app/google-services.json
+            echo "GRADLE_EXTRA=-PskipCrashlyticsUpload" >> "$GITHUB_ENV"
+            echo "::notice::未配置 GOOGLE_SERVICES_JSON，使用占位配置，Firebase 统计和崩溃上报不生效"
+          fi
+
+      # 签名密码会进配置缓存，出包时不用配置缓存
+      - name: Build APK
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-configuration-cache $GRADLE_EXTRA assembleGithubRelease
+
+      - name: Collect outputs
+        id: out
+        env:
+          MODE: ${{ steps.mode.outputs.mode }}
+          TAG: ${{ steps.mode.outputs.tag }}
+          VERSION: ${{ steps.mode.outputs.version }}
+          SHORT: ${{ steps.mode.outputs.short }}
+        run: |
+          apk=app/build/outputs/apk/github/release/app-github-release.apk
+          test -f "$apk"
+          mkdir -p dist
+          case "$MODE" in
+            rolling) name="work-master.apk" ;;   # 固定文件名，下载链接永远指向最新 master
+            release) name="work-${TAG}-arm64-v8a.apk" ;;
+            *)       name="work-${VERSION}-${SHORT}-arm64-v8a.apk" ;;
+          esac
+          cp "$apk" "dist/$name"
+          mapping=app/build/outputs/mapping/githubRelease/mapping.txt
+          if [ -f "$mapping" ]; then
+            cp "$mapping" "dist/mapping-${VERSION}-${SHORT}.txt"
+            (cd dist && zip -jq "mapping-${VERSION}-${SHORT}.zip" "mapping-${VERSION}-${SHORT}.txt" && rm "mapping-${VERSION}-${SHORT}.txt")
+          fi
+
+          # 打印签名证书指纹，方便确认每次都是同一把密钥签的
+          apksigner=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$apksigner" verify --print-certs "dist/$name" | grep -E 'SHA-256|DN' | tee cert.txt
+          {
+            echo "### APK"
+            echo '```'
+            ls -l dist
+            cat cert.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "apk=dist/$name" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: work-${{ steps.mode.outputs.version }}-${{ steps.mode.outputs.short }}${{ steps.mode.outputs.signing == 'temp' && '-temp-key' || '' }}
+          path: dist/*
+          retention-days: ${{ steps.mode.outputs.mode == 'check' && 3 || 14 }}
+
+      - name: Update latest-master prerelease
+        if: steps.mode.outputs.mode == 'rolling'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.mode.outputs.version }}
+          SHORT: ${{ steps.mode.outputs.short }}
+          SIGN_NOTE: ${{ steps.mode.outputs.signing == 'temp' && '用临时密钥签名，不能覆盖安装，请先卸载旧版再安装。' || '用仓库签名密钥签名，可直接覆盖安装。' }}
+        run: |
+          subject=$(git log -1 --format=%s)
+          notes=$(printf '最新 master 自动构建，每次合并都会覆盖。\n\n- 版本：%s\n- 提交：%s %s\n- 构建：%s\n\n> %s' \
+            "$VERSION" "$SHORT" "$subject" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" "$SIGN_NOTE")
+          if gh release view "$ROLLING_TAG" >/dev/null 2>&1; then
+            # 把 tag 挪到这次提交，再替换文件
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$ROLLING_TAG" -f sha="$GITHUB_SHA" -F force=true >/dev/null
+            gh release upload "$ROLLING_TAG" dist/* --clobber
+            # 删掉旧的 mapping，只留这次的
+            gh release view "$ROLLING_TAG" --json assets -q '.assets[].name' \
+              | grep '^mapping-' | grep -v "${SHORT}" | while read -r old; do gh release delete-asset "$ROLLING_TAG" "$old" --yes; done
+            gh release edit "$ROLLING_TAG" --title "master 最新构建（$VERSION · $SHORT）" --notes "$notes" --prerelease --latest=false
+          else
+            gh release create "$ROLLING_TAG" dist/* --target "$GITHUB_SHA" \
+              --title "master 最新构建（$VERSION · $SHORT）" --notes "$notes" --prerelease --latest=false
+          fi
+
+      - name: Publish release
+        if: steps.mode.outputs.mode == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.mode.outputs.tag }}
+          SIGNING: ${{ steps.mode.outputs.signing }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            extra=()
+            if [ "$SIGNING" = "temp" ]; then
+              extra=(--notes "> 用临时密钥签名，不能覆盖安装，请先卸载旧版再安装。")
+            fi
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest "${extra[@]}"
+          fi
