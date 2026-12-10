@@ -1,10 +1,11 @@
 """把 Gradle 的编译错误和失败的单测转成 GitHub 注解，PR 页面上直接能看到出错的文件和行。"""
 import glob
+import os
 import re
 import sys
 import xml.etree.ElementTree as ET
 
-WORKSPACE_MARK = "/rikkahub/"
+WORKSPACE = os.environ.get("GITHUB_WORKSPACE", os.getcwd()).rstrip("/") + "/"
 KOTLIN_ERROR = re.compile(r"^e: (?:file://)?(?P<path>/\S+?\.kts?):(?P<line>\d+):(?P<col>\d+) (?P<msg>.*)$")
 
 
@@ -13,8 +14,7 @@ def escape(text: str) -> str:
 
 
 def relative(path: str) -> str:
-    index = path.rfind(WORKSPACE_MARK)
-    return path[index + len(WORKSPACE_MARK):] if index >= 0 else path
+    return path[len(WORKSPACE):] if path.startswith(WORKSPACE) else path
 
 
 def emit(path: str, line: str, message: str) -> None:

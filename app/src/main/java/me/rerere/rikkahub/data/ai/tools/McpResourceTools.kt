@@ -71,7 +71,8 @@ internal fun createMcpResourceTools(
                 val params = coerceArgumentsObject(input)
                 val requested = (params["server"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
                 val targets = if (requested != null) listOf(resolveServer(requested)) else serverIdsByName.toList()
-                val text = targets.joinToString("\n\n") { (name, id) ->
+                // map 是内联的，挂起调用要放在它里面，joinToString 的 lambda 不行
+                val text = targets.map { (name, id) ->
                     val listing = runCatching { listResources(id) }
                     listing.fold(
                         onSuccess = { formatResourceListing(name, it) },
@@ -80,7 +81,7 @@ internal fun createMcpResourceTools(
                             "Server \"$name\": failed to list resources: ${error.message}"
                         },
                     )
-                }
+                }.joinToString("\n\n")
                 listOf(UIMessagePart.Text(text))
             },
         ),
