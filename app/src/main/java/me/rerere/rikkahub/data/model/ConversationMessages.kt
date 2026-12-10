@@ -192,9 +192,43 @@ private fun failToolByError(tool: UIMessagePart.Tool, reason: String): UIMessage
         UIMessagePart.Text(
             buildJsonObject {
                 put("status", "failed")
-                put("error", "Tool execution did not complete because generation failed: $reason")
-            }.toString()
+                put("error", "$GENERATION_FAILED_TOOL_ERROR: $reason")
+            }.toString(),
+            metadata = buildJsonObject { put(GENERATION_FAILED_METADATA_KEY, true) },
         )
     ),
     finishedAt = tool.finishedAt ?: tool.startedAt?.let { Clock.System.now() },
 )
+
+private const val GENERATION_FAILED_TOOL_ERROR = "Tool execution did not complete because generation failed"
+
+/** 标记「这个工具没执行是因为生成失败」的 metadata 键，「继续」时据此去掉这些调用 */
+private const val GENERATION_FAILED_METADATA_KEY = "rikkahub_generation_failed"
+
+private fun UIMessagePart.Tool.failedByGeneration(): Boolean = output.any { part ->
+    part is UIMessagePart.Text && (
+        (part.metadata?.get(GENERATION_FAILED_METADATA_KEY) as? JsonPrimitive)?.booleanOrNull == true ||
+            // 旧版本写入的没有 metadata，按固定文案识别
+            GENERATION_FAILED_TOOL_ERROR in part.text
+        )
+}
+
+/** 这条助手消息末尾带着生成失败的错误反馈 */
+internal fun UIMessage.hasErrorFeedback(): Boolean =
+    role == MessageRole.ASSISTANT && parts.any { it.isErrorFeedback() }
+
+/**
+ * 自动重试用完、回复失败后「继续」：从最后一个成功执行的工具接着往下跑，不重新执行已经完成的步骤。
+ *
+ * 去掉错误反馈、失败那一步没执行的工具调用（参数可能只流式输出了一半，发回去会被服务端拒绝），
+ * 以及最后一个工具之后半截的正文和思考；之后插进来的通知保留。
+ * 消息里没有成功执行的工具时（第一步就失败了）没有可以接着的地方，返回 null，这时只能重新生成。
+ */
+internal fun UIMessage.resumedAfterError(): UIMessage? {
+    if (!hasErrorFeedback()) return null
+    val kept = parts.filterNot { it.isErrorFeedback() || (it is UIMessagePart.Tool && it.failedByGeneration()) }
+    val lastTool = kept.indexOfLast { it is UIMessagePart.Tool && it.isExecuted }
+    if (lastTool < 0) return null
+    val trailingNotices = kept.drop(lastTool + 1).filterIsInstance<UIMessagePart.Notice>()
+    return copy(parts = kept.take(lastTool + 1) + trailingNotices, finishedAt = null)
+}

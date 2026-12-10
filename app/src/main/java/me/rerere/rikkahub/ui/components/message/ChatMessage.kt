@@ -21,10 +21,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -84,6 +86,8 @@ import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.MessageNode
+import me.rerere.rikkahub.data.model.hasErrorFeedback
+import me.rerere.rikkahub.data.model.resumedAfterError
 import me.rerere.rikkahub.data.model.replaceRegexes
 import androidx.compose.foundation.border
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
@@ -133,6 +137,7 @@ fun ChatMessage(
     lastMessage: Boolean = false,
     onFork: () -> Unit,
     onRegenerate: () -> Unit,
+    onContinueAfterError: (() -> Unit)? = null,
     onEdit: () -> Unit,
     onShare: () -> Unit,
     onDelete: () -> Unit,
@@ -250,6 +255,15 @@ fun ChatMessage(
             }
         }
 
+        // 回复失败（自动重试也没救回来）时给出明确的下一步：从断点继续，或整条重新生成
+        if (lastMessage && !loading && message.hasErrorFeedback()) {
+            val canContinue = remember(message.parts) { message.resumedAfterError() != null }
+            ChatMessageErrorActions(
+                onContinue = onContinueAfterError?.takeIf { canContinue },
+                onRegenerate = onRegenerate,
+            )
+        }
+
         val showActions = if (lastMessage) {
             !loading && !isAnyRevealAnimating
         } else {
@@ -305,6 +319,31 @@ fun ChatMessage(
             ChatMessageNerdLine(message = message)
         }
 
+    }
+}
+
+/**
+ * 失败回复下面的操作：「继续」从最后一个执行完的工具接着跑，已经完成的步骤不重做；
+ * 第一步就失败、没有可以接着的地方时只显示「重新生成」。
+ */
+@Composable
+private fun ChatMessageErrorActions(
+    onContinue: (() -> Unit)?,
+    onRegenerate: () -> Unit,
+) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (onContinue != null) {
+            FilledTonalButton(onClick = onContinue) {
+                Text(stringResource(R.string.chat_message_continue_after_error))
+            }
+            OutlinedButton(onClick = onRegenerate) {
+                Text(stringResource(R.string.chat_message_regenerate))
+            }
+        } else {
+            FilledTonalButton(onClick = onRegenerate) {
+                Text(stringResource(R.string.chat_message_regenerate))
+            }
+        }
     }
 }
 

@@ -261,6 +261,59 @@ class ConversationMessagesTest {
         assertTrue(sent.none { message -> message.parts.any { it.isErrorFeedback() } })
     }
 
+    @Test
+    fun `continuing after an error resumes after the last executed tool`() {
+        val done = UIMessagePart.Tool(
+            toolCallId = "call-1",
+            toolName = "workspace_shell",
+            input = """{"command":"make"}""",
+            output = listOf(UIMessagePart.Text("ok")),
+        )
+        val halfStreamed = UIMessagePart.Tool(
+            toolCallId = "call-2",
+            toolName = "workspace_shell",
+            input = """{"command":"mak""",
+        )
+        val partialReply = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(UIMessagePart.Text("先编译"), done, UIMessagePart.Text("编译通过，接下来"), halfStreamed),
+        )
+        val replyNode = partialReply.toMessageNode()
+        val conversation = conversationOf(UIMessage.user("构建一下").toMessageNode(), replyNode)
+        val (_, failed) = conversation.appendAssistantErrorFeedback(
+            replyNodeId = replyNode.id,
+            targetMessageId = partialReply.id,
+            modelId = null,
+            errorFeedback = "抱歉，本次回复未能完成。",
+            toolFailureReason = "HTTP 503",
+        )
+
+        val resumed = checkNotNull(failed.resumedAfterError())
+
+        // 已执行的工具保留，没执行的半截调用、它前面半截的正文和错误反馈都去掉
+        assertEquals(listOf("call-1"), resumed.getTools().map { it.toolCallId })
+        assertEquals(UIMessagePart.Text("先编译"), resumed.parts.first())
+        assertTrue(resumed.parts.last() is UIMessagePart.Tool)
+        assertTrue(resumed.parts.none { it.isErrorFeedback() })
+        assertNull(resumed.finishedAt)
+    }
+
+    @Test
+    fun `failure in the first step cannot be continued`() {
+        val conversation = conversationOf(UIMessage.user("hi").toMessageNode())
+        val (_, failed) = conversation.appendAssistantErrorFeedback(
+            replyNodeId = Uuid.random(),
+            targetMessageId = null,
+            modelId = null,
+            errorFeedback = "失败了",
+            toolFailureReason = "x",
+        )
+
+        assertTrue(failed.hasErrorFeedback())
+        assertNull(failed.resumedAfterError())
+        assertNull(UIMessage.assistant("正常回复").resumedAfterError())
+    }
+
     private fun conversationOf(vararg nodes: MessageNode) =
         Conversation.ofId(Uuid.random()).copy(messageNodes = nodes.toList())
 

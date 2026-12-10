@@ -753,6 +753,8 @@
   <string name="tool_ui_shell_background_stopped">Stopped · %1$s</string>
   <string name="tool_ui_shell_background">Background · %1$s</string>
   <string name="chat_page_notice_retry">Retry</string>
+  <string name="chat_message_continue_after_error">Continue</string>
+  <string name="chat_message_regenerate">Regenerate</string>
   <string name="notification_background_shell_running">Background commands running: %1$d</string>
   <string name="background_shell_notice_exited">Background command exited with code %1$d: %2$s</string>
   <string name="background_shell_notice_stopped">Background command stopped by you: %1$s</string>
