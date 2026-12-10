@@ -17,7 +17,9 @@ import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.ClientCapabilities
 import io.modelcontextprotocol.kotlin.sdk.types.ElicitRequest
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
+import io.modelcontextprotocol.kotlin.sdk.types.ListToolsRequest
 import io.modelcontextprotocol.kotlin.sdk.types.Method
+import io.modelcontextprotocol.kotlin.sdk.types.PaginatedRequestParams
 import io.modelcontextprotocol.kotlin.sdk.types.SubscriptionFilter
 import io.modelcontextprotocol.kotlin.sdk.types.Tool
 import io.modelcontextprotocol.kotlin.sdk.types.ToolListChangedNotification
@@ -185,13 +187,28 @@ internal class McpSessionRegistry(
             ?: throw McpClientUnavailableException("MCP client $serverId is not connected")
         val config = session.connectedConfig ?: session.config
         Log.i(TAG, "Calling tool $toolName on $serverId (${config.commonOptions.name})")
+        val harness = settingsStore.settingsFlow.value.toolHarnessConfig
+        val timeouts = McpToolTimeouts.of(harness.mcpToolIdleTimeoutSeconds, harness.mcpToolMaxTimeoutSeconds)
         return try {
-            sdkClient.callTool(
-                request = CallToolRequest(
-                    params = CallToolRequestParams(name = toolName, arguments = args),
-                ),
-                options = RequestOptions(timeout = 120.seconds),
-            )
+            // 长任务靠 notifications/progress 续命：带上 progressToken，每收到一次进度就重新计空闲时间；
+            // 等用户填写 elicitation 时暂停计时。SDK 自身的超时只作为总上限
+            withIdleTimeout(
+                idleTimeout = timeouts.idle,
+                isPaused = { elicitationBroker.pending.value.any { it.serverId == serverId } },
+            ) { touch ->
+                sdkClient.callTool(
+                    request = CallToolRequest(
+                        params = CallToolRequestParams(name = toolName, arguments = args),
+                    ),
+                    options = RequestOptions(
+                        onProgress = { progress ->
+                            touch()
+                            Log.d(TAG, "Progress from $toolName: ${progress.progress}/${progress.total ?: "?"}")
+                        },
+                        timeout = timeouts.max,
+                    ),
+                )
+            }
         } catch (e: CancellationException) {
             if (!currentCoroutineContext().isActive) throw e
             throw IOException("MCP tool '$toolName' timed out or was cancelled: ${e.message ?: "timeout"}", e)
@@ -357,7 +374,10 @@ internal class McpSessionRegistry(
         sdkClient: Client,
         connectionConfig: McpServerConfig,
     ): McpServerConfig {
-        val serverTools = sdkClient.listTools().tools
+        val serverTools = collectAllPages { cursor ->
+            val page = sdkClient.listTools(ListToolsRequest(cursor?.let { PaginatedRequestParams(cursor = it) }))
+            page.tools to page.nextCursor
+        }
         Log.i(TAG, "Synced ${serverTools.size} tools from ${connectionConfig.id}")
         var updatedConfig = connectionConfig
         settingsStore.update { old ->

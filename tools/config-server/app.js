@@ -130,6 +130,8 @@
         codeMode: true,
         contextIndex: true,
         contextIndexThreshold: 16384,
+        mcpToolIdleTimeoutSeconds: 120,
+        mcpToolMaxTimeoutSeconds: 1800,
       },
     },
     users: [],
@@ -919,6 +921,8 @@
       codeMode: true,
       contextIndex: true,
       contextIndexThreshold: 16384,
+      mcpToolIdleTimeoutSeconds: 120,
+      mcpToolMaxTimeoutSeconds: 1800,
       ...(state.config.toolHarness ?? {}),
     };
     const harnessCard = `<div class="panel" style="margin-top:16px">
@@ -961,6 +965,13 @@
                    <input type="number" min="2048" max="262144" step="1024" data-path="toolHarness.contextIndexThreshold" value="${esc(th.contextIndexThreshold)}" />`
                 : ""
             }
+          </div>
+          <div class="field">
+            <div class="field-label"><span>MCP 工具调用空闲超时（秒）</span><span style="font-size:11.5px;color:var(--muted)">10-3600，默认 120</span></div>
+            <input type="number" min="10" max="3600" step="10" data-path="toolHarness.mcpToolIdleTimeoutSeconds" value="${esc(th.mcpToolIdleTimeoutSeconds)}" />
+            <p style="margin:6px 0 10px;font-size:12px;color:var(--muted)">连续这么久没有收到服务器的进度通知（<code>notifications/progress</code>）就取消调用；服务器每发一次进度就重新计时，用户填写 elicitation 表单时暂停计时。</p>
+            <div class="field-label"><span>单次调用总时长上限（秒）</span><span style="font-size:11.5px;color:var(--muted)">不小于空闲超时，最大 86400，默认 1800</span></div>
+            <input type="number" min="10" max="86400" step="60" data-path="toolHarness.mcpToolMaxTimeoutSeconds" value="${esc(th.mcpToolMaxTimeoutSeconds)}" />
           </div>
         </div>
       </div>
@@ -2444,6 +2455,8 @@
       codeMode: true,
       contextIndex: true,
       contextIndexThreshold: 16384,
+      mcpToolIdleTimeoutSeconds: 120,
+      mcpToolMaxTimeoutSeconds: 1800,
       ...(state.config.toolHarness ?? {}),
     };
     if (!Array.isArray(state.config.workspaces)) state.config.workspaces = [];

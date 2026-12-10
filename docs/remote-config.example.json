@@ -108,6 +108,8 @@
     "onDemandThreshold": 8,
     "codeMode": true,
     "contextIndex": true,
-    "contextIndexThreshold": 16384
+    "contextIndexThreshold": 16384,
+    "mcpToolIdleTimeoutSeconds": 120,
+    "mcpToolMaxTimeoutSeconds": 1800
   }
 }

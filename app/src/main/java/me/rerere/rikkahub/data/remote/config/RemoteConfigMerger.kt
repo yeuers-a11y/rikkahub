@@ -9,6 +9,7 @@ import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.data.ai.mcp.McpCommonOptions
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
+import me.rerere.rikkahub.data.ai.mcp.McpToolTimeouts
 import me.rerere.rikkahub.data.ai.tools.MAX_CONTEXT_INDEX_THRESHOLD
 import me.rerere.rikkahub.data.ai.tools.MIN_CONTEXT_INDEX_THRESHOLD
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANTS
@@ -67,7 +68,17 @@ object RemoteConfigMerger {
         contextIndexThreshold = remote.contextIndexThreshold
             .coerceIn(MIN_CONTEXT_INDEX_THRESHOLD.toLong(), MAX_CONTEXT_INDEX_THRESHOLD.toLong())
             .toInt(),
-    )
+    ).let { base ->
+        // 先夹到 Int 范围再交给 McpToolTimeouts 收拢，总上限不小于空闲超时
+        val timeouts = McpToolTimeouts.of(
+            idleSeconds = remote.mcpToolIdleTimeoutSeconds.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+            maxSeconds = remote.mcpToolMaxTimeoutSeconds.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
+        )
+        base.copy(
+            mcpToolIdleTimeoutSeconds = timeouts.idle.inWholeSeconds.toInt(),
+            mcpToolMaxTimeoutSeconds = timeouts.max.inWholeSeconds.toInt(),
+        )
+    }
 
     fun merge(
         settings: Settings,

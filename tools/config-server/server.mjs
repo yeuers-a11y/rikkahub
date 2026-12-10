@@ -86,12 +86,18 @@ const MAX_ON_DEMAND_THRESHOLD = 10000;
 /** 大工具输出进索引的字符数阈值范围，和客户端的钳制范围一致 */
 const MIN_CONTEXT_INDEX_THRESHOLD = 2048;
 const MAX_CONTEXT_INDEX_THRESHOLD = 262144;
+/** MCP 工具调用超时（秒）的范围，和客户端 McpToolTimeouts 的钳制范围一致 */
+const MIN_MCP_TOOL_IDLE_TIMEOUT = 10;
+const MAX_MCP_TOOL_IDLE_TIMEOUT = 3600;
+const MAX_MCP_TOOL_MAX_TIMEOUT = 86400;
 const DEFAULT_TOOL_HARNESS = {
   onDemandTools: true,
   onDemandThreshold: 8,
   codeMode: true,
   contextIndex: true,
   contextIndexThreshold: 16384,
+  mcpToolIdleTimeoutSeconds: 120,
+  mcpToolMaxTimeoutSeconds: 1800,
 };
 const PROVIDER_TYPES = ["openai", "google", "claude"];
 const MCP_TYPES = ["sse", "streamable_http"];
@@ -907,6 +913,14 @@ function sanitizeToolHarness(raw) {
       raw.contextIndexThreshold === undefined || raw.contextIndexThreshold === null
         ? DEFAULT_TOOL_HARNESS.contextIndexThreshold
         : raw.contextIndexThreshold,
+    mcpToolIdleTimeoutSeconds:
+      raw.mcpToolIdleTimeoutSeconds === undefined || raw.mcpToolIdleTimeoutSeconds === null
+        ? DEFAULT_TOOL_HARNESS.mcpToolIdleTimeoutSeconds
+        : raw.mcpToolIdleTimeoutSeconds,
+    mcpToolMaxTimeoutSeconds:
+      raw.mcpToolMaxTimeoutSeconds === undefined || raw.mcpToolMaxTimeoutSeconds === null
+        ? DEFAULT_TOOL_HARNESS.mcpToolMaxTimeoutSeconds
+        : raw.mcpToolMaxTimeoutSeconds,
   };
 }
 
@@ -1124,6 +1138,28 @@ function validate(config) {
         errors.push(
           `toolHarness.contextIndexThreshold 必须是 ${MIN_CONTEXT_INDEX_THRESHOLD}-${MAX_CONTEXT_INDEX_THRESHOLD} 的整数`,
         );
+      }
+      const idleTimeout = th.mcpToolIdleTimeoutSeconds;
+      if (
+        idleTimeout !== undefined &&
+        (!Number.isInteger(idleTimeout) ||
+          idleTimeout < MIN_MCP_TOOL_IDLE_TIMEOUT ||
+          idleTimeout > MAX_MCP_TOOL_IDLE_TIMEOUT)
+      ) {
+        errors.push(
+          `toolHarness.mcpToolIdleTimeoutSeconds 必须是 ${MIN_MCP_TOOL_IDLE_TIMEOUT}-${MAX_MCP_TOOL_IDLE_TIMEOUT} 的整数`,
+        );
+      }
+      const maxTimeout = th.mcpToolMaxTimeoutSeconds;
+      if (
+        maxTimeout !== undefined &&
+        (!Number.isInteger(maxTimeout) || maxTimeout < MIN_MCP_TOOL_IDLE_TIMEOUT || maxTimeout > MAX_MCP_TOOL_MAX_TIMEOUT)
+      ) {
+        errors.push(
+          `toolHarness.mcpToolMaxTimeoutSeconds 必须是 ${MIN_MCP_TOOL_IDLE_TIMEOUT}-${MAX_MCP_TOOL_MAX_TIMEOUT} 的整数`,
+        );
+      } else if (Number.isInteger(idleTimeout) && Number.isInteger(maxTimeout) && maxTimeout < idleTimeout) {
+        errors.push("toolHarness.mcpToolMaxTimeoutSeconds 不能小于 mcpToolIdleTimeoutSeconds");
       }
     }
   }

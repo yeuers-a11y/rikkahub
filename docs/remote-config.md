@@ -70,7 +70,7 @@ https://setup.xins.live/rikkahub.json
 | `workspaces` | 数组 | SSH 工作区（远程工作区） |
 | `skills` | 数组 | 下发的技能清单（内容包按 `downloadPath` 增量下载） |
 | `defaults` | 对象，可选 | 客户端的几个默认模型槽位（`chatModel` / `fastModel` / `translateModel` / `ocrModel`），不填就保留用户原来的选择 |
-| `toolHarness` | 对象，可选 | 工具调度策略：`onDemandTools`（按需加载工具）、`onDemandThreshold`（工具数超过多少才按需加载，默认 8）、`codeMode`（工作区代码模式）、`contextIndex` / `contextIndexThreshold`（大工具输出进索引）。老后台不返回时客户端保留现有配置 |
+| `toolHarness` | 对象，可选 | 工具调度策略：`onDemandTools`（按需加载工具）、`onDemandThreshold`（工具数超过多少才按需加载，默认 8）、`codeMode`（工作区代码模式）、`contextIndex` / `contextIndexThreshold`（大工具输出进索引）、`mcpToolIdleTimeoutSeconds` / `mcpToolMaxTimeoutSeconds`（MCP 工具调用超时）。老后台不返回时客户端保留现有配置 |
 | `codeExpiresAt` | 字符串，可选 | 这个识别码的到期时间（ISO-8601）。只在按用户下发的响应里出现，老后台不返回 |
 
 完整的示例见 [`remote-config.example.json`](remote-config.example.json)。
@@ -305,6 +305,8 @@ https://setup.xins.live/rikkahub.json
 | `codeMode` | `true` | 工作区代码模式：让模型写脚本通过桥接执行，而不是逐个调工具 |
 | `contextIndex` | `true` | 大工具输出进索引：超过阈值的工具输出完整写入本会话的全文索引，上下文里只放大纲和与提问最相关的几段，模型用 `context_search` / `context_read` 取回其余部分。完整副本同时保存在会话绑定的工作区里，脚本可以直接读 |
 | `contextIndexThreshold` | `16384` | 工具输出超过多少字符才进索引，范围 2048-262144。`code_execute` 的输出至少要超过 32768 字符才进索引 |
+| `mcpToolIdleTimeoutSeconds` | `120` | MCP 工具调用连续多少秒没有进度通知就取消，范围 10-3600。服务器每发一次 `notifications/progress` 重新计时，用户填写 elicitation 表单期间不计时 |
+| `mcpToolMaxTimeoutSeconds` | `1800` | 单次 MCP 工具调用的总时长上限，持续发进度也不能超过；不小于空闲超时，最大 86400 |
 
 ## 用户专属配置
 
