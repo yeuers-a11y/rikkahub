@@ -65,11 +65,18 @@ jobs:
       - name: Compile and unit test
         run: |
           chmod +x gradlew
-          ./gradlew --stacktrace \
+          set +e
+          ./gradlew --continue \
             :app:compileGithubDebugKotlin \
             :app:compileGithubDebugAndroidTestKotlin \
             :app:testGithubDebugUnitTest \
-            testDebugUnitTest
+            testDebugUnitTest 2>&1 | tee build.log
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "$status" -ne 0 ]; then
+            python3 .github/scripts/report_failures.py build.log
+          fi
+          exit "$status"
 
       - name: Upload test reports
         if: failure()
