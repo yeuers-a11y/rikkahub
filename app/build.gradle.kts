@@ -1,4 +1,5 @@
 import com.android.build.api.dsl.Packaging
+import com.google.firebase.crashlytics.buildtools.gradle.CrashlyticsExtension
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 import java.io.FileInputStream
@@ -66,6 +67,11 @@ android {
             signingConfig = signingConfigs.getByName("release")
             optimization {
                 enable = true
+            }
+            // CI 没配真实 google-services.json 时用占位配置打包，传 -PskipCrashlyticsUpload 关掉 mapping 上传，
+            // 否则上传到不存在的 Firebase 项目会让构建失败
+            configure<CrashlyticsExtension> {
+                mappingFileUploadEnabled = !providers.gradleProperty("skipCrashlyticsUpload").isPresent
             }
             buildConfigField("String", "VERSION_NAME", "\"${android.defaultConfig.versionName}\"")
             buildConfigField("String", "VERSION_CODE", "\"${android.defaultConfig.versionCode}\"")

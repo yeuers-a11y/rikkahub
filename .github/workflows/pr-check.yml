@@ -33,33 +33,7 @@ jobs:
 
       # google-services 插件要求有这份文件；检查只编译不运行，放一份包名对得上的占位配置即可
       - name: Placeholder google-services.json
-        run: |
-          cat > app/google-services.json <<'EOF'
-          {
-            "project_info": {
-              "project_number": "000000000000",
-              "project_id": "pr-check-placeholder",
-              "storage_bucket": "pr-check-placeholder.appspot.com"
-            },
-            "client": [
-              {
-                "client_info": {
-                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000",
-                  "android_client_info": { "package_name": "me.rerere.rikkahub" }
-                },
-                "api_key": [{ "current_key": "placeholder" }]
-              },
-              {
-                "client_info": {
-                  "mobilesdk_app_id": "1:000000000000:android:0000000000000001",
-                  "android_client_info": { "package_name": "me.rerere.rikkahub.debug" }
-                },
-                "api_key": [{ "current_key": "placeholder" }]
-              }
-            ],
-            "configuration_version": "1"
-          }
-          EOF
+        run: cp .github/ci/google-services.placeholder.json app/google-services.json
 
       # 编译主代码和两类测试代码（插桩测试需要真机，这里只保证它能编译），再跑所有模块的 JVM 单测
       - name: Compile and unit test
