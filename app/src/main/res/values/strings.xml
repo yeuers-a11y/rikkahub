@@ -554,6 +554,8 @@
   <string name="chat_page_delete_folder_generating">Some conversations in this folder are still generating. Please stop them before deleting.</string>
   <string name="backup_page_import_overwrite_confirm">Importing a backup will overwrite app data. Continue?</string>
   <string name="chat_generation_network_retrying">%1$s. Retrying (%2$d/%3$d)…</string>
+  <string name="chat_generation_network_retrying_after">%1$s. Retrying in %4$d s (%2$d/%3$d)…</string>
+  <string name="chat_generation_retry_after_hint"> (the server asked to retry after %1$d s)</string>
   <string name="chat_generation_network_unknown_host">Unable to resolve server address</string>
   <string name="chat_generation_network_timeout">Connection timed out</string>
   <string name="chat_generation_stream_first_chunk_timeout">Timed out waiting for model response</string>

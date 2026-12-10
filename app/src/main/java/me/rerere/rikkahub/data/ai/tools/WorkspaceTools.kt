@@ -117,25 +117,20 @@ private fun createReadFileTool(
     needsApproval = { needsApproval("workspace_read_file") },
     execute = {
         val path = it.jsonObject.absolutePath("path")
-        withRetry(
-            policy = RetryPolicy.TOOL,
-            onRetry = { attempt ->
-                Log.w(TAG, "workspace_read_file($path) failed, retrying (${attempt.retry}/${attempt.maxRetries})", attempt.cause)
-            },
-        ) {
-            if (path.isImagePath()) {
-                workspaceRepository.readImageInRootfs(workspaceId, path)
-            } else {
-                val text = workspaceRepository.readTextInRootfs(workspaceId, path)
-                listOf(
-                    UIMessagePart.Text(
-                        buildJsonObject {
-                            put("path", path)
-                            put("text", text)
-                        }.toString()
-                    )
+        // 不在这里再套重试：SSH 工作区的连接池断线会重连重试，建连本身也有退避重试，
+        // 外面再叠一层最坏要建十几次连接；本地工作区读文件失败重试也没有意义
+        if (path.isImagePath()) {
+            workspaceRepository.readImageInRootfs(workspaceId, path)
+        } else {
+            val text = workspaceRepository.readTextInRootfs(workspaceId, path)
+            listOf(
+                UIMessagePart.Text(
+                    buildJsonObject {
+                        put("path", path)
+                        put("text", text)
+                    }.toString()
                 )
-            }
+            )
         }
     },
 )

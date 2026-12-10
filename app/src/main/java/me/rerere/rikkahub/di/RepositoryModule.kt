@@ -1,9 +1,11 @@
 package me.rerere.rikkahub.di
 
 import android.content.Context
+import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.files.ChatDraftStore
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.remote.config.RemoteConfigSync
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FavoriteRepository
 import me.rerere.rikkahub.data.repository.FilesRepository
@@ -13,7 +15,7 @@ import me.rerere.rikkahub.data.repository.TranslationHistoryRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.data.skills.SkillManager
 import me.rerere.rikkahub.data.sync.importer.DeepSeekMigrator
-import me.rerere.rikkahub.service.SshNetworkChangeWatcher
+import me.rerere.rikkahub.service.NetworkChangeWatcher
 import me.rerere.workspace.ProotShellRunner
 import me.rerere.workspace.RootfsInstaller
 import me.rerere.workspace.WorkspaceBindMount
@@ -87,10 +89,14 @@ val repositoryModule = module {
     } onClose { it?.close() }
 
     single {
-        SshNetworkChangeWatcher(
+        val koinScope = this
+        NetworkChangeWatcher(
             context = get(),
             sshPool = get(),
             codeModeSessionManager = get(),
+            // 启动时就注册网络回调，MCP 和远程配置等真正需要时再取，不提前构造
+            mcpManager = lazy { koinScope.get<McpManager>() },
+            remoteConfigSync = lazy { koinScope.get<RemoteConfigSync>() },
             scope = get(),
         )
     }

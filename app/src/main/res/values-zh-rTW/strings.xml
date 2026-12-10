@@ -546,6 +546,8 @@
   <string name="search_picker_select_provider">選擇搜尋提供者</string>
   <string name="backup_page_import_overwrite_confirm">匯入備份將覆寫應用程式資料。是否繼續？</string>
   <string name="chat_generation_network_retrying">%1$s，正在重試（%2$d/%3$d）…</string>
+  <string name="chat_generation_network_retrying_after">%1$s，%4$d 秒後重試（%2$d/%3$d）…</string>
+  <string name="chat_generation_retry_after_hint">（伺服器要求 %1$d 秒後再試）</string>
   <string name="chat_generation_network_unknown_host">無法解析伺服器位址</string>
   <string name="chat_generation_network_timeout">連線逾時</string>
   <string name="chat_generation_network_unreachable">無法連線到伺服器</string>

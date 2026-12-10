@@ -47,6 +47,7 @@ import me.rerere.hugeicons.stroke.Alert01
 import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.Icon1stBracket
 import me.rerere.hugeicons.stroke.McpServer
+import me.rerere.hugeicons.stroke.Refresh01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
@@ -295,7 +296,15 @@ fun McpPicker(
                         is McpStatus.Reconnecting,
                         McpStatus.Authorizing -> CircularProgressIndicator(modifier = Modifier.size(24.dp))
 
-                        is McpStatus.Error,
+                        // 连接失败时点这里立即重连，重连次数从头算
+                        is McpStatus.Error -> IconButton(onClick = { mcpManager.reconnect(server) }) {
+                            Icon(
+                                imageVector = HugeIcons.Refresh01,
+                                contentDescription = "Reconnect",
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                        }
+
                         McpStatus.NeedsAuthorization -> Icon(
                             imageVector = HugeIcons.Alert01,
                             contentDescription = null,

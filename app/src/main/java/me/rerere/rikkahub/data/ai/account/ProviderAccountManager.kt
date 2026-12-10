@@ -22,12 +22,14 @@ import me.rerere.ai.provider.ProviderSetting
 import me.rerere.common.http.await
 import me.rerere.oauth.CustomTabsOAuthAuthorizationLauncher
 import me.rerere.oauth.OAuthHttpClient
+import me.rerere.oauth.OAuthHttpStatusException
 import me.rerere.oauth.OAuthLoopbackCallbackServer
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.utils.JsonInstant
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Duration.Companion.minutes
 import kotlin.uuid.Uuid
@@ -153,6 +155,11 @@ class ProviderAccountManager(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                if (e.isTransientRefreshFailure()) {
+                    // 连不上、超时、授权服务器 5xx：刷新请求没被受理，refresh token 还能用，
+                    // 保持 IOException 交给请求的自动重试，不要让用户误以为得重新登录
+                    throw IOException("${latest.name}: network error while refreshing sign-in: ${e.message}", e)
+                }
                 throw IllegalStateException(
                     "${latest.name}: failed to refresh sign-in, please sign in again",
                     e
@@ -297,3 +304,10 @@ fun ProviderSetting.preserveCredential(latest: ProviderSetting): ProviderSetting
     } else {
         this
     }
+
+/** 刷新令牌失败是不是暂时的：网络故障，或授权服务器 429/5xx。4xx（如 invalid_grant）说明令牌已失效 */
+internal fun Throwable.isTransientRefreshFailure(): Boolean = when (this) {
+    is OAuthHttpStatusException -> statusCode == 429 || statusCode >= 500
+    is IOException -> true
+    else -> false
+}
