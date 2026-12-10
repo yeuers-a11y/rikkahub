@@ -4,6 +4,8 @@ import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.ToolExecutionException
 import me.rerere.ai.core.toErrorMessageParts
@@ -83,6 +85,8 @@ class ChatToolFactory(
             emptyList()
         }
 
+        val resourceServers = mcpManager.getResourceServers(assistant)
+        val skillSources = mcpSkillSources(mcpManager.getSkillServers(assistant))
         val baseTools = buildList {
             if (assistant.enableMemory) {
                 addAll(buildMemoryTools(memoryRepository, assistant.memoryId))
@@ -97,9 +101,40 @@ class ChatToolFactory(
             addAll(workspaceTools)
             addAll(
                 createMcpResourceTools(
-                    servers = mcpManager.getResourceServers(assistant),
+                    servers = resourceServers,
                     listResources = mcpManager::listResources,
                     readResource = mcpManager::readResource,
+                    saveTarget = readyWorkspace?.takeIf { workspaceTools.isNotEmpty() }?.let { workspace ->
+                        val approvalOverrides = workspace.entity.toolApprovalOverrides()
+                        McpResourceSaveTarget(
+                            workspaceDir = workspace.layout.workspaceDir,
+                            needsApproval = { args ->
+                                resolveWorkspaceToolApproval("workspace_write_file", approvalOverrides) ||
+                                    args.pathOutsideWritableRoots(workspace.layout, "path")
+                            },
+                            save = { serverId, uri, path ->
+                                val target = buildJsonObject { put("save_to", path) }.absolutePath("save_to")
+                                val text = mcpManager.readResourceForSaving(serverId, uri)
+                                workspaceRepository.writeAbsoluteText(
+                                    id = workspace.entity.id,
+                                    path = target,
+                                    text = text,
+                                    overwrite = true,
+                                )
+                                buildJsonObject {
+                                    put("uri", uri)
+                                    put("savedTo", target)
+                                    put("bytes", text.toByteArray(Charsets.UTF_8).size)
+                                }.toString()
+                            },
+                        )
+                    },
+                )
+            )
+            addAll(
+                createMcpSkillTools(
+                    sources = skillSources,
+                    readSkillFile = mcpManager::readSkillFile,
                 )
             )
             if (settings.toolHarnessConfig.contextIndex) {
@@ -175,6 +210,11 @@ class ChatToolFactory(
             harness = harness,
             deferMcpOverride = deferMcp,
             promptLocalDependencies = promptLocalDependencies,
+            catalogExtras = McpCatalogExtras(
+                resourceServers = uniqueServerNames(resourceServers).toList(),
+                listResources = mcpManager::cachedResourceListing,
+                skillSources = skillSources,
+            ),
             callMcpTool = { serverId, toolName, args -> mcpManager.callTool(serverId, toolName, args) },
             onUpdateToolMetadata = { serverId, toolName, metadata ->
                 mcpManager.updateToolMetadata(serverId, toolName, metadata)
@@ -481,6 +521,7 @@ internal fun assembleChatTools(
     )? = null,
     deferMcpOverride: Boolean? = null,
     promptLocalDependencies: Map<String, List<String>>? = null,
+    catalogExtras: McpCatalogExtras? = null,
 ): List<Tool> {
     val shouldDeferMcp = deferMcpOverride ?: shouldUseOnDemandMcp(
         enabled = harness.onDemandTools,
@@ -557,6 +598,7 @@ internal fun assembleChatTools(
                     codeModeEnabled = shouldEnableCodeMode,
                     synonymMap = harness.synonymMap,
                     sharedState = sharedCatalogState,
+                    catalogExtras = catalogExtras,
                     onUpdateToolMetadata = onUpdateToolMetadata,
                 )
             )

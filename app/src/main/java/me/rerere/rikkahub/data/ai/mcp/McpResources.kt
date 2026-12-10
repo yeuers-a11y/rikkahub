@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai.mcp
 
+import io.modelcontextprotocol.kotlin.sdk.types.BlobResourceContents
 import io.modelcontextprotocol.kotlin.sdk.types.EmbeddedResource
 import io.modelcontextprotocol.kotlin.sdk.types.GetPromptResult
 import io.modelcontextprotocol.kotlin.sdk.types.PaginatedRequestParams
@@ -9,6 +10,13 @@ import io.modelcontextprotocol.kotlin.sdk.types.ResourceLink
 import io.modelcontextprotocol.kotlin.sdk.types.ResourceTemplate
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import io.modelcontextprotocol.kotlin.sdk.types.TextResourceContents
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.nio.ByteBuffer
+import java.nio.charset.CharacterCodingException
+import java.nio.charset.CodingErrorAction
+import kotlin.io.encoding.Base64
 import kotlin.uuid.Uuid
 
 /** 一台服务器的资源列表（resources/list + resources/templates/list） */
@@ -108,3 +116,41 @@ internal fun formatResourceListing(serverName: String, listing: McpResourceListi
 }.trimEnd()
 
 private const val RESOURCE_DESCRIPTION_MAX_CHARS = 200
+
+/**
+ * 资源内容转成写进工作区的文本（参考 mcpfs 的做法）：单段文本原样；二进制按字节解码，
+ * 必须是 UTF-8 文本；多段内容拼成 JSON 数组，每段保留 uri、mimeType 和内容。
+ */
+internal fun resourceContentsToSavedText(uri: String, contents: List<ResourceContents>): String {
+    require(contents.isNotEmpty()) { "Resource $uri is empty." }
+    fun ResourceContents.asText(): String = when (this) {
+        is TextResourceContents -> text
+        is BlobResourceContents -> decodeUtf8OrNull(Base64.decode(blob))
+            ?: throw IllegalArgumentException(
+                "Resource ${this.uri} is binary (${mimeType ?: "unknown type"}), only text can be saved to the workspace."
+            )
+
+        else -> throw IllegalArgumentException("Unsupported resource content for ${this.uri}")
+    }
+    contents.singleOrNull()?.let { return it.asText() }
+    return buildJsonArray {
+        contents.forEach { content ->
+            add(buildJsonObject {
+                put("uri", content.uri)
+                content.mimeType?.let { put("mimeType", it) }
+                put("text", content.asText())
+            })
+        }
+    }.toString()
+}
+
+/** 严格按 UTF-8 解码，不是合法 UTF-8 时返回 null */
+internal fun decodeUtf8OrNull(bytes: ByteArray): String? = try {
+    Charsets.UTF_8.newDecoder()
+        .onMalformedInput(CodingErrorAction.REPORT)
+        .onUnmappableCharacter(CodingErrorAction.REPORT)
+        .decode(ByteBuffer.wrap(bytes))
+        .toString()
+} catch (_: CharacterCodingException) {
+    null
+}

@@ -288,6 +288,7 @@ object RemoteConfigMerger {
             // 服务器能力和提示词来自连接时的同步，和工具定义一样保留
             supportsResources = existing?.commonOptions?.supportsResources ?: false,
             prompts = existing?.commonOptions?.prompts.orEmpty(),
+            skills = existing?.commonOptions?.skills.orEmpty(),
         )
         return when (type) {
             RemoteMcpType.SSE -> McpServerConfig.SseTransportServer(

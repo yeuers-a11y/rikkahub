@@ -101,6 +101,7 @@ object ToolUIRegistry {
         GetTimeInfoToolUI,
         ChartDisplayToolUI,
         UseSkillToolUI,
+        UseMcpSkillToolUI,
         RecentChatsToolUI,
         ConversationSearchToolUI,
         EditFileToolUI,

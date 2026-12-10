@@ -303,6 +303,24 @@ object UseSkillToolUI : ToolUIRenderer {
 }
 
 /**
+ * MCP 服务器提供的技能: 标题显示服务器、技能名与路径
+ */
+object UseMcpSkillToolUI : ToolUIRenderer {
+    override val toolName: String = me.rerere.rikkahub.data.ai.tools.USE_MCP_SKILL_TOOL_NAME
+
+    override fun icon(context: ToolUIContext): ImageVector = HugeIcons.MagicWand01
+
+    @Composable
+    override fun title(context: ToolUIContext): String {
+        val server = context.arguments.getStringContent("server")
+        val skill = context.arguments.getStringContent("skill") ?: ""
+        val path = context.arguments.getStringContent("path")
+        val label = listOfNotNull(server, skill, path).joinToString(" / ")
+        return "Skill: $label"
+    }
+}
+
+/**
  * 最近聊天: 标题固定, 摘要列出最近对话的标题
  */
 object RecentChatsToolUI : ToolUIRenderer {
