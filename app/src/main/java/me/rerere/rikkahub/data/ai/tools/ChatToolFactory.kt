@@ -272,12 +272,12 @@ class ChatToolFactory(
             )
             // 块都在内存里，直接打分挑选，不经过 FTS5：结果不受分词器影响，也少一次查询
             val hint = buildHintTerms(indexing.userText, input, indexing.synonyms)
-            val (relevant, mode) = selectRelevantChunks(chunks, hint)
+            val (relevant, relevantMode) = selectRelevantChunks(chunks, hint)
             val workspaceHint = saveFullOutput(fullText, mode)?.hintLines.orEmpty()
             Log.i(
                 TAG,
                 "indexOutput: $toolName $totalChars chars -> ${chunks.size} chunks as $sourceId, " +
-                    "userTerms=${hint.fromUser.size} argTerms=${hint.fromArguments.size} mode=$mode " +
+                    "userTerms=${hint.fromUser.size} argTerms=${hint.fromArguments.size} mode=$relevantMode " +
                     "picked=${relevant.map { it.index }}"
             )
             listOf(
@@ -288,7 +288,7 @@ class ChatToolFactory(
                         indexedChars = indexedText.length,
                         chunks = chunks,
                         relevant = relevant,
-                        mode = mode,
+                        mode = relevantMode,
                         jsonShape = jsonShapeOf(indexedText),
                         workspaceHint = workspaceHint,
                     )
