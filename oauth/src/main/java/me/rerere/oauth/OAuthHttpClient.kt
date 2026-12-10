@@ -30,6 +30,15 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /** OAuth 2.x 的通用 HTTP、PKCE、授权码和刷新令牌客户端。 */
+/**
+ * 授权服务器返回了非 2xx 响应。和连不上、超时这类网络故障区分开：
+ * 前者（如刷新令牌被拒）要重新登录，后者稍后重试即可。仍然继承 [IOException]，兼容原有的捕获逻辑。
+ */
+class OAuthHttpStatusException(
+    val statusCode: Int,
+    message: String,
+) : IOException(message)
+
 class OAuthHttpClient(
     private val httpClient: OkHttpClient,
 ) {
@@ -300,7 +309,10 @@ class OAuthHttpClient(
         executeRaw(request).use { response ->
             val body = response.body.string()
             if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code} for ${request.url}: ${body.take(300)}")
+                throw OAuthHttpStatusException(
+                    statusCode = response.code,
+                    message = "HTTP ${response.code} for ${request.url}: ${body.take(300)}",
+                )
             }
             return body
         }

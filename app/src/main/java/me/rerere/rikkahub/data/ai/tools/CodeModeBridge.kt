@@ -34,6 +34,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.ToolExecutionException
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.mcp.McpToolAnnotations
 import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.workspace.WorkspaceProcess
 import java.io.BufferedReader
@@ -1048,7 +1049,10 @@ internal object CodeModeBridge {
         var attempt = 0
         while (true) {
             val remaining = deadline.remainingMillis()
-            val baseTimeout = (requestedTimeoutMs ?: DEFAULT_SINGLE_CALL_TIMEOUT_MS)
+            // MCP 工具自带空闲超时（收到 progress 会续期）和总上限，这里再套 30 秒默认超时会把长任务提前掐断；
+            // 脚本没指定超时时只受整段代码的截止时间约束
+            val defaultTimeout = if (tool.name.startsWith("mcp__")) Long.MAX_VALUE else DEFAULT_SINGLE_CALL_TIMEOUT_MS
+            val baseTimeout = (requestedTimeoutMs ?: defaultTimeout)
                 .coerceAtLeast(MIN_SINGLE_CALL_TIMEOUT_MS)
             val effectiveTimeout = if (remaining > 0L) {
                 minOf(baseTimeout, remaining).coerceAtLeast(1L)
@@ -1211,6 +1215,12 @@ internal object CodeModeBridge {
     ): Boolean {
         if (requiresApproval) return false
         val indexed = catalogState?.indexedCatalog?.indexedByName?.get(tool.name)
+        // MCP 工具是外部服务，自动重试只信服务端显式声明的只读/幂等注解；
+        // 按工具名猜出来的「只读」用来排序和提示可以，用来决定重发请求风险太大（get_and_delete、run_query 这类）
+        if (tool.name.startsWith("mcp__")) {
+            if (indexed?.requiresApproval == true) return false
+            return isMcpToolSafeToRetry(indexed?.entry?.annotations)
+        }
         if (indexed != null) {
             return indexed.accessKind == ToolAccessKind.READ_ONLY && !indexed.requiresApproval
         }
@@ -1402,4 +1412,10 @@ internal object CodeModeBridge {
         check(RPC_FRAME_PREFIX_PLACEHOLDER in text) { "Bootstrap script $path is missing $RPC_FRAME_PREFIX_PLACEHOLDER" }
         return text.replace(RPC_FRAME_PREFIX_PLACEHOLDER, RPC_FRAME_PREFIX)
     }
+}
+
+/** MCP 工具声明了只读或幂等、且没声明为破坏性时，代码模式里遇到超时/网络错误才允许自动重试 */
+internal fun isMcpToolSafeToRetry(annotations: McpToolAnnotations?): Boolean {
+    if (annotations == null || annotations.destructiveHint == true) return false
+    return annotations.readOnlyHint == true || annotations.idempotentHint == true
 }

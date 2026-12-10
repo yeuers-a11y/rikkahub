@@ -20,6 +20,7 @@ import me.rerere.ai.core.Tool
 import me.rerere.ai.core.ToolExecutionException
 import me.rerere.ai.core.toErrorMessageParts
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.mcp.McpToolAnnotations
 import me.rerere.rikkahub.data.ai.mcp.McpClientUnavailableException
 import me.rerere.rikkahub.data.ai.mcp.buildMcpToolErrorException
 import me.rerere.rikkahub.data.ai.mcp.classifyMcpCallFailure
@@ -1223,7 +1224,7 @@ class CodeModeBridgeTest {
     }
 
     @Test
-    fun `read-only tool retries on timeout while mutating tool never retries`() = runBlocking {
+    fun `mcp tool declared read-only retries on timeout while others never retry`() = runBlocking {
         assumeTrue("python3 not installed", hasCommand("python3"))
         val readAttempts = AtomicInteger(0)
         val writeAttempts = AtomicInteger(0)
@@ -1246,6 +1247,40 @@ class CodeModeBridgeTest {
             },
         )
 
+        val guessAttempts = AtomicInteger(0)
+        // 名字像只读但服务端没有声明注解：不能据此重发请求
+        val unannotatedRead = Tool(
+            name = "mcp__Finance__get_and_archive",
+            description = "Read and archive",
+            execute = {
+                guessAttempts.incrementAndGet()
+                throw ToolExecutionException("upstream timeout", code = "timeout")
+            },
+        )
+        val catalogState = createSharedToolCatalogState(
+            listOf(
+                CatalogToolEntry(
+                    tool = flakyRead,
+                    server = "Finance",
+                    shortName = "get_balance",
+                    deferred = false,
+                    annotations = McpToolAnnotations(readOnlyHint = true),
+                ),
+                CatalogToolEntry(
+                    tool = flakyWrite,
+                    server = "Finance",
+                    shortName = "create_voucher",
+                    deferred = false,
+                ),
+                CatalogToolEntry(
+                    tool = unannotatedRead,
+                    server = "Finance",
+                    shortName = "get_and_archive",
+                    deferred = false,
+                ),
+            )
+        )
+
         val execResult = CodeModeBridge.execute(
             code = """
                 read_res = mcp.Finance.get_balance(_retries=2)
@@ -1254,21 +1289,42 @@ class CodeModeBridgeTest {
                     mcp.Finance.create_voucher(_retries=2)
                 except ToolError as e:
                     write_err = e.code
-                {"attempt": read_res["attempt"], "writeErr": write_err}
+                guess_err = None
+                try:
+                    mcp.Finance.get_and_archive(_retries=2)
+                except ToolError as e:
+                    guess_err = e.code
+                {"attempt": read_res["attempt"], "writeErr": write_err, "guessErr": guess_err}
             """.trimIndent(),
             language = CodeModeLanguage.PYTHON,
             cwd = "",
             timeoutMillis = 15_000L,
-            allowedTools = mapOf(flakyRead.name to flakyRead, flakyWrite.name to flakyWrite),
+            allowedTools = mapOf(
+                flakyRead.name to flakyRead,
+                flakyWrite.name to flakyWrite,
+                unannotatedRead.name to unannotatedRead,
+            ),
+            catalogState = catalogState,
             startProcess = ::startHostProcess,
         )
 
         assertTrue("Expected ok=true, error=${execResult.error}", execResult.ok)
         assertEquals(2, readAttempts.get())
         assertEquals(1, writeAttempts.get())
+        assertEquals(1, guessAttempts.get())
         val obj = execResult.result.jsonObject
         assertEquals(2, obj["attempt"]!!.jsonPrimitive.int)
         assertEquals("timeout", obj["writeErr"]!!.jsonPrimitive.content)
+        assertEquals("timeout", obj["guessErr"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `mcp retry needs an explicit read-only or idempotent annotation`() {
+        assertFalse(isMcpToolSafeToRetry(null))
+        assertFalse(isMcpToolSafeToRetry(McpToolAnnotations()))
+        assertTrue(isMcpToolSafeToRetry(McpToolAnnotations(readOnlyHint = true)))
+        assertTrue(isMcpToolSafeToRetry(McpToolAnnotations(idempotentHint = true)))
+        assertFalse(isMcpToolSafeToRetry(McpToolAnnotations(idempotentHint = true, destructiveHint = true)))
     }
 
     @Test

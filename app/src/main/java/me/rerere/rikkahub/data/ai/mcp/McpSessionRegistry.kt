@@ -58,7 +58,9 @@ import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.random.Random
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
 
@@ -66,6 +68,10 @@ private const val TAG = "McpSessionRegistry"
 private const val MAX_RECONNECT_ATTEMPTS = 5
 private const val BASE_RECONNECT_DELAY_MS = 1000L
 private const val MAX_RECONNECT_DELAY_MS = 30000L
+// 重连间隔随机缩短的最大比例，网络恢复时多个服务器不会在同一时刻一起重连
+private const val RECONNECT_JITTER = 0.25
+// 网络恢复、回到前台这类时机可能接连触发，间隔太近的只处理一次
+private const val RECOVERY_THROTTLE_MS = 10_000L
 private val MCP_CONNECT_TIMEOUT = 45.seconds
 private val MCP_TOKEN_REFRESH_TIMEOUT = 30.seconds
 
@@ -139,6 +145,7 @@ internal class McpSessionRegistry(
     private val elicitationBroker: McpElicitationBroker,
 ) {
     private val sessions = ConcurrentHashMap<Uuid, McpSession>()
+    private val lastRecoveryAt = AtomicLong(0L)
 
     fun getClient(configId: Uuid): Client? = sessions[configId]?.client
 
@@ -253,12 +260,53 @@ internal class McpSessionRegistry(
 
         val session = sessions.computeIfAbsent(desiredConfig.id) { McpSession(desiredConfig) }
         session.config = desiredConfig
-        connectSession(
+        val result = connectSession(
             session = session,
             requestedConfig = desiredConfig,
             cancelPendingReconnect = true,
             forceReconnect = false,
         )
+        // 首次连接（或按需重连）失败也按退避重试几次：离线启动、服务器临时不可用时不至于一直停在错误状态
+        if (result == ConnectResult.Failed) {
+            requestReconnect(desiredConfig.id, sourceClient = null, retryAfterFailure = true)
+        }
+    }
+
+    /**
+     * 把没连上的服务器重新连一遍，重连次数从头算。网络恢复或切换、应用回到前台、用户手动点重连时调用。
+     * 已连接、正在连接、等待授权的服务器不受影响。
+     *
+     * @param force 用户手动触发时为 true，不受节流限制
+     */
+    fun retryDisconnected(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (force) {
+            lastRecoveryAt.set(now)
+        } else {
+            val last = lastRecoveryAt.get()
+            if (now - last < RECOVERY_THROTTLE_MS || !lastRecoveryAt.compareAndSet(last, now)) return
+        }
+        sessions.values.forEach { session ->
+            val status = statusStore.status.value[session.config.id] ?: McpStatus.Idle
+            if (status.needsRecovery()) {
+                Log.i(TAG, "Recovering MCP server ${session.config.id} (was $status)")
+                appScope.launch { addClient(session.config) }
+            }
+        }
+    }
+
+    /** 用户手动重连单个服务器 */
+    fun reconnect(configId: Uuid) {
+        val session = sessions[configId] ?: return
+        appScope.launch { addClient(session.config) }
+    }
+
+    private fun McpStatus.needsRecovery(): Boolean = when (this) {
+        is McpStatus.Error, is McpStatus.Reconnecting -> true
+        // Idle 是会话刚建好、首次连接还没开始，交给那次连接
+        McpStatus.Idle, McpStatus.Connected, McpStatus.Connecting,
+        McpStatus.Authorizing, McpStatus.NeedsAuthorization,
+        -> false
     }
 
     suspend fun removeClient(config: McpServerConfig) {
@@ -577,6 +625,9 @@ internal class McpSessionRegistry(
                 }
                 if (session.reconnectJob?.isActive == true) return@withLock
 
+                // 等待授权时重连没有意义，要等用户完成授权
+                if (statusStore.status.value[configId] == McpStatus.NeedsAuthorization) return@withLock
+
                 val attempt = session.reconnectAttempt + 1
                 if (attempt > MAX_RECONNECT_ATTEMPTS) {
                     val failedClient = session.client
@@ -584,7 +635,12 @@ internal class McpSessionRegistry(
                     session.connectedConfig = null
                     stopToolListSubscription(session)
                     failedClient?.let { closeClient(it, session.config.commonOptions.name) }
-                    statusStore.update(configId, McpStatus.Error("连接断开，已达最大重连次数"))
+                    // 最后一次连接失败的具体原因比「次数用完」更有用，有就保留；
+                    // 之后网络恢复、回到前台、手动重连或下一次调用工具时还会再试
+                    val current = statusStore.status.value[configId]
+                    if (current !is McpStatus.Error) {
+                        statusStore.update(configId, McpStatus.Error("连接断开，已达最大重连次数"))
+                    }
                     return@withLock
                 }
 
@@ -682,10 +738,7 @@ internal class McpSessionRegistry(
         })
     }
 
-    private fun calculateBackoffDelay(attempt: Int): Long {
-        val exponentialDelay = BASE_RECONNECT_DELAY_MS * (1L shl (attempt - 1).coerceAtMost(10))
-        return exponentialDelay.coerceAtMost(MAX_RECONNECT_DELAY_MS)
-    }
+    private fun calculateBackoffDelay(attempt: Int): Long = mcpReconnectDelayMs(attempt, Random.nextDouble())
 
     private fun isSseStreamGiveUpError(error: Throwable): Boolean {
         val message = generateSequence(error) { it.cause }
@@ -825,3 +878,10 @@ internal fun Prompt.toMcpPrompt(): McpPrompt = McpPrompt(
         )
     },
 )
+
+/** 第 [attempt] 次重连（从 1 开始）前的等待：1s 起翻倍、上限 30s，再按 [random]（0~1）随机缩短至多 25% */
+internal fun mcpReconnectDelayMs(attempt: Int, random: Double): Long {
+    val exponentialDelay = BASE_RECONNECT_DELAY_MS * (1L shl (attempt - 1).coerceIn(0, 10))
+    val capped = exponentialDelay.coerceAtMost(MAX_RECONNECT_DELAY_MS)
+    return (capped * (1.0 - RECONNECT_JITTER * random.coerceIn(0.0, 1.0))).toLong()
+}

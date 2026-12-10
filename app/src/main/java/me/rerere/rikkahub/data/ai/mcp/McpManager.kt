@@ -288,6 +288,12 @@ class McpManager(
 
     suspend fun syncAll() = sessionRegistry.syncAll()
 
+    /** 网络恢复、应用回到前台时把断开的服务器重新连一遍 */
+    fun retryDisconnected(force: Boolean = false) = sessionRegistry.retryDisconnected(force)
+
+    /** 用户手动重连单个服务器 */
+    fun reconnect(config: McpServerConfig) = sessionRegistry.reconnect(config.id)
+
     /**
      * 更新单个 MCP 工具的全局本地检索元数据（标签别名、短摘要、使用笔记与依赖链）。
      * 该改动仅更新 `tools` 列表中的 `localMetadata`，不会改变连接参数，也不会触发 MCP 重连。

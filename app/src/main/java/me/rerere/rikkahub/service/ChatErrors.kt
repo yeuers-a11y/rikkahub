@@ -32,11 +32,18 @@ internal fun formatChatErrorDetail(context: Context, error: Throwable): String =
     is HttpException -> {
         val message = error.message?.trim().orEmpty()
         val code = error.statusCode
-        when {
+        val detail = when {
             code != null && message.isNotEmpty() && !message.startsWith("HTTP $code") -> "HTTP $code: $message"
             message.isNotEmpty() -> message
             code != null -> "HTTP $code"
             else -> context.getString(R.string.chat_generation_error_service)
+        }
+        // 服务端要求等很久时没有自动重试，告诉用户大概多久后再试
+        val waitSeconds = error.retryAfterMs?.let { (it + 999) / 1000 }?.takeIf { it > 0 }
+        if (waitSeconds != null) {
+            detail + context.getString(R.string.chat_generation_retry_after_hint, waitSeconds)
+        } else {
+            detail
         }
     }
 
@@ -67,6 +74,8 @@ internal fun formatChatErrorDetail(context: Context, error: Throwable): String =
     else -> error.message?.trim()?.takeIf { it.isNotEmpty() } ?: error.javaClass.simpleName
 }
 
+private const val LONG_RETRY_WAIT_SECONDS = 5L
+
 /** 自动重试等待期间显示在聊天页的状态文字 */
 internal fun chatRetryStatus(context: Context, attempt: RetryAttempt): String {
     val reason = when (val cause = attempt.cause) {
@@ -85,12 +94,24 @@ internal fun chatRetryStatus(context: Context, attempt: RetryAttempt): String {
         }
         else -> context.getString(R.string.chat_generation_network_disconnected)
     }
-    return context.getString(
-        R.string.chat_generation_network_retrying,
-        reason,
-        attempt.retry,
-        attempt.maxRetries,
-    )
+    val waitSeconds = attempt.delay.inWholeSeconds
+    // 按服务端要求等得比较久时把秒数写出来，免得用户以为卡住了
+    return if (waitSeconds >= LONG_RETRY_WAIT_SECONDS) {
+        context.getString(
+            R.string.chat_generation_network_retrying_after,
+            reason,
+            attempt.retry,
+            attempt.maxRetries,
+            waitSeconds,
+        )
+    } else {
+        context.getString(
+            R.string.chat_generation_network_retrying,
+            reason,
+            attempt.retry,
+            attempt.maxRetries,
+        )
+    }
 }
 
 private fun streamTimeoutReason(context: Context, phase: StreamTimeoutPhase): String = when (phase) {

@@ -14,6 +14,9 @@ private const val TAG = "RemoteConfigSync"
 /** 两次自动同步之间的最小间隔 */
 private const val SYNC_INTERVAL_MILLIS = 6 * 60 * 60 * 1000L
 
+/** 上次有技能/工作区没落地成功时，提前补同步的最小间隔 */
+private const val INCOMPLETE_RETRY_INTERVAL_MILLIS = 15 * 60 * 1000L
+
 /**
  * 远程配置的自动同步调度。
  *
@@ -26,6 +29,9 @@ class RemoteConfigSync(
     private val scope: AppScope,
 ) {
     private val started = AtomicBoolean(false)
+
+    @Volatile
+    private var lastAttemptAt = 0L
 
     fun start() {
         if (!started.compareAndSet(false, true)) return
@@ -50,13 +56,24 @@ class RemoteConfigSync(
         return result
     }
 
+    /** 断网恢复或换了网络：上次没拉成功（同步时间没更新）就补拉一次，拉成功过的按间隔走 */
+    suspend fun syncAfterNetworkRestored() {
+        if (!started.get()) return
+        syncIfDue()
+    }
+
     private suspend fun syncIfDue() {
         val settings = settingsStore.awaitLoaded()
         if (!settings.remoteConfigEnabled) return
         // 还没填用户识别码，同步不了，等用户填了再说
         if (settings.remoteConfigUserCode.isBlank()) return
+        val now = System.currentTimeMillis()
         val lastSyncAt = settings.remoteConfigLastSyncAt
-        if (lastSyncAt > 0 && System.currentTimeMillis() - lastSyncAt < SYNC_INTERVAL_MILLIS) return
+        val due = lastSyncAt <= 0 || now - lastSyncAt >= SYNC_INTERVAL_MILLIS
+        // 配置拉到了但技能下载失败时同步时间已经更新，不提前补的话要等 6 小时
+        val retryIncomplete = manager.lastApplyIncomplete && now - lastAttemptAt >= INCOMPLETE_RETRY_INTERVAL_MILLIS
+        if (!due && !retryIncomplete) return
+        lastAttemptAt = now
         val result = manager.sync()
         logResult(result, forced = false)
     }

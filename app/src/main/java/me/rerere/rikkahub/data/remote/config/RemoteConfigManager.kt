@@ -58,6 +58,11 @@ class RemoteConfigManager(
 ) {
     private val syncMutex = Mutex()
 
+    /** 上次同步拉到了配置，但工作区或技能没有全部落地成功；调度方据此提前补一次同步 */
+    @Volatile
+    var lastApplyIncomplete: Boolean = false
+        private set
+
     /**
      * 拉取并应用远程配置。
      *
@@ -101,6 +106,9 @@ class RemoteConfigManager(
                 .onFailure { Log.w(TAG, "落地下发的技能失败：${it.message}") }
                 .getOrNull()
         }
+        lastApplyIncomplete = (workspaceApplier != null && workspaceResult == null) ||
+            (skillApplier != null && skillResult == null) ||
+            (skillResult?.failed ?: 0) > 0
         var mergedResult: RemoteMergeResult? = null
         var skillsStateChanged = false
         settingsStore.update { latest ->

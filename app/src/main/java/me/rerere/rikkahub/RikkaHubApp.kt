@@ -42,7 +42,7 @@ import me.rerere.rikkahub.di.appModule
 import me.rerere.rikkahub.di.dataSourceModule
 import me.rerere.rikkahub.di.repositoryModule
 import me.rerere.rikkahub.di.viewModelModule
-import me.rerere.rikkahub.service.SshNetworkChangeWatcher
+import me.rerere.rikkahub.service.NetworkChangeWatcher
 import me.rerere.rikkahub.utils.CrashHandler
 import me.rerere.rikkahub.utils.DatabaseUtil
 import me.rerere.rikkahub.utils.JsonInstant
@@ -125,7 +125,7 @@ class RikkaHubApp : Application() {
         startRemoteConfigSync()
 
         // 切换网络后让 SSH 工作区在新网络上重新建连
-        startSshNetworkWatcher()
+        startNetworkWatcher()
 
         // Start WebServer if enabled in settings
 
@@ -233,11 +233,11 @@ class RikkaHubApp : Application() {
         }
     }
 
-    private fun startSshNetworkWatcher() {
+    private fun startNetworkWatcher() {
         runCatching {
-            get<SshNetworkChangeWatcher>().start()
+            get<NetworkChangeWatcher>().start()
         }.onFailure {
-            Log.e(TAG, "startSshNetworkWatcher failed", it)
+            Log.e(TAG, "startNetworkWatcher failed", it)
         }
     }
 

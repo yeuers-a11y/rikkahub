@@ -76,10 +76,50 @@ class ErrorParserTest {
         assertNull(body.stringSafe())
     }
 
+    @Test
+    fun `retry-after-ms header wins over Retry-After and x-should-retry is read`() {
+        val response = responseOf(
+            code = 529,
+            retryAfter = "10",
+            extraHeaders = mapOf("retry-after-ms" to "1500", "x-should-retry" to "false"),
+        )
+        val body = """{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"""
+
+        val error = buildHttpFailureException(response, body) as HttpException
+
+        assertEquals("Overloaded", error.message)
+        assertEquals(1500L, error.retryAfterMs)
+        assertEquals(false, error.shouldRetry)
+        assertEquals("overloaded_error", error.errorCode)
+    }
+
+    @Test
+    fun `openai insufficient quota error code is extracted`() {
+        val body = """{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}"""
+
+        val error = buildHttpFailureException(responseOf(code = 429), body) as HttpException
+
+        assertEquals("insufficient_quota", error.errorCode)
+    }
+
+    @Test
+    fun `gemini retry info in body becomes retry after`() {
+        val body = """
+            {"error":{"code":429,"message":"Resource exhausted","status":"RESOURCE_EXHAUSTED",
+             "details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"34s"}]}}
+        """.trimIndent()
+
+        val error = buildHttpFailureException(responseOf(code = 429), body) as HttpException
+
+        assertEquals(34_000L, error.retryAfterMs)
+        assertEquals("RESOURCE_EXHAUSTED", error.errorCode)
+    }
+
     private fun responseOf(
         code: Int,
         message: String = "Error",
         retryAfter: String? = null,
+        extraHeaders: Map<String, String> = emptyMap(),
     ): Response = Response.Builder()
         .request(Request.Builder().url("https://example.com/v1/chat/completions").build())
         .protocol(Protocol.HTTP_1_1)
@@ -87,6 +127,7 @@ class ErrorParserTest {
         .message(message)
         .apply {
             if (retryAfter != null) header("Retry-After", retryAfter)
+            extraHeaders.forEach { (name, value) -> header(name, value) }
         }
         .body("".toResponseBody("text/plain".toMediaType()))
         .build()

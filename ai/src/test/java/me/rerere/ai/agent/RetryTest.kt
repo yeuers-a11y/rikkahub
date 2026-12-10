@@ -16,6 +16,7 @@ import org.junit.Test
 import java.io.FileNotFoundException
 import java.io.IOException
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 class RetryTest {
@@ -171,5 +172,71 @@ class RetryTest {
         }.exceptionOrNull()
         assertTrue(missingError is FileNotFoundException)
         assertEquals(1, missingCalls)
+    }
+
+    @Test
+    fun `server retry after within limit is honored even above max delay`() = runTest {
+        var calls = 0
+        val attempts = mutableListOf<RetryAttempt>()
+
+        val result = withRetry(RetryPolicy.CHAT, onRetry = { attempts += it }) {
+            calls++
+            if (calls == 1) throw HttpException("slow down", statusCode = 429, retryAfterMs = 20_000L)
+            "ok"
+        }
+
+        assertEquals("ok", result)
+        assertEquals(listOf(20.seconds), attempts.map { it.delay })
+        assertEquals(20_000L, currentTime)
+    }
+
+    @Test
+    fun `server retry after beyond limit fails fast`() = runTest {
+        var calls = 0
+
+        val error = runCatching {
+            withRetry(RetryPolicy.CHAT) {
+                calls++
+                throw HttpException("quota window", statusCode = 429, retryAfterMs = 120_000L)
+            }
+        }.exceptionOrNull()
+
+        assertTrue(error is HttpException)
+        assertEquals(1, calls)
+        assertEquals(0L, currentTime)
+    }
+
+    @Test
+    fun `insufficient quota is not retried even with 429`() = runTest {
+        var calls = 0
+
+        runCatching {
+            withRetry(RetryPolicy.CHAT) {
+                calls++
+                throw HttpException("You exceeded your current quota", statusCode = 429, errorCode = "insufficient_quota")
+            }
+        }
+
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun `x-should-retry overrides status code`() {
+        assertEquals(false, isRetryableProviderError(HttpException("busy", statusCode = 503, shouldRetry = false)))
+        assertEquals(true, isRetryableProviderError(HttpException("conflict", statusCode = 400, shouldRetry = true)))
+    }
+
+    @Test
+    fun `jitter shortens backoff by at most the configured ratio`() {
+        val policy = RetryPolicy(maxRetries = 3, initialDelay = 1.seconds, maxDelay = 8.seconds, jitter = 0.25)
+
+        assertEquals(750.milliseconds, retryBackoff(policy, retry = 1, random = FixedRandom(1.0)))
+        assertEquals(2.seconds, retryBackoff(policy, retry = 2, random = FixedRandom(0.0)))
+        assertEquals(7.seconds, retryBackoff(policy, retry = 5, random = FixedRandom(0.5)))
+    }
+
+    private class FixedRandom(private val value: Double) : kotlin.random.Random() {
+        override fun nextBits(bitCount: Int): Int = 0
+        override fun nextDouble(): Double = value
     }
 }
