@@ -410,11 +410,13 @@ internal fun formatIndexedOutput(
         appendLine(chunk.text)
     }
     appendLine()
+    appendLine("To get more:")
+    // 会话都绑定了工作区：完整副本在工作区里，要整体处理（过滤、统计、比对）时用脚本读它最省上下文
+    workspaceHint.forEach { appendLine(it) }
     appendLine(
-        "To get more: $CONTEXT_SEARCH_TOOL_NAME(queries=[\"...\"], source=\"$sourceId\") finds other parts; " +
+        "To look up specific parts: $CONTEXT_SEARCH_TOOL_NAME(queries=[\"...\"], source=\"$sourceId\"); " +
             "$CONTEXT_READ_TOOL_NAME(source=\"$sourceId\", chunk=N) returns a chunk in full."
     )
-    workspaceHint.forEach { appendLine(it) }
 }.trimEnd()
 
 /** JSON 输出的结构摘要，复用无工作区截断里的结构化采样 */
