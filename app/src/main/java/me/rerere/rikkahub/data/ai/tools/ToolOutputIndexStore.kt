@@ -77,7 +77,7 @@ internal class ToolOutputIndexStore(private val context: Context) : ToolOutputSt
                     INSERT INTO tool_output_source(id, conversation_id, tool_name, label, total_chars, chunk_count, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """.trimIndent(),
-                    arrayOf(sourceId, conversationId, toolName, label, totalChars, chunks.size, System.currentTimeMillis())
+                    arrayOf<Any?>(sourceId, conversationId, toolName, label, totalChars, chunks.size, System.currentTimeMillis())
                 )
                 chunks.forEach { chunk ->
                     database.execSQL(
@@ -89,7 +89,7 @@ internal class ToolOutputIndexStore(private val context: Context) : ToolOutputSt
                         INSERT INTO tool_output_chunk(fts_rowid, source_id, conversation_id, chunk_index)
                         VALUES (last_insert_rowid(), ?, ?, ?)
                         """.trimIndent(),
-                        arrayOf(sourceId, conversationId, chunk.index)
+                        arrayOf<Any?>(sourceId, conversationId, chunk.index)
                     )
                 }
                 trimConversation(database, conversationId)
