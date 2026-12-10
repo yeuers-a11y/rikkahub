@@ -1,0 +1,92 @@
+name: PR Check
+
+# 每个 PR 合并前先确认能编译、单测能过，避免合并后再补编译修复
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # 与 Android Studio 自带的 JetBrains Runtime 21 保持一致
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'jetbrains'
+          java-version: '21'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      # google-services 插件要求有这份文件；检查只编译不运行，放一份包名对得上的占位配置即可
+      - name: Placeholder google-services.json
+        run: |
+          cat > app/google-services.json <<'EOF'
+          {
+            "project_info": {
+              "project_number": "000000000000",
+              "project_id": "pr-check-placeholder",
+              "storage_bucket": "pr-check-placeholder.appspot.com"
+            },
+            "client": [
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:000000000000:android:0000000000000000",
+                  "android_client_info": { "package_name": "me.rerere.rikkahub" }
+                },
+                "api_key": [{ "current_key": "placeholder" }]
+              },
+              {
+                "client_info": {
+                  "mobilesdk_app_id": "1:000000000000:android:0000000000000001",
+                  "android_client_info": { "package_name": "me.rerere.rikkahub.debug" }
+                },
+                "api_key": [{ "current_key": "placeholder" }]
+              }
+            ],
+            "configuration_version": "1"
+          }
+          EOF
+
+      # 编译主代码和两类测试代码（插桩测试需要真机，这里只保证它能编译），再跑所有模块的 JVM 单测
+      - name: Compile and unit test
+        run: |
+          chmod +x gradlew
+          ./gradlew --stacktrace \
+            :app:compileGithubDebugKotlin \
+            :app:compileGithubDebugAndroidTestKotlin \
+            :app:testGithubDebugUnitTest \
+            testDebugUnitTest
+
+      - name: Upload test reports
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: '**/build/reports/tests/'
+          if-no-files-found: ignore
+
+  config-server:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Test config server
+        working-directory: tools/config-server
+        run: node --test server.test.mjs skills.test.mjs store.test.mjs
