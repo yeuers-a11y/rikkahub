@@ -48,9 +48,6 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.BasicAlertDialog
-import androidx.compose.material3.DropdownMenuGroup
-import androidx.compose.material3.DropdownMenuPopup
-import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -98,21 +95,11 @@ import me.rerere.hugeicons.stroke.Stop
 import me.rerere.hugeicons.stroke.ComputerTerminal01
 import me.rerere.hugeicons.stroke.Edit01
 import me.rerere.hugeicons.stroke.Fullscreen
-import me.rerere.hugeicons.stroke.Zap
 import androidx.compose.foundation.layout.height
-import androidx.compose.runtime.rememberCoroutineScope
-import kotlinx.coroutines.launch
-import me.rerere.rikkahub.data.ai.mcp.McpManager
-import me.rerere.rikkahub.data.ai.mcp.McpPrompt
-import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
-import me.rerere.rikkahub.data.ai.mcp.availableMcpPrompts
-import me.rerere.ui.toast.ToastType
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.datastore.getQuickMessagesOfAssistant
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
-import me.rerere.rikkahub.data.model.QuickMessage
 import me.rerere.rikkahub.service.InboxState
 import me.rerere.rikkahub.service.QueuedMessage
 import me.rerere.rikkahub.ui.components.ai.completion.ChatCompletionContext
@@ -168,13 +155,6 @@ fun ChatInput(
         focusManager.clearFocus(force = true)
         keyboardController?.hide()
         if (loading && state.isEmpty()) onCancelClick() else onLongSendClick()
-    }
-
-    val quickMessages = remember(settings.quickMessages, assistant.quickMessageIds) {
-        settings.getQuickMessagesOfAssistant(assistant)
-    }
-    val mcpPrompts = remember(settings.mcpServers, assistant.mcpServers) {
-        availableMcpPrompts(settings.mcpServers, assistant.mcpServers)
     }
 
     var isFocused by remember { mutableStateOf(false) }
@@ -352,14 +332,6 @@ fun ChatInput(
                                 imageVector = HugeIcons.Add01,
                                 contentDescription = stringResource(R.string.more_options),
                                 modifier = Modifier.size(20.dp),
-                            )
-                        }
-
-                        if (quickMessages.isNotEmpty() || mcpPrompts.isNotEmpty()) {
-                            QuickMessageButton(
-                                quickMessages = quickMessages,
-                                mcpPrompts = mcpPrompts,
-                                state = state,
                             )
                         }
 
@@ -724,167 +696,6 @@ private fun ChatInputState.applyCompletion(
     textContent.edit {
         replace(start, end, item.insertText)
         selection = TextRange(start + item.insertText.length)
-    }
-}
-
-@Composable
-private fun QuickMessageButton(
-    quickMessages: List<QuickMessage>,
-    mcpPrompts: List<Pair<McpServerConfig, McpPrompt>>,
-    state: ChatInputState,
-) {
-    var expanded by remember { mutableStateOf(false) }
-    val hapticFeedback = LocalHapticFeedback.current
-    val toaster = LocalToaster.current
-    val mcpManager: McpManager = koinInject()
-    val scope = rememberCoroutineScope()
-    // 正在填写参数的提示词；没有参数的提示词直接展开
-    var promptWithArguments by remember { mutableStateOf<Pair<McpServerConfig, McpPrompt>?>(null) }
-    var loadingPrompt by remember { mutableStateOf(false) }
-
-    // 短按追加到输入框末尾，长按替换输入框内容（和快捷消息一致）
-    fun expandPrompt(server: McpServerConfig, prompt: McpPrompt, arguments: Map<String, String>, replace: Boolean) {
-        if (loadingPrompt) return
-        loadingPrompt = true
-        scope.launch {
-            try {
-                val text = mcpManager.getPrompt(server.id, prompt.name, arguments)
-                if (text.isBlank()) {
-                    toaster.show("「${prompt.displayName}」没有可以放进输入框的文字", type = ToastType.Warning)
-                } else if (replace) {
-                    state.setMessageText(text)
-                } else {
-                    state.appendText(text)
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                toaster.show("获取提示词失败：${e.message ?: e.javaClass.simpleName}", type = ToastType.Error)
-            } finally {
-                loadingPrompt = false
-            }
-        }
-    }
-
-    Box {
-        ActionIconButton(
-            onClick = { expanded = !expanded },
-            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
-        ) {
-            Icon(
-                imageVector = HugeIcons.Zap,
-                contentDescription = null,
-                modifier = Modifier.size(20.dp),
-            )
-        }
-        DropdownMenuPopup(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-        ) {
-            val groupCount = listOf(quickMessages, mcpPrompts).count { it.isNotEmpty() }
-            var groupIndex = 0
-            if (quickMessages.isNotEmpty()) {
-                DropdownMenuGroup(
-                    shapes = MenuDefaults.groupShape(index = groupIndex++, count = groupCount),
-                    modifier = Modifier.widthIn(min = 200.dp, max = 360.dp),
-                ) {
-                    quickMessages.forEachIndexed { index, quickMessage ->
-                        QuickMenuItem(
-                            title = quickMessage.title,
-                            subtitle = quickMessage.content,
-                            shape = MenuDefaults.itemShape(index = index, count = quickMessages.size).shape,
-                            onClick = {
-                                state.appendText(quickMessage.content)
-                                expanded = false
-                            },
-                            onLongClick = {
-                                hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                                state.setMessageText(quickMessage.content)
-                                expanded = false
-                            },
-                        )
-                    }
-                }
-            }
-            if (mcpPrompts.isNotEmpty()) {
-                if (groupIndex > 0) Spacer(Modifier.height(MenuDefaults.GroupSpacing))
-                DropdownMenuGroup(
-                    shapes = MenuDefaults.groupShape(index = groupIndex, count = groupCount),
-                    modifier = Modifier.widthIn(min = 200.dp, max = 360.dp),
-                ) {
-                    mcpPrompts.forEachIndexed { index, (server, prompt) ->
-                        QuickMenuItem(
-                            title = prompt.displayName,
-                            subtitle = listOfNotNull(server.commonOptions.name, prompt.description)
-                                .joinToString(" · "),
-                            shape = MenuDefaults.itemShape(index = index, count = mcpPrompts.size).shape,
-                            onClick = {
-                                expanded = false
-                                if (prompt.arguments.isEmpty()) {
-                                    expandPrompt(server, prompt, emptyMap(), replace = false)
-                                } else {
-                                    promptWithArguments = server to prompt
-                                }
-                            },
-                            onLongClick = {
-                                hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
-                                expanded = false
-                                if (prompt.arguments.isEmpty()) {
-                                    expandPrompt(server, prompt, emptyMap(), replace = true)
-                                } else {
-                                    promptWithArguments = server to prompt
-                                }
-                            },
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    promptWithArguments?.let { (server, prompt) ->
-        McpPromptArgumentsDialog(
-            prompt = prompt,
-            serverName = server.commonOptions.name,
-            onDismiss = { promptWithArguments = null },
-            onConfirm = { arguments ->
-                promptWithArguments = null
-                expandPrompt(server, prompt, arguments, replace = false)
-            },
-        )
-    }
-}
-
-@Composable
-private fun QuickMenuItem(
-    title: String,
-    subtitle: String,
-    shape: androidx.compose.ui.graphics.Shape,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-    ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleSmallEmphasized,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        if (subtitle.isNotBlank()) {
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
     }
 }
 
