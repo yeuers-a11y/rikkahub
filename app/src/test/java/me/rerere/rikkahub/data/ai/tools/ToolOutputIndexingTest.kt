@@ -150,32 +150,96 @@ class ToolOutputIndexingTest {
     }
 
     @Test
-    fun `relevant chunks prefer hits within budget and fall back to the beginning`() {
-        val chunks = (0 until 10).map { ToolOutputChunk(it, "c$it", "x".repeat(2_500)) }
-        val hits = listOf(7, 2, 9).map { ToolOutputHit("o1", it, "c$it", "x") }
+    fun `relevant chunks prefer user terms within budget and fall back to the beginning`() {
+        val chunks = (0 until 10).map { i ->
+            val extra = when (i) {
+                2 -> " 缓存失效"
+                7 -> " 缓存命中 缓存"
+                9 -> " 缓存"
+                else -> ""
+            }
+            ToolOutputChunk(i, "c$i", "x".repeat(2_500) + extra)
+        }
 
-        val (picked, matched) = selectRelevantChunks(hits, chunks, budgetChars = 6_000)
+        val (picked, matched) = selectRelevantChunks(chunks, HintTerms(listOf("缓存"), emptyList()), budgetChars = 6_000)
         assertTrue(matched)
-        assertEquals(listOf(2, 7), picked.map { it.index })
+        assertEquals(2, picked.size)
+        assertTrue(picked.any { it.index == 7 })
 
-        val (head, headMatched) = selectRelevantChunks(emptyList(), chunks, budgetChars = 6_000)
+        val (head, headMatched) = selectRelevantChunks(chunks, HintTerms(listOf("nothing"), listOf("nada")), budgetChars = 6_000)
         assertFalse(headMatched)
         assertEquals(listOf(0, 1), head.map { it.index })
     }
 
     @Test
-    fun `hint query puts call arguments before the user message`() {
+    fun `arguments are only a fallback when the user's words match nothing`() {
+        val chunks = listOf(
+            ToolOutputChunk(0, "$.path", "{\"path\":\"/workspace/test_log.txt\"}"),
+            ToolOutputChunk(1, "$.text", "订单同步正常 order=1\n".repeat(100)),
+            ToolOutputChunk(2, "$.text", "订单同步正常 order=2\n支付回调超时 order=8848"),
+        )
+        val (picked, matched) = selectRelevantChunks(chunks, HintTerms(listOf("支付", "订单"), listOf("workspace", "test", "log")))
+        assertTrue(matched)
+        // 回显路径的那块不会因为参数里的路径排到前面，含"支付"的块一定在
+        assertTrue(picked.any { it.index == 2 })
+        assertFalse(picked.any { it.index == 0 })
+
+        val (byArgs, byArgsMatched) = selectRelevantChunks(chunks, HintTerms(listOf("退款"), listOf("workspace", "test", "log")))
+        assertTrue(byArgsMatched)
+        assertEquals(0, byArgs.first().index)
+    }
+
+    @Test
+    fun `rankTexts ignores terms present everywhere unless asked not to`() {
+        val texts = listOf("订单 支付", "订单", "订单")
+        assertEquals(listOf(0), rankTexts(texts, listOf("订单", "支付")))
+        assertTrue(rankTexts(texts, listOf("订单")).isEmpty())
+        assertEquals(3, rankTexts(texts, listOf("订单"), ignoreUbiquitous = false).size)
+        // 英文前缀命中、不区分大小写
+        assertEquals(listOf(1), rankTexts(listOf("nothing", "Configuration error"), listOf("config")))
+    }
+
+    @Test
+    fun `the payment-timeout log line is picked for a Chinese question`() {
+        // 复现装机实验：workspace_read_file 返回 {"path","text"}，3000 行日志中间夹一行支付报错
+        val log = buildString {
+            for (i in 1..3000) {
+                append("[$i] INFO 订单同步正常 order=$i shop=north latency=12ms\n")
+                if (i == 1777) append("[1777] ERROR 支付回调超时 order=8848 gateway=alipay retry=3\n")
+            }
+        }
+        val output = buildJsonObject {
+            put("path", "/workspace/test_log.txt")
+            put("text", log)
+        }.toString()
+        val args = buildJsonObject { put("path", "/workspace/test_log.txt") }
+        val chunks = chunkToolOutput(output)
+        val hint = buildHintTerms(
+            "用 workspace_read_file 读取 test_log.txt 全文（不要用 grep），然后告诉我里面有没有支付相关的报错，是哪个订单。",
+            args,
+        )
+
+        val (picked, matched) = selectRelevantChunks(chunks, hint)
+
+        assertTrue(matched)
+        assertTrue(picked.any { "支付回调超时" in it.text })
+        val text = formatIndexedOutput("o1", output.length, output.length, chunks, picked, matched, jsonShapeOf(output), emptyList())
+        assertTrue(text.contains("ERROR 支付回调超时 order=8848"))
+    }
+
+    @Test
+    fun `hint terms keep user words and argument words apart`() {
         val args = buildJsonObject {
             put("repo", "vitejs/vite")
             put("state", "open")
             put("limit", 40)
         }
-        val query = buildHintQuery("帮我看看哪些 issue 和缓存有关", args)
+        val hint = buildHintTerms("帮我看看哪些 issue 和缓存有关", args)
 
-        assertFalse(query.matchAll)
-        assertEquals(listOf("vitejs", "vite", "open"), query.terms.take(3))
-        assertTrue("缓存" in query.terms)
-        assertTrue("issue" in query.terms)
+        assertEquals(listOf("vitejs", "vite", "open"), hint.fromArguments)
+        assertTrue("缓存" in hint.fromUser)
+        assertTrue("issue" in hint.fromUser)
+        assertFalse("vite" in hint.fromUser)
     }
 
     @Test

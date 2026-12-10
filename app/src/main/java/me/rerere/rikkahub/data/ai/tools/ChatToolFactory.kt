@@ -267,15 +267,16 @@ class ChatToolFactory(
                 totalChars = totalChars,
                 chunks = chunks,
             )
-            val hits = toolOutputStore.search(
-                conversationId = indexing.conversationId,
-                query = buildHintQuery(indexing.userText, input),
-                sourceId = sourceId,
-                limit = 4,
-            )
-            val (relevant, matched) = selectRelevantChunks(hits, chunks)
+            // 块都在内存里，直接打分挑选，不经过 FTS5：结果不受分词器影响，也少一次查询
+            val hint = buildHintTerms(indexing.userText, input)
+            val (relevant, matched) = selectRelevantChunks(chunks, hint)
             val workspaceHint = saveFullOutput(fullText, mode)?.hintLines.orEmpty()
-            Log.i(TAG, "indexOutput: $toolName $totalChars chars -> ${chunks.size} chunks as $sourceId, matched=$matched")
+            Log.i(
+                TAG,
+                "indexOutput: $toolName $totalChars chars -> ${chunks.size} chunks as $sourceId, " +
+                    "userTerms=${hint.fromUser.size} argTerms=${hint.fromArguments.size} matched=$matched " +
+                    "picked=${relevant.map { it.index }}"
+            )
             listOf(
                 UIMessagePart.Text(
                     formatIndexedOutput(
