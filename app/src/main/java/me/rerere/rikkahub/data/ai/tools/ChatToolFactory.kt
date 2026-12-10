@@ -29,6 +29,7 @@ import me.rerere.rikkahub.data.skills.SkillManager
 import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.workspace.WorkspaceLayout
 import me.rerere.workspace.WorkspaceShellStatus
+import okhttp3.OkHttpClient
 import java.io.File
 import kotlin.uuid.Uuid
 
@@ -57,6 +58,8 @@ class ChatToolFactory(
     private val filesManager: FilesManager,
     internal val codeModeSessionManager: CodeModeSessionManager,
     private val toolOutputStore: ToolOutputStore,
+    private val remoteToolOutputCleaner: RemoteToolOutputCleaner,
+    private val httpClient: OkHttpClient,
 ) {
     suspend fun createTools(
         settings: Settings,
@@ -92,8 +95,33 @@ class ChatToolFactory(
                 addAll(createConversationTools(conversationRepository, assistant.id))
             }
             addAll(workspaceTools)
+            addAll(
+                createMcpResourceTools(
+                    servers = mcpManager.getResourceServers(assistant),
+                    listResources = mcpManager::listResources,
+                    readResource = mcpManager::readResource,
+                )
+            )
             if (settings.toolHarnessConfig.contextIndex) {
                 addAll(createContextTools(toolOutputStore, conversationId))
+                val indexableWorkspace = readyWorkspace?.takeIf { workspaceTools.isNotEmpty() }
+                add(
+                    createContextIndexTool(
+                        store = toolOutputStore,
+                        conversationId = conversationId,
+                        fetchUrl = { url -> fetchUrlText(httpClient, url) },
+                        readWorkspaceFile = indexableWorkspace?.let { workspace ->
+                            { path -> workspaceRepository.readTextInRootfs(workspace.entity.id, path) }
+                        },
+                        workspaceFileNeedsApproval = {
+                            indexableWorkspace != null && resolveWorkspaceToolApproval(
+                                "workspace_read_file",
+                                indexableWorkspace.entity.toolApprovalOverrides(),
+                            )
+                        },
+                        synonyms = settings.toolHarnessConfig.synonymMap,
+                    )
+                )
             }
             if (assistant.enabledSkills.isNotEmpty()) {
                 addAll(
@@ -280,20 +308,20 @@ class ChatToolFactory(
                     "userTerms=${hint.fromUser.size} argTerms=${hint.fromArguments.size} mode=$relevantMode " +
                     "picked=${relevant.map { it.index }}"
             )
-            listOf(
-                UIMessagePart.Text(
-                    formatIndexedOutput(
-                        sourceId = sourceId,
-                        totalChars = totalChars,
-                        indexedChars = indexedText.length,
-                        chunks = chunks,
-                        relevant = relevant,
-                        mode = relevantMode,
-                        jsonShape = jsonShapeOf(indexedText),
-                        workspaceHint = workspaceHint,
-                    )
-                )
-            ) + output.filter { it !is UIMessagePart.Text }
+            val formatted = formatIndexedOutput(
+                sourceId = sourceId,
+                totalChars = totalChars,
+                indexedChars = indexedText.length,
+                chunks = chunks,
+                relevant = relevant,
+                mode = relevantMode,
+                jsonShape = jsonShapeOf(indexedText),
+                workspaceHint = workspaceHint,
+            )
+            // 统计用，失败不影响这次返回
+            runCatching { toolOutputStore.recordContextChars(sourceId, formatted.length) }
+                .onFailure { if (it is CancellationException) throw it }
+            listOf(UIMessagePart.Text(formatted)) + output.filter { it !is UIMessagePart.Text }
         }.onFailure {
             if (it is CancellationException) throw it
             Log.w(TAG, "indexOutput failed for $toolName, falling back to truncation", it)
@@ -323,7 +351,8 @@ class ChatToolFactory(
 
         is OutputTruncationMode.RemoteSsh -> {
             val fileName = "${Uuid.random()}.txt"
-            val remotePath = "${mode.workspaceDir.trimEnd('/')}/.code_mode_cache/tool_outputs/$fileName"
+            val remoteDir = "${mode.workspaceDir.trimEnd('/')}/.code_mode_cache/tool_outputs"
+            val remotePath = "$remoteDir/$fileName"
             val saved = runCatching {
                 workspaceRepository.writeAbsoluteText(
                     id = mode.workspaceId,
@@ -337,6 +366,8 @@ class ChatToolFactory(
             }.getOrDefault(false)
             if (saved) {
                 Log.i(TAG, "saveFullOutput(ssh): saved ${fullText.length} chars to $remotePath")
+                // 远端副本没人回收，写完顺带清理过期的
+                remoteToolOutputCleaner.onSaved(mode.workspaceId, remoteDir)
                 SavedOutput(
                     buildList {
                         add("Full output saved to remote workspace: $remotePath")

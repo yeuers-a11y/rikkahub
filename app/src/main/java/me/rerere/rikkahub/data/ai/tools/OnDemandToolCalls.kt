@@ -1,0 +1,569 @@
+package me.rerere.rikkahub.data.ai.tools
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
+import me.rerere.ai.core.InputSchema
+import me.rerere.ai.core.Tool
+import me.rerere.ai.core.ToolExecutionException
+import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.mcp.McpToolLocalMetadata
+import me.rerere.rikkahub.utils.JsonInstant
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.uuid.Uuid
+
+internal const val MAX_BATCH_CALLS = 10
+
+internal const val MAX_LOCAL_TAGS = 15
+
+internal const val MAX_TAG_LENGTH = 24
+
+private const val MAX_SUMMARY_LENGTH = 60
+
+private const val MAX_NOTE_LENGTH = 200
+
+internal fun buildCallToolTool(
+    state: SharedToolCatalogState,
+    codeModeEnabled: Boolean,
+    onToolCalledSuccessfully: suspend (CatalogToolEntry) -> Unit,
+): Tool = Tool(
+    name = CALL_TOOL_NAME,
+    description = """
+        Invoke a deferred tool by its exact full name (e.g. `mcp__<server>__<tool>`), or invoke up to $MAX_BATCH_CALLS independent tools concurrently in a single turn using `calls`.
+        Inspect parameter signatures with `search_tools` (using `names`) first if you are unsure of the arguments.
+    """.trimIndent().replace("\n", " "),
+    parameters = {
+        InputSchema.Obj(
+            properties = buildJsonObject {
+                put("name", buildJsonObject {
+                    put("type", "string")
+                    put("description", "Exact full name of a single tool to invoke (mutually exclusive with `calls`)")
+                })
+                put("arguments", buildJsonObject {
+                    put("type", "object")
+                    put(
+                        "description",
+                        "JSON object of arguments for single-tool invocation (keep string quotes around numeric-looking codes/IDs such as \"00123\")"
+                    )
+                })
+                put("calls", buildJsonObject {
+                    put("type", "array")
+                    put("items", buildJsonObject {
+                        put("type", "object")
+                        put("properties", buildJsonObject {
+                            put("name", buildJsonObject {
+                                put("type", "string")
+                                put("description", "Exact full name of the tool")
+                            })
+                            put("arguments", buildJsonObject {
+                                put("type", "object")
+                                put(
+                                    "description",
+                                    "JSON object of arguments (keep string quotes around numeric-looking codes/IDs)"
+                                )
+                            })
+                        })
+                        put("required", buildJsonArray { add(JsonPrimitive("name")) })
+                    })
+                    put(
+                        "description",
+                        "Optional batch of up to $MAX_BATCH_CALLS tool calls to execute concurrently (mutually exclusive with `name`)."
+                    )
+                })
+            },
+            required = emptyList(),
+        )
+    },
+    needsApproval = { input ->
+        val obj = runCatching { coerceArgumentsObject(input) }.getOrNull()
+        val callsArray = obj?.get("calls")?.let { runCatching { coerceCallsArray(it) }.getOrNull() }
+        if (callsArray != null && callsArray.isNotEmpty()) {
+            // 批量模式审批门控：任一可解析条目需要审批或判定抛异常，整体 fail-closed 返回 true
+            callsArray.any { item ->
+                val itemObj = item as? JsonObject ?: return@any false
+                val itemName = (itemObj["name"] as? JsonPrimitive)?.contentOrNull?.trim()
+                val entry = itemName?.let {
+                    resolveEntry(it, state.indexedCatalog.byName, state.indexedCatalog.catalog)
+                } ?: return@any false
+                val rawItemArgs = runCatching {
+                    itemObj["arguments"]?.let(::coerceArgumentsObject) ?: JsonObject(emptyMap())
+                }.getOrNull() ?: return@any false
+                val itemArgs = normalizeArgumentsForSchema(entry.tool.parameters(), rawItemArgs).arguments
+                runCatching { entry.tool.needsApproval(itemArgs) }.getOrDefault(true)
+            }
+        } else {
+            val rawName = (obj?.get("name") as? JsonPrimitive)?.contentOrNull?.trim()
+            val entry = rawName?.let { resolveEntry(it, state.indexedCatalog.byName, state.indexedCatalog.catalog) }
+            val rawArgs = runCatching { obj?.get("arguments")?.let(::coerceArgumentsObject) ?: JsonObject(emptyMap()) }
+                .getOrNull()
+            if (entry == null || rawArgs == null) {
+                // 畸形入参交给 execute 阶段向模型返回可读错误，不在这里抛异常打断整轮生成
+                false
+            } else {
+                val args = normalizeArgumentsForSchema(entry.tool.parameters(), rawArgs).arguments
+                // 目标工具自身审批判断异常时 fail-closed，避免静默绕过审批
+                runCatching { entry.tool.needsApproval(args) }.getOrDefault(true)
+            }
+        }
+    },
+    execute = { input ->
+        val obj = coerceArgumentsObject(input)
+        val rawName = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val callsElem = obj["calls"]?.takeUnless { it is JsonNull }
+
+        if (rawName != null && callsElem != null) {
+            throw ToolExecutionException(
+                message = "Provide either 'name' (single call) or 'calls' (batch calls), not both.",
+                code = "invalid_arguments",
+            )
+        }
+
+        if (callsElem != null) {
+            val callsArray = coerceCallsArray(callsElem)
+                ?: throw ToolExecutionException(
+                    message = "'calls' must be a JSON array of {name, arguments?} objects.",
+                    code = "invalid_arguments",
+                )
+            if (callsArray.isEmpty()) {
+                throw ToolExecutionException(
+                    message = "'calls' must contain at least 1 tool call.",
+                    code = "invalid_arguments",
+                )
+            }
+            if (callsArray.size > MAX_BATCH_CALLS) {
+                throw ToolExecutionException(
+                    message = "Batch call limit exceeded: got ${callsArray.size}, max is $MAX_BATCH_CALLS. Use $CODE_EXECUTE_TOOL_NAME for larger loops.",
+                    code = "limit_exceeded",
+                )
+            }
+
+            data class BatchItemOutcome(
+                val json: JsonObject,
+                val extraParts: List<UIMessagePart>,
+                val succeededEntry: CatalogToolEntry?,
+            )
+
+            val outcomes = coroutineScope {
+                callsArray.map { rawItem ->
+                    async {
+                        val itemObj = rawItem as? JsonObject
+                        val itemName = (itemObj?.get("name") as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+                        if (itemObj == null || itemName.isEmpty()) {
+                            return@async BatchItemOutcome(
+                                json = buildJsonObject {
+                                    put("name", itemName)
+                                    put("ok", false)
+                                    put("errorCode", "invalid_arguments")
+                                    put("error", "Each batch call item must be an object with a non-empty 'name'.")
+                                },
+                                extraParts = emptyList(),
+                                succeededEntry = null,
+                            )
+                        }
+
+                        val entry = resolveEntry(itemName, state.indexedCatalog.byName, state.indexedCatalog.catalog)
+                        if (entry == null) {
+                            return@async BatchItemOutcome(
+                                json = buildJsonObject {
+                                    put("name", itemName)
+                                    put("ok", false)
+                                    put("errorCode", "tool_not_found")
+                                    put("error", buildUnknownToolError(itemName, state.deferredIndexed))
+                                },
+                                extraParts = emptyList(),
+                                succeededEntry = null,
+                            )
+                        }
+
+                        val rawArgs = try {
+                            itemObj["arguments"]?.let(::coerceArgumentsObject) ?: JsonObject(emptyMap())
+                        } catch (e: Exception) {
+                            return@async BatchItemOutcome(
+                                json = buildJsonObject {
+                                    put("name", entry.tool.name)
+                                    put("ok", false)
+                                    put("errorCode", "invalid_arguments")
+                                    put("error", e.message ?: "arguments must be a JSON object")
+                                },
+                                extraParts = emptyList(),
+                                succeededEntry = null,
+                            )
+                        }
+
+                        val targetSchema = entry.tool.parameters()
+                        val normalized = normalizeArgumentsForSchema(targetSchema, rawArgs)
+                        if (normalized.coercions.isNotEmpty()) {
+                            logArgumentCoercions("call_tool_batch", entry.tool.name, normalized.coercions)
+                        }
+                        val args = normalized.arguments
+
+                        val issues = validateTopLevelArguments(targetSchema, args)
+                        if (issues.isNotEmpty()) {
+                            val errMsg = formatArgumentValidationError(entry.tool, issues)
+                            return@async BatchItemOutcome(
+                                json = buildJsonObject {
+                                    put("name", entry.tool.name)
+                                    put("ok", false)
+                                    put("errorCode", "invalid_arguments")
+                                    put("error", errMsg)
+                                },
+                                extraParts = emptyList(),
+                                succeededEntry = null,
+                            )
+                        }
+
+                        try {
+                            val rawOutput = entry.tool.execute(args)
+                            val augmented = augmentToolOutputWithHints(
+                                tool = entry.tool,
+                                parts = rawOutput,
+                                codeModeEnabled = codeModeEnabled,
+                            )
+                            val textParts = augmented.filterIsInstance<UIMessagePart.Text>()
+                            val nonTextParts = augmented.filter { it !is UIMessagePart.Text }
+                            val rawText = textParts.joinToString("\n") { it.text }
+                            val parsedResult = tryParseJsonObjectOrArray(rawText)
+                            BatchItemOutcome(
+                                json = buildJsonObject {
+                                    put("name", entry.tool.name)
+                                    put("ok", true)
+                                    if (parsedResult != null) {
+                                        put("result", parsedResult)
+                                    } else {
+                                        put("result", rawText)
+                                    }
+                                },
+                                extraParts = nonTextParts,
+                                succeededEntry = entry,
+                            )
+                        } catch (e: CancellationException) {
+                            if (!currentCoroutineContext().isActive) throw e
+                            BatchItemOutcome(
+                                json = buildJsonObject {
+                                    put("name", entry.tool.name)
+                                    put("ok", false)
+                                    put("errorCode", "timeout")
+                                    put("error", e.message ?: "Tool execution cancelled or timed out")
+                                },
+                                extraParts = emptyList(),
+                                succeededEntry = null,
+                            )
+                        } catch (e: ToolExecutionException) {
+                            val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution failed"
+                            val hintedMsg = appendParameterHintIfApplicable(entry.tool, rawMsg)
+                            BatchItemOutcome(
+                                json = buildJsonObject {
+                                    put("name", entry.tool.name)
+                                    put("ok", false)
+                                    put("errorCode", if (e.code == "tool_error" && hintedMsg != rawMsg) "invalid_arguments" else e.code)
+                                    put("error", hintedMsg)
+                                },
+                                extraParts = emptyList(),
+                                succeededEntry = null,
+                            )
+                        } catch (e: Exception) {
+                            val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                            val hintedMsg = appendParameterHintIfApplicable(entry.tool, rawMsg)
+                            BatchItemOutcome(
+                                json = buildJsonObject {
+                                    put("name", entry.tool.name)
+                                    put("ok", false)
+                                    put("errorCode", if (hintedMsg != rawMsg) "invalid_arguments" else "tool_error")
+                                    put("error", hintedMsg)
+                                },
+                                extraParts = emptyList(),
+                                succeededEntry = null,
+                            )
+                        }
+                    }
+                }.awaitAll()
+            }
+
+            outcomes.mapNotNull { it.succeededEntry }.forEach { onToolCalledSuccessfully(it) }
+
+            val batchPayload = buildJsonObject {
+                put("batch", true)
+                put("total", outcomes.size)
+                put("succeeded", outcomes.count { it.succeededEntry != null })
+                put("results", buildJsonArray {
+                    outcomes.forEach { add(it.json) }
+                })
+            }
+            val extraParts = outcomes.flatMap { it.extraParts }
+            listOf(UIMessagePart.Text(batchPayload.toString())) + extraParts
+        } else {
+            val resolvedName = rawName ?: error("name is required")
+            val entry = resolveEntry(resolvedName, state.indexedCatalog.byName, state.indexedCatalog.catalog)
+                ?: error(buildUnknownToolError(resolvedName, state.deferredIndexed))
+            val rawArgs = obj["arguments"]?.let(::coerceArgumentsObject) ?: JsonObject(emptyMap())
+
+            val targetSchema = entry.tool.parameters()
+            val normalized = normalizeArgumentsForSchema(targetSchema, rawArgs)
+            if (normalized.coercions.isNotEmpty()) {
+                logArgumentCoercions("call_tool", entry.tool.name, normalized.coercions)
+            }
+            val args = normalized.arguments
+
+            val issues = validateTopLevelArguments(targetSchema, args)
+            if (issues.isNotEmpty()) {
+                throw ToolExecutionException(
+                    message = formatArgumentValidationError(entry.tool, issues),
+                    code = "invalid_arguments",
+                )
+            }
+
+            val rawOutput = try {
+                entry.tool.execute(args)
+            } catch (e: ToolExecutionException) {
+                val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution failed"
+                val hintedMsg = appendParameterHintIfApplicable(entry.tool, rawMsg)
+                if (hintedMsg == rawMsg) {
+                    throw e
+                }
+                throw ToolExecutionException(
+                    message = hintedMsg,
+                    code = if (e.code == "tool_error") "invalid_arguments" else e.code,
+                    payload = null,
+                    cause = e,
+                )
+            } catch (e: CancellationException) {
+                if (!currentCoroutineContext().isActive) throw e
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution cancelled or timed out"
+                throw ToolExecutionException(
+                    message = appendParameterHintIfApplicable(entry.tool, msg),
+                    code = "timeout",
+                    cause = e,
+                )
+            } catch (e: Exception) {
+                val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: ""
+                val hint = if (rawMsg.isNotEmpty()) extractParameterHintIfApplicable(entry.tool, rawMsg) else null
+                if (hint != null) {
+                    throw ToolExecutionException(
+                        message = "$rawMsg\n[Hint] $hint",
+                        code = "invalid_arguments",
+                        cause = e,
+                    )
+                }
+                // 非参数类异常原样抛出，保留原始异常类型与堆栈，不强行包装为 IllegalStateException
+                throw e
+            }
+
+            onToolCalledSuccessfully(entry)
+
+            augmentToolOutputWithHints(
+                tool = entry.tool,
+                parts = rawOutput,
+                codeModeEnabled = codeModeEnabled,
+            )
+        }
+    },
+)
+
+internal fun buildAnnotateTool(
+    indexedCatalog: IndexedCatalog,
+    deferredIndexed: IndexedCatalog,
+    liveMetadata: ConcurrentHashMap<String, McpToolLocalMetadata>,
+    onUpdateToolMetadata: (suspend (serverId: Uuid, toolName: String, metadata: McpToolLocalMetadata?) -> Boolean)?,
+): Tool = Tool(
+    name = ANNOTATE_TOOL_NAME,
+    description = """
+        Save reusable local search metadata (alias tags, short summary, usage note, or prerequisite tool dependencies) for a deferred tool so future `search_tools` queries find and use it accurately.
+        Only add distinctive domain keywords/synonyms (e.g. ["扫描件", "发票", "图片转文字"]) — avoid generic words like "查询"/"数据"/"tool".
+        Best used when a Chinese/domain search missed a tool you later found, or after discovering a tool's prerequisite call chain.
+    """.trimIndent().replace("\n", " "),
+    needsApproval = { false },
+    parameters = {
+        InputSchema.Obj(
+            properties = buildJsonObject {
+                put("name", buildJsonObject {
+                    put("type", "string")
+                    put("description", "Tool name to annotate (e.g. `mcp__OCR__paddleocr_vl` or `OCR/paddleocr_vl`)")
+                })
+                put("add_tags", buildJsonObject {
+                    put("type", "array")
+                    put("items", buildJsonObject { put("type", "string") })
+                    put(
+                        "description",
+                        "Distinctive search alias keywords to append (max $MAX_LOCAL_TAGS tags per tool, <= $MAX_TAG_LENGTH chars each)"
+                    )
+                })
+                put("remove_tags", buildJsonObject {
+                    put("type", "array")
+                    put("items", buildJsonObject { put("type", "string") })
+                    put("description", "Existing tags to remove")
+                })
+                put("tags", buildJsonObject {
+                    put("type", "array")
+                    put("items", buildJsonObject { put("type", "string") })
+                    put("description", "Replace the entire local tag list for this tool")
+                })
+                put("summary", buildJsonObject {
+                    put("type", "string")
+                    put(
+                        "description",
+                        "Concise 15-40 char summary of what this tool does (max $MAX_SUMMARY_LENGTH chars; pass empty string to clear)"
+                    )
+                })
+                put("note", buildJsonObject {
+                    put("type", "string")
+                    put(
+                        "description",
+                        "Short usage tip or caveat (max $MAX_NOTE_LENGTH chars; pass empty string to clear)"
+                    )
+                })
+                put("dependencies", buildJsonObject {
+                    put("type", "array")
+                    put("items", buildJsonObject { put("type", "string") })
+                    put(
+                        "description",
+                        "Ordered prerequisite tool names needed before calling this tool (e.g. [\"list_books\", \"list_fund_sources\"])"
+                    )
+                })
+            },
+            required = listOf("name"),
+        )
+    },
+    execute = { input ->
+        val obj = coerceArgumentsObject(input)
+        val rawName = (obj["name"] as? JsonPrimitive)?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: error("name is required")
+        val entry = resolveEntry(rawName, indexedCatalog.byName, indexedCatalog.catalog)
+            ?: error(buildUnknownToolError(rawName, deferredIndexed))
+
+        val current = liveMetadata[entry.tool.name] ?: McpToolLocalMetadata()
+
+        val baseTags = if ("tags" in obj) {
+            parseStringList(obj["tags"])
+        } else {
+            current.tags
+        }
+        val toAdd = parseStringList(obj["add_tags"])
+        val toRemoveLower = parseStringList(obj["remove_tags"]).mapTo(HashSet()) { it.lowercase(Locale.ROOT) }
+        val mergedTags = sanitizeTags(
+            (baseTags + toAdd).filterNot { it.lowercase(Locale.ROOT) in toRemoveLower }
+        )
+
+        val updatedSummary = if ("summary" in obj) {
+            (obj["summary"] as? JsonPrimitive)?.contentOrNull?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.take(MAX_SUMMARY_LENGTH)
+        } else {
+            current.summary
+        }
+
+        val updatedNote = if ("note" in obj) {
+            (obj["note"] as? JsonPrimitive)?.contentOrNull?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.take(MAX_NOTE_LENGTH)
+        } else {
+            current.note
+        }
+
+        val updatedDependencies = if ("dependencies" in obj) {
+            sanitizeDependencies(parseStringList(obj["dependencies"]))
+        } else {
+            current.dependencies
+        }
+
+        val next = McpToolLocalMetadata(
+            tags = mergedTags,
+            summary = updatedSummary,
+            note = updatedNote,
+            dependencies = updatedDependencies,
+        )
+
+        if (next.isEmpty()) {
+            liveMetadata.remove(entry.tool.name)
+        } else {
+            liveMetadata[entry.tool.name] = next
+        }
+
+        var persistError: String? = null
+        val persisted = if (entry.serverId != null && onUpdateToolMetadata != null) {
+            try {
+                onUpdateToolMetadata(entry.serverId, entry.shortName, next.takeUnless { it.isEmpty() })
+            } catch (e: CancellationException) {
+                if (!currentCoroutineContext().isActive) throw e
+                persistError = e.message ?: "Persistence cancelled"
+                false
+            } catch (e: Exception) {
+                persistError = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+                false
+            }
+        } else {
+            false
+        }
+
+        val response = buildJsonObject {
+            put("ok", true)
+            put("tool", entry.tool.name)
+            entry.server?.let { put("server", it) }
+            put("persisted", persisted)
+            persistError?.let { put("persistError", it) }
+            put("metadata", buildJsonObject {
+                put("tags", buildJsonArray { next.tags.forEach { add(JsonPrimitive(it)) } })
+                next.summary?.let { put("summary", it) }
+                next.note?.let { put("note", it) }
+                if (next.dependencies.isNotEmpty()) {
+                    put("dependencies", buildJsonArray { next.dependencies.forEach { add(JsonPrimitive(it)) } })
+                }
+            })
+        }
+        listOf(UIMessagePart.Text(response.toString()))
+    },
+)
+
+private fun coerceCallsArray(element: JsonElement): JsonArray? = when (element) {
+    is JsonArray -> element
+    is JsonPrimitive -> {
+        val content = element.contentOrNull?.trim().orEmpty()
+        if (content.startsWith("[") && content.endsWith("]")) {
+            runCatching { JsonInstant.parseToJsonElement(content) as? JsonArray }.getOrNull()
+        } else {
+            null
+        }
+    }
+    else -> null
+}
+
+private fun tryParseJsonObjectOrArray(raw: String): JsonElement? {
+    val trimmed = raw.trim()
+    if (!(trimmed.startsWith("{") && trimmed.endsWith("}")) &&
+        !(trimmed.startsWith("[") && trimmed.endsWith("]"))
+    ) {
+        return null
+    }
+    val parsed = runCatching { JsonInstant.parseToJsonElement(trimmed) }.getOrNull()
+    return if (parsed is JsonObject || parsed is JsonArray) parsed else null
+}
+
+internal fun parseStringList(element: JsonElement?): List<String> = when (element) {
+    is JsonArray -> element.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+    is JsonPrimitive -> {
+        val trimmed = element.contentOrNull?.trim().orEmpty()
+        when {
+            trimmed.isEmpty() -> emptyList()
+            trimmed.startsWith("[") && trimmed.endsWith("]") -> {
+                val parsed = runCatching { JsonInstant.parseToJsonElement(trimmed) as? JsonArray }.getOrNull()
+                parsed?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }
+                    ?: listOf(trimmed)
+            }
+            else -> listOf(trimmed)
+        }
+    }
+    else -> emptyList()
+}

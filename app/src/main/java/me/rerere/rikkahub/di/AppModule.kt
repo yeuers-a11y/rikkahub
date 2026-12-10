@@ -8,7 +8,9 @@ import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.ai.ChatRequestFactory
 import me.rerere.rikkahub.data.ai.tools.ChatToolFactory
 import me.rerere.rikkahub.data.ai.tools.CodeModeSessionManager
+import me.rerere.rikkahub.data.ai.tools.RemoteToolOutputCleaner
 import me.rerere.rikkahub.data.ai.tools.local.LocalTools
+import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.data.event.AppEventBus
 import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.service.ChatNotificationManager
@@ -75,6 +77,15 @@ val appModule = module {
             filesManager = get(),
             codeModeSessionManager = get(),
             toolOutputStore = get(),
+            remoteToolOutputCleaner = get<WorkspaceRepository>().let { workspaceRepository ->
+                RemoteToolOutputCleaner(
+                    scope = get<AppScope>(),
+                    runCommand = { workspaceId, command ->
+                        workspaceRepository.executeCommand(id = workspaceId, command = command, timeoutMillis = 30_000)
+                    },
+                )
+            },
+            httpClient = get(),
         )
     }
 
@@ -114,6 +125,7 @@ val appModule = module {
             backgroundShellManager = get(),
             draftStore = get(),
             codeModeSessionManager = get(),
+            toolOutputStore = get(),
         )
     }
 }

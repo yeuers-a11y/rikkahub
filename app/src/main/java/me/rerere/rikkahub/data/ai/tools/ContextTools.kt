@@ -16,8 +16,8 @@ import kotlin.uuid.Uuid
 const val CONTEXT_SEARCH_TOOL_NAME = "context_search"
 const val CONTEXT_READ_TOOL_NAME = "context_read"
 
-/** 这两个工具本身读的就是索引，输出不能再进索引 */
-internal val CONTEXT_TOOL_NAMES = setOf(CONTEXT_SEARCH_TOOL_NAME, CONTEXT_READ_TOOL_NAME)
+/** 这几个工具本身读写的就是索引，输出不能再进索引 */
+internal val CONTEXT_TOOL_NAMES = setOf(CONTEXT_SEARCH_TOOL_NAME, CONTEXT_READ_TOOL_NAME, CONTEXT_INDEX_TOOL_NAME)
 
 private const val SEARCH_DEFAULT_LIMIT = 5
 private const val SEARCH_MAX_LIMIT = 10
@@ -155,6 +155,13 @@ internal fun formatSourceList(sources: List<ToolOutputSource>): String {
         appendLine("Indexed sources in this conversation (newest first):")
         sources.forEach { s ->
             appendLine("- ${s.id}: ${s.label} (${s.totalChars} chars, ${s.chunkCount} chunks, ${Instant.ofEpochMilli(s.createdAt)})")
+        }
+        val savings = contextIndexSavings(sources)
+        if (savings.sources > 0) {
+            appendLine(
+                "Indexing kept ${savings.savedChars} of ${savings.indexedChars} chars out of context " +
+                    "across ${savings.sources} outputs."
+            )
         }
     }.trimEnd()
 }

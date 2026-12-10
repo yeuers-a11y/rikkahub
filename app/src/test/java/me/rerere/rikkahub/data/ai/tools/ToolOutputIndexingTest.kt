@@ -435,4 +435,12 @@ internal class FakeToolOutputStore : ToolOutputStore {
     override suspend fun deleteConversation(conversationId: String) {
         entries.removeAll { it.conversationId == conversationId }
     }
+
+    override suspend fun recordContextChars(sourceId: String, contextChars: Int) {
+        val index = entries.indexOfFirst { it.source.id == sourceId }
+        if (index >= 0) {
+            val entry = entries[index]
+            entries[index] = entry.copy(source = entry.source.copy(contextChars = contextChars))
+        }
+    }
 }

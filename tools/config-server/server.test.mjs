@@ -397,6 +397,8 @@ test("toolHarness 默认开启，支持自定义下发并拦截非法阈值", ()
     codeMode: true,
     contextIndex: true,
     contextIndexThreshold: 16384,
+    mcpToolIdleTimeoutSeconds: 120,
+    mcpToolMaxTimeoutSeconds: 1800,
   });
   assert.deepEqual(validate(cleanedDefault), []);
 
@@ -409,6 +411,8 @@ test("toolHarness 默认开启，支持自定义下发并拦截非法阈值", ()
     codeMode: false,
     contextIndex: true,
     contextIndexThreshold: 16384,
+    mcpToolIdleTimeoutSeconds: 120,
+    mcpToolMaxTimeoutSeconds: 1800,
   });
   assert.deepEqual(validate(cleanedCustom), []);
 
@@ -447,6 +451,35 @@ test("toolHarness 默认开启，支持自定义下发并拦截非法阈值", ()
   const badIndexBool = baseConfig();
   badIndexBool.toolHarness = { contextIndex: "false" };
   assert.ok(validate(sanitize(badIndexBool)).some((error) => error.includes("contextIndex")));
+});
+
+test("toolHarness 下发 MCP 工具调用超时，拦截越界和总上限小于空闲超时", () => {
+  const custom = baseConfig();
+  custom.toolHarness = { mcpToolIdleTimeoutSeconds: 300, mcpToolMaxTimeoutSeconds: 7200 };
+  const cleaned = sanitize(custom);
+  assert.equal(cleaned.toolHarness.mcpToolIdleTimeoutSeconds, 300);
+  assert.equal(cleaned.toolHarness.mcpToolMaxTimeoutSeconds, 7200);
+  assert.deepEqual(validate(cleaned), []);
+
+  for (const bad of [5, 4000, 30.5, "120"]) {
+    const config = baseConfig();
+    config.toolHarness = { mcpToolIdleTimeoutSeconds: bad };
+    assert.ok(
+      validate(sanitize(config)).some((error) => error.includes("mcpToolIdleTimeoutSeconds")),
+      `空闲超时 ${bad} 应被拦截`,
+    );
+  }
+  for (const bad of [5, 100000, "1800"]) {
+    const config = baseConfig();
+    config.toolHarness = { mcpToolMaxTimeoutSeconds: bad };
+    assert.ok(
+      validate(sanitize(config)).some((error) => error.includes("mcpToolMaxTimeoutSeconds")),
+      `总上限 ${bad} 应被拦截`,
+    );
+  }
+  const inverted = baseConfig();
+  inverted.toolHarness = { mcpToolIdleTimeoutSeconds: 600, mcpToolMaxTimeoutSeconds: 300 };
+  assert.ok(validate(sanitize(inverted)).some((error) => error.includes("不能小于")));
 });
 
 // 地址里混进空白是复制粘贴时最常见的脏数据：空白会被编码成 %20 发出去，

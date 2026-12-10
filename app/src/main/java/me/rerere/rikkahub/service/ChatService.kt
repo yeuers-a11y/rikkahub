@@ -9,7 +9,6 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -25,12 +24,9 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.SerializationException
 import me.rerere.ai.agent.AgentEvent
 import me.rerere.ai.agent.AgentFinishReason
 import me.rerere.ai.agent.RetryAttempt
-import me.rerere.ai.agent.StreamTimeoutException
-import me.rerere.ai.agent.StreamTimeoutPhase
 import me.rerere.ai.agent.runAgent
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.BuiltInTools
@@ -40,7 +36,6 @@ import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.isEmptyInputMessage
-import me.rerere.ai.util.HttpException
 import me.rerere.common.android.Logging
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
@@ -50,8 +45,8 @@ import me.rerere.rikkahub.data.ai.ConversationMetaGenerator
 import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkahub.data.ai.TranslationHandler
 import me.rerere.rikkahub.data.ai.mcp.McpManager
-import me.rerere.rikkahub.data.ai.prompts.buildCompressPrompt
 import me.rerere.rikkahub.data.ai.tools.CodeModeSessionManager
+import me.rerere.rikkahub.data.ai.tools.ToolOutputStore
 import me.rerere.rikkahub.data.ai.tools.CodeModeStagedActionExecutor
 import me.rerere.rikkahub.data.ai.tools.InvalidMcpServerNamesException
 import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
@@ -74,7 +69,6 @@ import me.rerere.rikkahub.data.model.fork
 import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.model.getChatModelOf
 import me.rerere.rikkahub.data.model.getStoredAssistantOf
-import me.rerere.rikkahub.data.model.insertContextCheckpoint
 import me.rerere.rikkahub.data.model.isAwaitingToolApproval
 import me.rerere.rikkahub.data.model.lastContextTokens
 import me.rerere.rikkahub.data.model.localFileUrls
@@ -90,10 +84,6 @@ import me.rerere.rikkahub.data.model.withoutUnresumableToolCalls
 import me.rerere.rikkahub.data.repository.ConversationRepository
 import me.rerere.rikkahub.data.repository.FolderRepository
 import java.io.File
-import java.net.ConnectException
-import java.net.NoRouteToHostException
-import java.net.SocketTimeoutException
-import java.net.UnknownHostException
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.seconds
@@ -104,19 +94,6 @@ private const val TAG = "ChatService"
 
 // 一轮回复里连续调用工具可以跑很久，每隔这么久把已经执行完的步骤落一次库
 private val TurnCheckpointInterval = 30.seconds
-
-data class ChatError(
-    val id: Uuid = Uuid.random(),
-    val title: String? = null,
-    val error: Throwable,
-    val conversationId: Uuid? = null,
-    val timestamp: Long = System.currentTimeMillis(),
-    val solution: ChatErrorSolution? = null,
-)
-
-enum class ChatErrorSolution {
-    CheckFastModelSettings,
-}
 
 class ChatService(
     private val context: Application,
@@ -134,6 +111,7 @@ class ChatService(
     private val backgroundShellManager: BackgroundShellManager,
     private val draftStore: ChatDraftStore,
     private val codeModeSessionManager: CodeModeSessionManager,
+    private val toolOutputStore: ToolOutputStore,
 ) {
     /** 一次 agent 运行发给模型的消息，和回复要写进的节点 */
     private class ReplyTarget(val history: List<UIMessage>, val nodeId: Uuid) {
@@ -165,6 +143,13 @@ class ChatService(
         /** 重试后仍失败，已由助手消息直接向用户反馈错误详情（反馈文本不会再发给模型） */
         data object ErrorReported : TurnResult
     }
+
+    private val compressor = ConversationCompressor(
+        context = context,
+        settingsStore = settingsStore,
+        requestFactory = requestFactory,
+        toolOutputStore = toolOutputStore,
+    )
 
     private val conversationStore = object : ConversationStore {
         override suspend fun prepareWrite(): (Conversation) -> Conversation {
@@ -791,7 +776,7 @@ class ChatService(
                         is AgentEvent.Retrying -> {
                             stepRetries = event.attempt.retry
                             logRetry(event.attempt)
-                            session.processingStatus.value = retryStatus(event.attempt)
+                            session.processingStatus.value = chatRetryStatus(context, event.attempt)
                         }
 
                         is AgentEvent.Finished -> {
@@ -918,7 +903,7 @@ class ChatService(
             if (session.inbox.state.value.messages.isNotEmpty()) {
                 session.inbox.pause()
             }
-            val detail = formatErrorDetail(error)
+            val detail = formatChatErrorDetail(context, error)
             val feedbackText = if (retryCount > 0) {
                 context.getString(R.string.chat_generation_feedback_retried, retryCount, detail)
             } else {
@@ -955,45 +940,6 @@ class ChatService(
         }
     }
 
-    private fun formatErrorDetail(error: Throwable): String = when (error) {
-        is HttpException -> {
-            val message = error.message?.trim().orEmpty()
-            val code = error.statusCode
-            when {
-                code != null && message.isNotEmpty() && !message.startsWith("HTTP $code") -> "HTTP $code: $message"
-                message.isNotEmpty() -> message
-                code != null -> "HTTP $code"
-                else -> context.getString(R.string.chat_generation_error_service)
-            }
-        }
-
-        is UnknownHostException -> {
-            val reason = context.getString(R.string.chat_generation_network_unknown_host)
-            error.message?.takeIf { it.isNotBlank() }?.let { "$reason ($it)" } ?: reason
-        }
-
-        is StreamTimeoutException -> {
-            val reason = streamTimeoutReason(error.phase)
-            context.getString(
-                R.string.chat_generation_stream_timeout_detail,
-                reason,
-                error.timeout.inWholeSeconds.coerceAtLeast(1L),
-            )
-        }
-
-        is SocketTimeoutException, is TimeoutCancellationException -> {
-            val reason = context.getString(R.string.chat_generation_network_timeout)
-            error.message?.takeIf { it.isNotBlank() }?.let { "$reason ($it)" } ?: reason
-        }
-
-        is ConnectException, is NoRouteToHostException -> {
-            val reason = context.getString(R.string.chat_generation_network_unreachable)
-            error.message?.takeIf { it.isNotBlank() }?.let { "$reason ($it)" } ?: reason
-        }
-
-        else -> error.message?.trim()?.takeIf { it.isNotEmpty() } ?: error.javaClass.simpleName
-    }
-
     // 中途落库只是多一层保险，失败了不影响这一轮继续，结束时还会再存一次
     private suspend fun saveTurnCheckpoint(session: ConversationSession) {
         try {
@@ -1025,43 +971,6 @@ class ChatService(
             "Provider request failed, retrying in ${attempt.delay} (${attempt.retry}/${attempt.maxRetries})",
             attempt.cause,
         )
-    }
-
-    private fun retryStatus(attempt: RetryAttempt): String {
-        val reason = when (val cause = attempt.cause) {
-            is UnknownHostException -> context.getString(R.string.chat_generation_network_unknown_host)
-            is StreamTimeoutException -> streamTimeoutReason(cause.phase)
-            is SocketTimeoutException, is TimeoutCancellationException ->
-                context.getString(R.string.chat_generation_network_timeout)
-            is ConnectException, is NoRouteToHostException ->
-                context.getString(R.string.chat_generation_network_unreachable)
-            is SerializationException -> context.getString(R.string.chat_generation_error_stream_parse)
-            is HttpException -> when (val code = cause.statusCode) {
-                429 -> context.getString(R.string.chat_generation_error_rate_limited)
-                in 500..599 -> context.getString(R.string.chat_generation_error_server, code)
-                408 -> context.getString(R.string.chat_generation_network_timeout)
-                else -> context.getString(R.string.chat_generation_error_service)
-            }
-            else -> context.getString(R.string.chat_generation_network_disconnected)
-        }
-        return context.getString(
-            R.string.chat_generation_network_retrying,
-            reason,
-            attempt.retry,
-            attempt.maxRetries,
-        )
-    }
-
-    private fun streamTimeoutReason(phase: StreamTimeoutPhase): String = when (phase) {
-        StreamTimeoutPhase.FIRST_CHUNK,
-        StreamTimeoutPhase.NON_STREAMING,
-        -> context.getString(R.string.chat_generation_stream_first_chunk_timeout)
-
-        StreamTimeoutPhase.CHUNK_IDLE ->
-            context.getString(R.string.chat_generation_stream_idle_timeout)
-
-        StreamTimeoutPhase.SERVER_TOOL ->
-            context.getString(R.string.chat_generation_stream_server_tool_timeout)
     }
 
     private suspend fun finishInterruptedPendingTools(session: ConversationSession) {
@@ -1220,7 +1129,7 @@ class ChatService(
         val job = launchGenerationJob(conversationId = session.id, activity = SessionActivity.Compressing) {
             session.processingStatus.value = context.getString(R.string.chat_page_compressing)
             try {
-                insertCompressionCheckpoint(session, additionalPrompt, keepRecentMessages, clearSuggestions)
+                compressor.insertCheckpoint(session, additionalPrompt, keepRecentMessages, clearSuggestions)
                 deliver(Result.success(Unit))
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -1255,7 +1164,7 @@ class ChatService(
         session.setActivity(SessionActivity.Compressing)
         session.processingStatus.value = context.getString(R.string.chat_page_compressing)
         return try {
-            insertCompressionCheckpoint(
+            compressor.insertCheckpoint(
                 session = session,
                 additionalPrompt = "",
                 keepRecentMessages = 0,
@@ -1273,66 +1182,6 @@ class ChatService(
             // 被取消时任务槽可能已经换成别的任务，不能改它的状态
             if (currentCoroutineContext().isActive) session.setActivity(SessionActivity.Generating)
         }
-    }
-
-    /**
-     * 把上一个检查点之后、最近 [keepRecentMessages] 条之前的消息压缩成摘要检查点。
-     * 只在占着任务槽的任务里调用：期间别的生成开始时会先取消它，提交时不用再检查是否在生成。
-     */
-    private suspend fun insertCompressionCheckpoint(
-        session: ConversationSession,
-        additionalPrompt: String,
-        keepRecentMessages: Int,
-        clearSuggestions: Boolean,
-        midTurn: Boolean = false,
-    ) {
-        val conversation = session.state.value
-        val nodes = conversation.messageNodes
-        val checkpointIndex = nodes.indexOfLast { it.currentMessage.isContextCheckpoint }
-        // 压缩范围是 (checkpointIndex, endIndex)，之后的节点原样保留
-        val endIndex = nodes.size - keepRecentMessages.coerceAtLeast(0)
-        // 上一个检查点之后没有可压缩的消息
-        if (endIndex <= checkpointIndex + 1) {
-            throw IllegalStateException(
-                context.getString(
-                    if (keepRecentMessages > 0) {
-                        R.string.chat_page_compress_not_enough_messages
-                    } else {
-                        R.string.chat_page_compress_nothing_to_compress
-                    }
-                )
-            )
-        }
-        // 未完成的工具调用没有结果，请求会被服务端拒绝；压到检查点之前也再不会执行。
-        // 保留区里的不发给压缩请求，压缩后照常留在检查点之后，不用检查
-        check(nodes.subList(checkpointIndex + 1, endIndex).none { node ->
-            node.currentMessage.getTools().any { it.isPending || it.canResumeExecution }
-        }) { context.getString(R.string.chat_page_compress_handle_pending_tools) }
-
-        // 必须和对话用同一个模型、同一套请求组装，才能命中提示词缓存
-        val turn = requestFactory.createContext(settingsStore.awaitLoaded(), conversation)
-        val summary = requestFactory.generateCompressionSummary(
-            turn = turn,
-            messages = conversation.currentMessages.take(endIndex),
-            compressPrompt = buildCompressPrompt(
-                additionalPrompt = additionalPrompt,
-                locale = Locale.getDefault().displayName,
-                midTurn = midTurn,
-            ),
-        )
-
-        // 原消息原样保留，摘要插在压缩范围的最后一条消息之后。摘要生成期间对话可能已变化，
-        // 因此按节点定位插入到最新状态。
-        session.update { latest ->
-            val updated = latest.insertContextCheckpoint(
-                afterNodeId = nodes[endIndex - 1].id,
-                summary = summary,
-            ) ?: throw IllegalStateException(
-                context.getString(R.string.chat_page_compress_conversation_changed)
-            )
-            if (clearSuggestions) updated.copy(chatSuggestions = emptyList()) else updated
-        }
-        session.flush()
     }
 
     // ---- 聊天页配置 ----

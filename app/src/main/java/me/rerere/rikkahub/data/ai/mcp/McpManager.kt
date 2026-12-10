@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.ai.mcp
 
 import android.content.Context
+import android.util.Log
 import androidx.core.net.toUri
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
@@ -9,6 +10,15 @@ import io.ktor.client.plugins.contentnegotiation.ContentNegotiation
 import io.ktor.client.plugins.sse.SSE
 import io.ktor.serialization.kotlinx.json.json
 import io.modelcontextprotocol.kotlin.sdk.client.Client
+import io.modelcontextprotocol.kotlin.sdk.shared.RequestOptions
+import io.modelcontextprotocol.kotlin.sdk.types.BlobResourceContents
+import io.modelcontextprotocol.kotlin.sdk.types.GetPromptRequest
+import io.modelcontextprotocol.kotlin.sdk.types.GetPromptRequestParams
+import io.modelcontextprotocol.kotlin.sdk.types.ListResourceTemplatesRequest
+import io.modelcontextprotocol.kotlin.sdk.types.ListResourcesRequest
+import io.modelcontextprotocol.kotlin.sdk.types.ReadResourceRequest
+import io.modelcontextprotocol.kotlin.sdk.types.ReadResourceRequestParams
+import io.modelcontextprotocol.kotlin.sdk.types.TextResourceContents
 import io.modelcontextprotocol.kotlin.sdk.types.ImageContent
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import kotlinx.coroutines.CancellationException
@@ -42,6 +52,8 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import kotlin.io.encoding.Base64
 import kotlin.uuid.Uuid
+
+private const val TAG = "McpManager"
 
 /**
  * MCP 子系统的公共入口。
@@ -162,7 +174,7 @@ class McpManager(
         val parts = result.content.map { content ->
             when (content) {
                 is TextContent -> UIMessagePart.Text(content.text)
-                is ImageContent -> convertImageContentToFilePart(content)
+                is ImageContent -> saveImage(content.data, content.mimeType)
                 else -> UIMessagePart.Text(JsonInstant.encodeToString(content))
             }
         }
@@ -171,6 +183,103 @@ class McpManager(
         } else {
             parts
         }
+    }
+
+    /** 助手启用的、连接时声明了 resources 能力的服务器 */
+    fun getResourceServers(assistant: Assistant): List<McpServerConfig> =
+        enabledServersOf(assistant).filter { it.commonOptions.supportsResources }
+
+    private fun enabledServersOf(assistant: Assistant): List<McpServerConfig> =
+        settingsStore.settingsFlow.value.mcpServers
+            .filter { it.commonOptions.enable && it.id in assistant.mcpServers }
+
+    /** 列出服务器的资源和资源模板（resources/list、resources/templates/list，取全所有分页） */
+    suspend fun listResources(serverId: Uuid): McpResourceListing = runMcpRequest("resources/list") {
+        sessionRegistry.withConnectedClient(serverId) { client, _ ->
+            val options = RequestOptions(timeout = requestTimeout())
+            val resources = collectAllPages { cursor ->
+                val page = client.listResources(ListResourcesRequest(cursor.toPaginatedParams()), options)
+                page.resources to page.nextCursor
+            }
+            // 模板是可选的，老服务器不支持这个方法时只列资源
+            val templates = try {
+                collectAllPages { cursor ->
+                    val page = client.listResourceTemplates(
+                        ListResourceTemplatesRequest(cursor.toPaginatedParams()),
+                        options,
+                    )
+                    page.resourceTemplates to page.nextCursor
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "resources/templates/list failed on $serverId", e)
+                emptyList()
+            }
+            McpResourceListing(
+                resources = resources.map { it.toMcpResourceInfo() },
+                templates = templates.map { it.toMcpResourceTemplateInfo() },
+            )
+        }
+    }
+
+    /** 读取一个资源（resources/read）：文本原样返回，图片落盘成图片，其他二进制只给出类型和大小 */
+    suspend fun readResource(serverId: Uuid, uri: String): List<UIMessagePart> = runMcpRequest("resources/read") {
+        val contents = sessionRegistry.withConnectedClient(serverId) { client, _ ->
+            client.readResource(
+                ReadResourceRequest(ReadResourceRequestParams(uri = uri)),
+                RequestOptions(timeout = requestTimeout()),
+            ).contents
+        }
+        if (contents.isEmpty()) return@runMcpRequest listOf(UIMessagePart.Text("Resource $uri is empty."))
+        val withHeaders = contents.size > 1
+        contents.map { content ->
+            when (content) {
+                is TextResourceContents -> UIMessagePart.Text(
+                    if (withHeaders) resourceHeader(content) + "\n" + content.text else content.text
+                )
+
+                is BlobResourceContents -> {
+                    val mimeType = content.mimeType.orEmpty()
+                    if (mimeType.startsWith("image/")) {
+                        saveImage(content.blob, mimeType)
+                    } else {
+                        UIMessagePart.Text(
+                            "${resourceHeader(content)}\n[binary content omitted, about ${content.blob.length * 3 / 4} bytes]"
+                        )
+                    }
+                }
+
+                else -> UIMessagePart.Text("${resourceHeader(content)}\n[unsupported resource content]")
+            }
+        }
+    }
+
+    /** 按参数展开提示词模板（prompts/get），返回放进输入框的文本 */
+    suspend fun getPrompt(serverId: Uuid, name: String, arguments: Map<String, String>): String =
+        runMcpRequest("prompts/get") {
+            sessionRegistry.withConnectedClient(serverId) { client, _ ->
+                client.getPrompt(
+                    GetPromptRequest(
+                        GetPromptRequestParams(name = name, arguments = arguments.takeIf { it.isNotEmpty() })
+                    ),
+                    RequestOptions(timeout = requestTimeout()),
+                ).toInputText()
+            }
+        }
+
+    private fun requestTimeout() = settingsStore.settingsFlow.value.toolHarnessConfig.let {
+        McpToolTimeouts.of(it.mcpToolIdleTimeoutSeconds, it.mcpToolMaxTimeoutSeconds).idle
+    }
+
+    /** 和工具调用一样把失败统一成 ToolExecutionException，模型和界面看到的错误格式一致 */
+    private suspend fun <T> runMcpRequest(method: String, block: suspend () -> T): T = try {
+        block()
+    } catch (e: CancellationException) {
+        if (!currentCoroutineContext().isActive) throw e
+        throw classifyMcpCallFailure(method, e)
+    } catch (e: Exception) {
+        throw classifyMcpCallFailure(method, e)
     }
 
     suspend fun addClient(config: McpServerConfig) = sessionRegistry.addClient(config)
@@ -217,14 +326,14 @@ class McpManager(
         sessionRegistry.addClient(freshConfig)
     }
 
-    private suspend fun convertImageContentToFilePart(image: ImageContent): UIMessagePart.Image {
-        val bytes = Base64.decode(image.data)
+    private suspend fun saveImage(base64Data: String, mimeType: String): UIMessagePart.Image {
+        val bytes = Base64.decode(base64Data)
         val extension = android.webkit.MimeTypeMap.getSingleton()
-            .getExtensionFromMimeType(image.mimeType) ?: "bin"
+            .getExtensionFromMimeType(mimeType) ?: "bin"
         val entity = filesManager.saveUploadFromBytes(
             bytes = bytes,
             displayName = "mcp_image.$extension",
-            mimeType = image.mimeType,
+            mimeType = mimeType,
         )
         return UIMessagePart.Image(url = filesManager.getFile(entity).toUri().toString())
     }

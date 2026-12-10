@@ -54,6 +54,9 @@ data class RemoteToolHarness(
     val contextIndex: Boolean = true,
     // 同 onDemandThreshold，用 Long 接收防止异常大数让整份配置解码失败
     val contextIndexThreshold: Long = 16_384L,
+    // MCP 工具调用的空闲超时和总上限（秒），同样用 Long 接收
+    val mcpToolIdleTimeoutSeconds: Long = 120L,
+    val mcpToolMaxTimeoutSeconds: Long = 1_800L,
 )
 
 /**

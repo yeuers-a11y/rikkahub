@@ -114,6 +114,10 @@ data class ToolHarnessConfig(
     val contextIndex: Boolean = true,
     /** 工具输出进索引的字符数阈值 */
     val contextIndexThreshold: Int = 16 * 1024,
+    /** MCP 工具调用连续多少秒没有进度通知就判定超时；服务器每发一次 notifications/progress 重新计时 */
+    val mcpToolIdleTimeoutSeconds: Int = 120,
+    /** 单次 MCP 工具调用的总时长上限（秒），持续发进度也不能超过 */
+    val mcpToolMaxTimeoutSeconds: Int = 1800,
 )
 
 @Serializable

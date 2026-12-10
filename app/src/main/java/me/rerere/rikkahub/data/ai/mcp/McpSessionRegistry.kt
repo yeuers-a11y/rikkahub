@@ -17,7 +17,12 @@ import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.ClientCapabilities
 import io.modelcontextprotocol.kotlin.sdk.types.ElicitRequest
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
+import io.modelcontextprotocol.kotlin.sdk.types.ListToolsRequest
+import io.modelcontextprotocol.kotlin.sdk.types.ListPromptsRequest
 import io.modelcontextprotocol.kotlin.sdk.types.Method
+import io.modelcontextprotocol.kotlin.sdk.types.PaginatedRequestParams
+import io.modelcontextprotocol.kotlin.sdk.types.Prompt
+import io.modelcontextprotocol.kotlin.sdk.types.PromptListChangedNotification
 import io.modelcontextprotocol.kotlin.sdk.types.SubscriptionFilter
 import io.modelcontextprotocol.kotlin.sdk.types.Tool
 import io.modelcontextprotocol.kotlin.sdk.types.ToolListChangedNotification
@@ -170,7 +175,45 @@ internal class McpSessionRegistry(
         }
     }
 
-    suspend fun callTool(serverId: Uuid, toolName: String, args: JsonObject): CallToolResult {
+    suspend fun callTool(serverId: Uuid, toolName: String, args: JsonObject): CallToolResult =
+        withConnectedClient(serverId) { sdkClient, config ->
+            Log.i(TAG, "Calling tool $toolName on $serverId (${config.commonOptions.name})")
+            val harness = settingsStore.settingsFlow.value.toolHarnessConfig
+            val timeouts = McpToolTimeouts.of(harness.mcpToolIdleTimeoutSeconds, harness.mcpToolMaxTimeoutSeconds)
+            try {
+                // 长任务靠 notifications/progress 续命：带上 progressToken，每收到一次进度就重新计空闲时间；
+                // 等用户填写 elicitation 时暂停计时。SDK 自身的超时只作为总上限
+                withIdleTimeout(
+                    idleTimeout = timeouts.idle,
+                    isPaused = { elicitationBroker.pending.value.any { it.serverId == serverId } },
+                ) { touch ->
+                    sdkClient.callTool(
+                        request = CallToolRequest(
+                            params = CallToolRequestParams(name = toolName, arguments = args),
+                        ),
+                        options = RequestOptions(
+                            onProgress = { progress ->
+                                touch()
+                                Log.d(TAG, "Progress from $toolName: ${progress.progress}/${progress.total ?: "?"}")
+                            },
+                            timeout = timeouts.max,
+                        ),
+                    )
+                }
+            } catch (e: CancellationException) {
+                if (!currentCoroutineContext().isActive) throw e
+                throw IOException("MCP tool '$toolName' timed out or was cancelled: ${e.message ?: "timeout"}", e)
+            }
+        }
+
+    /**
+     * 拿到已连接的 SDK Client 执行一次请求：先确保 OAuth 令牌新鲜（令牌变了就重连），
+     * 失败时若是授权失效，把状态标成需要授权。工具调用、读资源、取提示词都走这里。
+     */
+    suspend fun <T> withConnectedClient(
+        serverId: Uuid,
+        block: suspend (client: Client, config: McpServerConfig) -> T,
+    ): T {
         val session = sessions[serverId]
             ?: throw McpClientUnavailableException("No MCP session for server $serverId")
         val freshConfig = withTimeout(MCP_TOKEN_REFRESH_TIMEOUT) {
@@ -184,17 +227,10 @@ internal class McpSessionRegistry(
         val sdkClient = session.client
             ?: throw McpClientUnavailableException("MCP client $serverId is not connected")
         val config = session.connectedConfig ?: session.config
-        Log.i(TAG, "Calling tool $toolName on $serverId (${config.commonOptions.name})")
         return try {
-            sdkClient.callTool(
-                request = CallToolRequest(
-                    params = CallToolRequestParams(name = toolName, arguments = args),
-                ),
-                options = RequestOptions(timeout = 120.seconds),
-            )
+            block(sdkClient, config)
         } catch (e: CancellationException) {
-            if (!currentCoroutineContext().isActive) throw e
-            throw IOException("MCP tool '$toolName' timed out or was cancelled: ${e.message ?: "timeout"}", e)
+            throw e
         } catch (e: Exception) {
             if (oauthCoordinator.needsAuthorization(config, e)) {
                 statusStore.update(config.id, McpStatus.NeedsAuthorization)
@@ -357,8 +393,31 @@ internal class McpSessionRegistry(
         sdkClient: Client,
         connectionConfig: McpServerConfig,
     ): McpServerConfig {
-        val serverTools = sdkClient.listTools().tools
+        val serverTools = collectAllPages { cursor ->
+            val page = sdkClient.listTools(ListToolsRequest(cursor?.let { PaginatedRequestParams(cursor = it) }))
+            page.tools to page.nextCursor
+        }
         Log.i(TAG, "Synced ${serverTools.size} tools from ${connectionConfig.id}")
+        val capabilities = sdkClient.serverCapabilities
+        val supportsResources = capabilities?.resources != null
+        // 提示词只是输入栏里的快捷项，拉取失败不影响连接，沿用上次同步的结果
+        val serverPrompts = if (capabilities?.prompts != null) {
+            try {
+                collectAllPages { cursor ->
+                    val page = sdkClient.listPrompts(
+                        ListPromptsRequest(cursor?.let { PaginatedRequestParams(cursor = it) })
+                    )
+                    page.prompts to page.nextCursor
+                }.map { it.toMcpPrompt() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to list prompts from ${connectionConfig.id}", e)
+                null
+            }
+        } else {
+            emptyList()
+        }
         var updatedConfig = connectionConfig
         settingsStore.update { old ->
             old.copy(
@@ -369,7 +428,13 @@ internal class McpSessionRegistry(
                         serverTools = serverTools,
                         allowedTools = storedConfig.commonOptions.allowedTools,
                     )
-                    storedConfig.clone(commonOptions = storedConfig.commonOptions.copy(tools = tools))
+                    storedConfig.clone(
+                        commonOptions = storedConfig.commonOptions.copy(
+                            tools = tools,
+                            supportsResources = supportsResources,
+                            prompts = serverPrompts ?: storedConfig.commonOptions.prompts,
+                        )
+                    )
                         .also { updatedConfig = it }
                 }
             )
@@ -391,13 +456,27 @@ internal class McpSessionRegistry(
             scheduleToolResync(session, sdkClient)
             CompletableDeferred(Unit)
         }
+        // 提示词列表和工具列表一起重新同步
+        sdkClient.setNotificationHandler<PromptListChangedNotification>(
+            Method.Defined.NotificationsPromptsListChanged,
+        ) {
+            scheduleToolResync(session, sdkClient)
+            CompletableDeferred(Unit)
+        }
     }
 
     @OptIn(ExperimentalMcpApi::class)
     private fun startToolListSubscription(session: McpSession, sdkClient: Client) {
         session.listenJob?.cancel()
         session.listenJob = null
-        if (sdkClient.serverCapabilities?.tools?.listChanged != true) return
+        val capabilities = sdkClient.serverCapabilities
+        val toolsListChanged = capabilities?.tools?.listChanged == true
+        val promptsListChanged = capabilities?.prompts?.listChanged == true
+        if (!toolsListChanged && !promptsListChanged) return
+        val filter = SubscriptionFilter(
+            toolsListChanged = true.takeIf { toolsListChanged },
+            promptsListChanged = true.takeIf { promptsListChanged },
+        )
 
         val serverName = session.config.commonOptions.name
         session.listenJob = appScope.launch {
@@ -406,11 +485,11 @@ internal class McpSessionRegistry(
                 val startedAt = System.currentTimeMillis()
                 var honored = true
                 try {
-                    sdkClient.listen(SubscriptionFilter(toolsListChanged = true)) { acknowledged ->
-                        honored = acknowledged.toolsListChanged == true
+                    sdkClient.listen(filter) { acknowledged ->
+                        honored = acknowledged.toolsListChanged == true || acknowledged.promptsListChanged == true
                     }
                     if (!honored) {
-                        Log.i(TAG, "Server $serverName declined tools/list_changed subscription")
+                        Log.i(TAG, "Server $serverName declined list_changed subscription")
                         return@launch
                     }
                     // 服务器主动结束订阅：短时间内反复结束视为异常，避免无限重连
@@ -732,3 +811,17 @@ private fun extractMetaStringList(meta: JsonObject?, key: String): List<String> 
     val array = meta?.get(key) as? JsonArray ?: return emptyList()
     return array.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf(String::isNotEmpty) }.distinct()
 }
+
+internal fun Prompt.toMcpPrompt(): McpPrompt = McpPrompt(
+    name = name,
+    title = title?.trim()?.takeIf { it.isNotEmpty() },
+    description = description?.trim()?.takeIf { it.isNotEmpty() },
+    arguments = arguments.orEmpty().map { argument ->
+        McpPromptArgument(
+            name = argument.name,
+            title = argument.title?.trim()?.takeIf { it.isNotEmpty() },
+            description = argument.description?.trim()?.takeIf { it.isNotEmpty() },
+            required = argument.required == true,
+        )
+    },
+)

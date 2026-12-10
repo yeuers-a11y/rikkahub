@@ -14,7 +14,33 @@ data class McpCommonOptions(
     // 非 null 时作为后台下发的工具白名单：仅允许启用列表中的工具（含空集=全禁用）；null 表示不限制
     val allowedTools: Set<String>? = null,
     val oauth: McpOAuthState? = null,
+    // 服务器连接时声明了 resources 能力：助手据此提供 mcp_list_resources / mcp_read_resource。
+    // 和 tools 一样持久化，重连期间工具定义不变，不打断 Prompt Cache
+    val supportsResources: Boolean = false,
+    // 服务器提供的提示词模板（prompts/list），输入栏的快捷菜单里可以直接选用
+    val prompts: List<McpPrompt> = emptyList(),
 )
+
+/** MCP 服务器提供的提示词模板（prompts/list 的一项） */
+@Serializable
+data class McpPrompt(
+    val name: String,
+    val title: String? = null,
+    val description: String? = null,
+    val arguments: List<McpPromptArgument> = emptyList(),
+) {
+    val displayName: String get() = title?.takeIf { it.isNotBlank() } ?: name
+}
+
+@Serializable
+data class McpPromptArgument(
+    val name: String,
+    val title: String? = null,
+    val description: String? = null,
+    val required: Boolean = false,
+) {
+    val displayName: String get() = title?.takeIf { it.isNotBlank() } ?: name
+}
 
 /**
  * OAuth 2.1 授权状态，遵循 MCP 授权规范 (2026-07-28)。

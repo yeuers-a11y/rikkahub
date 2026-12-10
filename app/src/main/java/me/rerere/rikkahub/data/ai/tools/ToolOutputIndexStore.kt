@@ -13,7 +13,7 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "ToolOutputIndexStore"
 private const val DB_NAME = "tool_output_index"
-private const val DB_VERSION = 1
+private const val DB_VERSION = 2
 
 /** 索引只是上下文的延伸，不进备份；超过这个天数的来源在打开数据库时清掉，兜住没走删除流程的会话 */
 private const val RETENTION_MILLIS = 30L * 24 * 60 * 60 * 1000
@@ -33,20 +33,28 @@ private const val SUBSTRING_MAX_CANDIDATES = 2_000
  * tool_output_fts 存块的标题和正文；tool_output_chunk 是普通表，记录每个 FTS 行属于哪个来源、哪个会话、第几块，
  * 按会话删除和按块号读取都先经它定位 rowid，避免扫描 FTS 虚表。
  */
-internal class ToolOutputIndexStore(private val context: Context) : ToolOutputStore {
+internal class ToolOutputIndexStore(
+    private val context: Context,
+    private val databaseName: String = DB_NAME,
+    private val clockMillis: () -> Long = System::currentTimeMillis,
+) : ToolOutputStore {
 
     private val writeMutex = Mutex()
 
     private val helper: SupportSQLiteOpenHelper by lazy {
         SQLiteConfiguration.openHelperFactory(context).create(
             SupportSQLiteOpenHelper.Configuration.builder(context)
-                .name(DB_NAME)
+                .name(databaseName)
                 .callback(object : SupportSQLiteOpenHelper.Callback(DB_VERSION) {
                     override fun onCreate(db: SupportSQLiteDatabase) = createTables(db)
 
                     override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
-                        dropTables(db)
-                        createTables(db)
+                        // 1 -> 2：来源表加上下文字符数，用于统计省下的上下文；已索引的内容保留
+                        if (oldVersion < 2) {
+                            db.execSQL(
+                                "ALTER TABLE tool_output_source ADD COLUMN context_chars INTEGER NOT NULL DEFAULT 0"
+                            )
+                        }
                     }
 
                     override fun onDowngrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -63,6 +71,9 @@ internal class ToolOutputIndexStore(private val context: Context) : ToolOutputSt
     }
 
     private val db: SupportSQLiteDatabase get() = helper.writableDatabase
+
+    /** 测试用：关闭数据库连接，再次访问时重新打开 */
+    internal fun close() = helper.close()
 
     override suspend fun index(
         conversationId: String,
@@ -81,7 +92,7 @@ internal class ToolOutputIndexStore(private val context: Context) : ToolOutputSt
                     INSERT INTO tool_output_source(id, conversation_id, tool_name, label, total_chars, chunk_count, created_at)
                     VALUES (?, ?, ?, ?, ?, ?, ?)
                     """.trimIndent(),
-                    arrayOf<Any?>(sourceId, conversationId, toolName, label, totalChars, chunks.size, System.currentTimeMillis())
+                    arrayOf<Any?>(sourceId, conversationId, toolName, label, totalChars, chunks.size, clockMillis())
                 )
                 chunks.forEach { chunk ->
                     database.execSQL(
@@ -176,8 +187,12 @@ internal class ToolOutputIndexStore(private val context: Context) : ToolOutputSt
             """.trimIndent(),
             args.toTypedArray()
         ).use { it.readHits() }
-        // 候选块都已经包含检索词，这里只排序，不能把每块都有的词当作无效词去掉
-        return rankTexts(candidates.map { it.title + "\n" + it.text }, terms, limit, ignoreUbiquitous = false)
+        // 候选块都已经包含检索词，这里只排序，不能把每块都有的词当作无效词去掉。
+        // 打分只认词首命中（"log" 不算命中 catalog），词中间的命中得 0 分，排在有分的后面而不是丢掉
+        val ranked = rankTexts(candidates.map { it.title + "\n" + it.text }, terms, limit, ignoreUbiquitous = false)
+        val rankedSet = ranked.toSet()
+        return (ranked + candidates.indices.filterNot { it in rankedSet })
+            .take(limit)
             .map { candidates[it] }
     }
 
@@ -221,7 +236,7 @@ internal class ToolOutputIndexStore(private val context: Context) : ToolOutputSt
     override suspend fun sources(conversationId: String): List<ToolOutputSource> = withContext(Dispatchers.IO) {
         db.query(
             """
-            SELECT id, tool_name, label, total_chars, chunk_count, created_at
+            SELECT id, tool_name, label, total_chars, chunk_count, created_at, context_chars
             FROM tool_output_source
             WHERE conversation_id = ?
             ORDER BY created_at DESC
@@ -238,10 +253,20 @@ internal class ToolOutputIndexStore(private val context: Context) : ToolOutputSt
                             totalChars = cursor.getInt(3),
                             chunkCount = cursor.getInt(4),
                             createdAt = cursor.getLong(5),
+                            contextChars = cursor.getInt(6),
                         )
                     )
                 }
             }
+        }
+    }
+
+    override suspend fun recordContextChars(sourceId: String, contextChars: Int) = withContext(Dispatchers.IO) {
+        writeMutex.withLock {
+            db.execSQL(
+                "UPDATE tool_output_source SET context_chars = ? WHERE id = ?",
+                arrayOf<Any?>(contextChars, sourceId)
+            )
         }
     }
 
@@ -272,7 +297,7 @@ internal class ToolOutputIndexStore(private val context: Context) : ToolOutputSt
     }
 
     private fun pruneExpired(database: SupportSQLiteDatabase) {
-        val cutoff = System.currentTimeMillis() - RETENTION_MILLIS
+        val cutoff = clockMillis() - RETENTION_MILLIS
         val expired = database.query(
             "SELECT id FROM tool_output_source WHERE created_at < ?",
             arrayOf<Any>(cutoff)
@@ -307,7 +332,8 @@ internal class ToolOutputIndexStore(private val context: Context) : ToolOutputSt
                 label TEXT NOT NULL,
                 total_chars INTEGER NOT NULL,
                 chunk_count INTEGER NOT NULL,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                context_chars INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
         )
