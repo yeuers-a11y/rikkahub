@@ -92,6 +92,13 @@ class ChatToolFactory(
                 addAll(createConversationTools(conversationRepository, assistant.id))
             }
             addAll(workspaceTools)
+            addAll(
+                createMcpResourceTools(
+                    servers = mcpManager.getResourceServers(assistant),
+                    listResources = mcpManager::listResources,
+                    readResource = mcpManager::readResource,
+                )
+            )
             if (settings.toolHarnessConfig.contextIndex) {
                 addAll(createContextTools(toolOutputStore, conversationId))
             }

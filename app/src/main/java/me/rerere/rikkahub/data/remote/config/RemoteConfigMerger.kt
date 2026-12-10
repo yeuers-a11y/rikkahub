@@ -285,6 +285,9 @@ object RemoteConfigMerger {
             headers = headers.map { it.name to it.value },
             tools = updatedTools,
             allowedTools = allowedTools,
+            // 服务器能力和提示词来自连接时的同步，和工具定义一样保留
+            supportsResources = existing?.commonOptions?.supportsResources ?: false,
+            prompts = existing?.commonOptions?.prompts.orEmpty(),
         )
         return when (type) {
             RemoteMcpType.SSE -> McpServerConfig.SseTransportServer(
