@@ -57,6 +57,7 @@ class ChatToolFactory(
     private val filesManager: FilesManager,
     internal val codeModeSessionManager: CodeModeSessionManager,
     private val toolOutputStore: ToolOutputStore,
+    private val remoteToolOutputCleaner: RemoteToolOutputCleaner,
 ) {
     suspend fun createTools(
         settings: Settings,
@@ -330,7 +331,8 @@ class ChatToolFactory(
 
         is OutputTruncationMode.RemoteSsh -> {
             val fileName = "${Uuid.random()}.txt"
-            val remotePath = "${mode.workspaceDir.trimEnd('/')}/.code_mode_cache/tool_outputs/$fileName"
+            val remoteDir = "${mode.workspaceDir.trimEnd('/')}/.code_mode_cache/tool_outputs"
+            val remotePath = "$remoteDir/$fileName"
             val saved = runCatching {
                 workspaceRepository.writeAbsoluteText(
                     id = mode.workspaceId,
@@ -344,6 +346,8 @@ class ChatToolFactory(
             }.getOrDefault(false)
             if (saved) {
                 Log.i(TAG, "saveFullOutput(ssh): saved ${fullText.length} chars to $remotePath")
+                // 远端副本没人回收，写完顺带清理过期的
+                remoteToolOutputCleaner.onSaved(mode.workspaceId, remoteDir)
                 SavedOutput(
                     buildList {
                         add("Full output saved to remote workspace: $remotePath")
