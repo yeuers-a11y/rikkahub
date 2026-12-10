@@ -351,25 +351,78 @@ internal fun buildOutline(chunks: List<ToolOutputChunk>, maxLines: Int = OUTLINE
     return lines.take(head) + "… (${lines.size - head - 3} more sections)" + lines.takeLast(3)
 }
 
-/** 从命中里按预算挑块，按块号排好；没有命中时从开头取 */
+/**
+ * 不依赖 FTS5 的 BM25 打分：按小写子串数出现次数，英文词同样能前缀命中（"config" 命中 configuration）。
+ * 每块都出现的词（如日志里每行都有的"订单"）区分不了块，默认忽略（[ignoreUbiquitous]）；
+ * 返回得分大于 0 的下标，分高的在前。
+ *
+ * 首次返回相关块时用它：块都在内存里，不受分词器和 SQL 的影响；context_search 在 FTS5 没结果时也退回到它。
+ */
+internal fun rankTexts(
+    texts: List<String>,
+    terms: List<String>,
+    limit: Int = Int.MAX_VALUE,
+    ignoreUbiquitous: Boolean = true,
+): List<Int> {
+    if (texts.isEmpty() || terms.isEmpty()) return emptyList()
+    val lowered = texts.map { it.lowercase() }
+    val avgLen = lowered.sumOf { it.length }.toDouble() / lowered.size
+    val k1 = 1.2
+    val b = 0.75
+    val scores = DoubleArray(lowered.size)
+    for (term in terms.map { it.lowercase() }.distinct()) {
+        val tf = IntArray(lowered.size) { countOccurrences(lowered[it], term) }
+        val df = tf.count { it > 0 }
+        if (df == 0 || (ignoreUbiquitous && df == lowered.size && lowered.size > 1)) continue
+        val idf = kotlin.math.ln(1.0 + (lowered.size - df + 0.5) / (df + 0.5))
+        for (i in lowered.indices) {
+            if (tf[i] == 0) continue
+            val norm = tf[i] * (k1 + 1) / (tf[i] + k1 * (1 - b + b * lowered[i].length / avgLen))
+            scores[i] += idf * norm
+        }
+    }
+    return scores.indices
+        .filter { scores[it] > 0.0 }
+        .sortedByDescending { scores[it] }
+        .take(limit)
+}
+
+private fun countOccurrences(text: String, term: String): Int {
+    if (term.isEmpty()) return 0
+    var count = 0
+    var from = text.indexOf(term)
+    while (from >= 0) {
+        count++
+        from = text.indexOf(term, from + term.length)
+    }
+    return count
+}
+
+/**
+ * 挑出放进上下文的块：先用用户提问里的词打分，一块都没命中再用调用参数里的词，
+ * 按 [budgetChars] 预算取，最后按块号排好；都没命中时从开头取。
+ * 第二个返回值表示是否真的命中了。
+ */
 internal fun selectRelevantChunks(
-    hits: List<ToolOutputHit>,
     chunks: List<ToolOutputChunk>,
+    hint: HintTerms,
     budgetChars: Int = CONTEXT_RELEVANT_BUDGET_CHARS,
 ): Pair<List<ToolOutputChunk>, Boolean> {
-    val byIndex = chunks.associateBy { it.index }
-    val matched = hits.mapNotNull { byIndex[it.chunkIndex] }.distinctBy { it.index }
-    val candidates = matched.ifEmpty { chunks }
+    val texts = chunks.map { it.title + "\n" + it.text }
+    val ranked = rankTexts(texts, hint.fromUser, limit = 8)
+        .ifEmpty { rankTexts(texts, hint.fromArguments, limit = 8) }
+        .map { chunks[it] }
+    val candidates = ranked.ifEmpty { chunks }
     val picked = mutableListOf<ToolOutputChunk>()
     var used = 0
     for (chunk in candidates) {
         if (picked.isNotEmpty() && used + chunk.text.length > budgetChars) {
-            if (matched.isEmpty()) break else continue
+            if (ranked.isEmpty()) break else continue
         }
         picked += chunk
         used += chunk.text.length
     }
-    return picked.sortedBy { it.index } to matched.isNotEmpty()
+    return picked.sortedBy { it.index } to ranked.isNotEmpty()
 }
 
 internal fun formatIndexedOutput(
@@ -423,8 +476,17 @@ internal fun formatIndexedOutput(
 internal fun jsonShapeOf(text: String): String? =
     parseJsonContainer(text)?.let { truncateStructuredJson(it, maxChars = JSON_SHAPE_MAX_CHARS) }
 
-/** 检索提示词：用户最新的消息加上本次调用参数里的字符串值 */
-internal fun buildHintQuery(userText: String, arguments: JsonElement?): ToolOutputQuery {
+/** 挑选相关块用的检索词：[fromUser] 来自用户最新的消息，[fromArguments] 来自本次调用参数里的字符串值 */
+data class HintTerms(
+    val fromUser: List<String>,
+    val fromArguments: List<String>,
+)
+
+/**
+ * 用户的提问最能说明要找什么，优先用它。调用参数只在提问一个词都没命中时兜底：
+ * 参数里常有文件路径、仓库名这类词，输出开头往往原样回显，按它们挑选会把回显的那一小块排到最前面。
+ */
+internal fun buildHintTerms(userText: String, arguments: JsonElement?): HintTerms {
     val argText = buildString {
         fun walk(element: JsonElement?) {
             when (element) {
@@ -436,9 +498,10 @@ internal fun buildHintQuery(userText: String, arguments: JsonElement?): ToolOutp
         }
         walk(arguments)
     }
-    // 调用参数更贴近这次要找的东西，排在前面，先占检索词名额
-    val terms = extractQueryTerms("$argText\n$userText", keepSingleCjk = false)
-    return ToolOutputQuery(terms = terms, matchAll = false)
+    return HintTerms(
+        fromUser = extractQueryTerms(userText, keepSingleCjk = false),
+        fromArguments = extractQueryTerms(argText, keepSingleCjk = false),
+    )
 }
 
 /** 来源标签：工具名加参数摘要，列出来源时给模型认 */

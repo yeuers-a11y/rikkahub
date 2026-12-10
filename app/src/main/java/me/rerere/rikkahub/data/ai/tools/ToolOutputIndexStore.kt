@@ -21,6 +21,10 @@ private const val RETENTION_MILLIS = 30L * 24 * 60 * 60 * 1000
 /** 每个会话最多保留这么多份来源，超出时删最早的 */
 private const val MAX_SOURCES_PER_CONVERSATION = 64
 
+/** 子串兜底检索最多用几个词、最多取多少候选块再打分 */
+private const val SUBSTRING_MAX_TERMS = 8
+private const val SUBSTRING_MAX_CANDIDATES = 2_000
+
 /**
  * 工具输出索引，单独一个数据库文件，不和聊天数据库混在一起：
  * 不进备份、不需要 Room 迁移，坏了直接删掉重建也不丢聊天记录。
@@ -107,7 +111,21 @@ internal class ToolOutputIndexStore(private val context: Context) : ToolOutputSt
         sourceId: String?,
         limit: Int,
     ): List<ToolOutputHit> = withContext(Dispatchers.IO) {
-        val match = query.toFtsMatch() ?: return@withContext emptyList()
+        if (query.terms.isEmpty()) return@withContext emptyList()
+        val ftsHits = runCatching { ftsSearch(conversationId, query, sourceId, limit) }
+            .onFailure { Log.w(TAG, "fts search failed, using substring fallback: ${query.terms}", it) }
+            .getOrDefault(emptyList())
+        // 分词器切法和检索词对不上（或 FTS 出错）时，退回按子串查找，保证写进去的内容总能找回来
+        ftsHits.ifEmpty { substringSearch(conversationId, query, sourceId, limit) }
+    }
+
+    private fun ftsSearch(
+        conversationId: String,
+        query: ToolOutputQuery,
+        sourceId: String?,
+        limit: Int,
+    ): List<ToolOutputHit> {
+        val match = query.toFtsMatch() ?: return emptyList()
         val sourceFilter = if (sourceId != null) "AND c.source_id = ?" else ""
         val args = buildList<Any> {
             add(match)
@@ -115,35 +133,65 @@ internal class ToolOutputIndexStore(private val context: Context) : ToolOutputSt
             if (sourceId != null) add(sourceId)
             add(limit)
         }
-        runCatching {
-            db.query(
-                """
-                SELECT c.source_id, c.chunk_index, f.title, f.text
-                FROM tool_output_fts AS f
-                JOIN tool_output_chunk AS c ON c.fts_rowid = f.rowid
-                WHERE tool_output_fts MATCH ? AND c.conversation_id = ? $sourceFilter
-                ORDER BY f.rank
-                LIMIT ?
-                """.trimIndent(),
-                args.toTypedArray()
-            ).use { cursor ->
-                buildList {
-                    while (cursor.moveToNext()) {
-                        add(
-                            ToolOutputHit(
-                                sourceId = cursor.getString(0),
-                                chunkIndex = cursor.getInt(1),
-                                title = cursor.getString(2),
-                                text = cursor.getString(3),
-                            )
-                        )
-                    }
-                }
+        return db.query(
+            """
+            SELECT c.source_id, c.chunk_index, f.title, f.text
+            FROM tool_output_fts AS f
+            JOIN tool_output_chunk AS c ON c.fts_rowid = f.rowid
+            WHERE tool_output_fts MATCH ? AND c.conversation_id = ? $sourceFilter
+            ORDER BY f.rank
+            LIMIT ?
+            """.trimIndent(),
+            args.toTypedArray()
+        ).use { it.readHits() }
+    }
+
+    private fun substringSearch(
+        conversationId: String,
+        query: ToolOutputQuery,
+        sourceId: String?,
+        limit: Int,
+    ): List<ToolOutputHit> {
+        val terms = query.terms.take(SUBSTRING_MAX_TERMS)
+        val sourceFilter = if (sourceId != null) "AND c.source_id = ?" else ""
+        val likeClause = terms.joinToString(if (query.matchAll) " AND " else " OR ", prefix = "(", postfix = ")") {
+            "(f.text LIKE ? ESCAPE '\\' OR f.title LIKE ? ESCAPE '\\')"
+        }
+        val args = buildList<Any> {
+            add(conversationId)
+            if (sourceId != null) add(sourceId)
+            terms.forEach { term ->
+                val pattern = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+                add(pattern)
+                add(pattern)
             }
-        }.onFailure {
-            // 查询语法出错时不让工具调用失败，当作没有命中
-            Log.w(TAG, "search failed: $match", it)
-        }.getOrDefault(emptyList())
+        }
+        val candidates = db.query(
+            """
+            SELECT c.source_id, c.chunk_index, f.title, f.text
+            FROM tool_output_chunk AS c
+            JOIN tool_output_fts AS f ON f.rowid = c.fts_rowid
+            WHERE c.conversation_id = ? $sourceFilter AND $likeClause
+            LIMIT $SUBSTRING_MAX_CANDIDATES
+            """.trimIndent(),
+            args.toTypedArray()
+        ).use { it.readHits() }
+        // 候选块都已经包含检索词，这里只排序，不能把每块都有的词当作无效词去掉
+        return rankTexts(candidates.map { it.title + "\n" + it.text }, terms, limit, ignoreUbiquitous = false)
+            .map { candidates[it] }
+    }
+
+    private fun android.database.Cursor.readHits(): List<ToolOutputHit> = buildList {
+        while (moveToNext()) {
+            add(
+                ToolOutputHit(
+                    sourceId = getString(0),
+                    chunkIndex = getInt(1),
+                    title = getString(2),
+                    text = getString(3),
+                )
+            )
+        }
     }
 
     override suspend fun read(
