@@ -19,6 +19,8 @@ data class McpCommonOptions(
     val supportsResources: Boolean = false,
     // 服务器提供的提示词模板（prompts/list），输入栏的快捷菜单里可以直接选用
     val prompts: List<McpPrompt> = emptyList(),
+    // 服务器通过 Skills 扩展（SEP-2640）提供的技能清单；内容按需用 resources/read 读取并校验
+    val skills: List<McpSkill> = emptyList(),
 )
 
 /** MCP 服务器提供的提示词模板（prompts/list 的一项） */

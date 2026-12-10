@@ -92,7 +92,7 @@ fun createSkillTools(
     )
 }
 
-private fun String.escapeXml(): String = buildString(length) {
+internal fun String.escapeXml(): String = buildString(length) {
     for (c in this@escapeXml) {
         when (c) {
             '&' -> append("&amp;")

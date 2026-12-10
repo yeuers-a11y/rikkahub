@@ -52,7 +52,9 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.put
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.data.datastore.SettingsStore
@@ -74,6 +76,9 @@ private const val RECONNECT_JITTER = 0.25
 private const val RECOVERY_THROTTLE_MS = 10_000L
 private val MCP_CONNECT_TIMEOUT = 45.seconds
 private val MCP_TOKEN_REFRESH_TIMEOUT = 30.seconds
+private val MCP_EXTENSION_REQUEST_TIMEOUT = 30.seconds
+// skills/list 分页上限，防止服务器一直返回游标
+private const val MAX_SKILL_LIST_PAGES = 50
 
 // clientInfo 标识客户端应用本身；2026-07-28 起随每个请求的 _meta 发送
 internal const val MCP_CLIENT_NAME = "Work"
@@ -146,6 +151,7 @@ internal class McpSessionRegistry(
 ) {
     private val sessions = ConcurrentHashMap<Uuid, McpSession>()
     private val lastRecoveryAt = AtomicLong(0L)
+    private val extensionRequester = McpExtensionRequester(httpClient)
 
     fun getClient(configId: Uuid): Client? = sessions[configId]?.client
 
@@ -357,6 +363,7 @@ internal class McpSessionRegistry(
 
             val sdkClient = createSdkClient(session)
             val transport = createTransport(config)
+            sdkClient.httpTransport = transport as? StreamableHttpClientTransport
             installTransportCallbacks(config, sdkClient, transport)
             installToolListChangedHandler(session, sdkClient)
 
@@ -466,6 +473,8 @@ internal class McpSessionRegistry(
         } else {
             emptyList()
         }
+        // 技能清单拉取失败同样不影响连接，沿用上次的结果
+        val serverSkills = fetchSkills(sdkClient, connectionConfig)
         var updatedConfig = connectionConfig
         settingsStore.update { old ->
             old.copy(
@@ -481,6 +490,7 @@ internal class McpSessionRegistry(
                             tools = tools,
                             supportsResources = supportsResources,
                             prompts = serverPrompts ?: storedConfig.commonOptions.prompts,
+                            skills = serverSkills ?: storedConfig.commonOptions.skills,
                         )
                     )
                         .also { updatedConfig = it }
@@ -489,6 +499,68 @@ internal class McpSessionRegistry(
         }
         session.config = updatedConfig
         return updatedConfig
+    }
+
+    /**
+     * 拉取 Skills 扩展的技能清单（skills/list，取全所有分页）。
+     * 服务器没声明扩展时返回空列表；拉取失败返回 null，由调用方沿用旧结果。
+     */
+    private suspend fun fetchSkills(sdkClient: Client, config: McpServerConfig): List<McpSkill>? {
+        val client = sdkClient as? WorkMcpClient ?: return emptyList()
+        if (!client.supportsExtension(MCP_SKILLS_EXTENSION) || client.httpTransport == null) return emptyList()
+        return try {
+            val skills = mutableListOf<McpSkill>()
+            var cursor: String? = null
+            var pages = 0
+            do {
+                val params = buildJsonObject { cursor?.let { put("cursor", it) } }
+                val result = extensionRequester.request(
+                    client = client,
+                    url = config.serverUrl,
+                    extraHeaders = config.resolvedHeaders(),
+                    method = MCP_SKILLS_LIST_METHOD,
+                    params = params,
+                    timeout = MCP_EXTENSION_REQUEST_TIMEOUT,
+                )
+                val page = parseSkillsListResult(result)
+                if (page.skipped.isNotEmpty()) {
+                    Log.w(TAG, "Skipped invalid skills from ${config.id}: ${page.skipped.joinToString("; ")}")
+                }
+                skills += page.skills
+                cursor = page.nextCursor
+                pages++
+            } while (cursor != null && pages < MAX_SKILL_LIST_PAGES)
+            // 同一个 URI 只保留第一条
+            skills.distinctBy { it.uri }.also {
+                Log.i(TAG, "Synced ${it.size} skills from ${config.id}")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to list skills from ${config.id}", e)
+            null
+        }
+    }
+
+    /**
+     * 向服务器发一个扩展方法（如 skills/get）。只支持 Streamable HTTP 连接。
+     */
+    suspend fun sendExtensionRequest(
+        serverId: Uuid,
+        method: String,
+        params: JsonObject,
+        timeout: kotlin.time.Duration,
+    ): JsonObject = withConnectedClient(serverId) { client, config ->
+        val workClient = client as? WorkMcpClient
+            ?: throw McpClientUnavailableException("MCP client $serverId does not support extension requests")
+        extensionRequester.request(
+            client = workClient,
+            url = config.serverUrl,
+            extraHeaders = config.resolvedHeaders(),
+            method = method,
+            params = params,
+            timeout = timeout,
+        )
     }
 
     /**
@@ -701,8 +773,8 @@ internal class McpSessionRegistry(
             .onFailure { Log.w(TAG, "Failed to close MCP client $serverName", it) }
     }
 
-    private fun createSdkClient(session: McpSession): Client {
-        val client = Client(
+    private fun createSdkClient(session: McpSession): WorkMcpClient {
+        val client = WorkMcpClient(
             clientInfo = Implementation(name = MCP_CLIENT_NAME, version = BuildConfig.VERSION_NAME),
             options = ClientOptions(capabilities = CLIENT_CAPABILITIES),
         )
@@ -749,11 +821,13 @@ internal class McpSessionRegistry(
 }
 
 // 支持表单与链接两种 elicitation；Roots / Sampling 已在 2026-07-28 弃用，不声明
+// Skills 扩展（SEP-2640）：服务器声明后用 skills/list 拉取技能清单
 private val CLIENT_CAPABILITIES = ClientCapabilities(
     elicitation = ClientCapabilities.Elicitation(
         form = JsonObject(emptyMap()),
         url = JsonObject(emptyMap()),
     ),
+    extensions = mapOf(MCP_SKILLS_EXTENSION to JsonObject(emptyMap())),
 )
 
 /** 只包含会影响实际连接的字段；工具开关和 Schema 变化不会触发重连。 */

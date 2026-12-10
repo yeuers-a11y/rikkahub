@@ -18,6 +18,7 @@ import io.modelcontextprotocol.kotlin.sdk.types.ListResourceTemplatesRequest
 import io.modelcontextprotocol.kotlin.sdk.types.ListResourcesRequest
 import io.modelcontextprotocol.kotlin.sdk.types.ReadResourceRequest
 import io.modelcontextprotocol.kotlin.sdk.types.ReadResourceRequestParams
+import io.modelcontextprotocol.kotlin.sdk.types.ResourceContents
 import io.modelcontextprotocol.kotlin.sdk.types.TextResourceContents
 import io.modelcontextprotocol.kotlin.sdk.types.ImageContent
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
@@ -33,6 +34,8 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import me.rerere.ai.core.ToolExecutionException
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.oauth.CustomTabsOAuthAuthorizationLauncher
@@ -54,6 +57,7 @@ import kotlin.io.encoding.Base64
 import kotlin.uuid.Uuid
 
 private const val TAG = "McpManager"
+private const val RESOURCE_LISTING_CACHE_MS = 60_000L
 
 /**
  * MCP 子系统的公共入口。
@@ -223,14 +227,18 @@ class McpManager(
         }
     }
 
-    /** 读取一个资源（resources/read）：文本原样返回，图片落盘成图片，其他二进制只给出类型和大小 */
-    suspend fun readResource(serverId: Uuid, uri: String): List<UIMessagePart> = runMcpRequest("resources/read") {
-        val contents = sessionRegistry.withConnectedClient(serverId) { client, _ ->
+    /** resources/read 的原始内容 */
+    private suspend fun readResourceContents(serverId: Uuid, uri: String): List<ResourceContents> =
+        sessionRegistry.withConnectedClient(serverId) { client, _ ->
             client.readResource(
                 ReadResourceRequest(ReadResourceRequestParams(uri = uri)),
                 RequestOptions(timeout = requestTimeout()),
             ).contents
         }
+
+    /** 读取一个资源（resources/read）：文本原样返回，图片落盘成图片，其他二进制只给出类型和大小 */
+    suspend fun readResource(serverId: Uuid, uri: String): List<UIMessagePart> = runMcpRequest("resources/read") {
+        val contents = readResourceContents(serverId, uri)
         if (contents.isEmpty()) return@runMcpRequest listOf(UIMessagePart.Text("Resource $uri is empty."))
         val withHeaders = contents.size > 1
         contents.map { content ->
@@ -253,6 +261,105 @@ class McpManager(
                 else -> UIMessagePart.Text("${resourceHeader(content)}\n[unsupported resource content]")
             }
         }
+    }
+
+    /**
+     * 读取资源并转成要写进工作区的文本：单段文本原样返回；二进制内容按字节解码，
+     * 不是 UTF-8 文本时报错；多段内容拼成 JSON 数组，保留每一段的 URI 和类型。
+     */
+    suspend fun readResourceForSaving(serverId: Uuid, uri: String): String = runMcpRequest("resources/read") {
+        val contents = readResourceContents(serverId, uri)
+        resourceContentsToSavedText(uri, contents)
+    }
+
+    /** 助手启用的、提供了 Skills 扩展技能的服务器 */
+    fun getSkillServers(assistant: Assistant): List<McpServerConfig> =
+        enabledServersOf(assistant).filter { it.commonOptions.skills.isNotEmpty() }
+
+    // 列表里没有、按 URI 直接加载的技能（skills/get 的结果），只放内存
+    private val unlistedSkills = java.util.concurrent.ConcurrentHashMap<Pair<Uuid, String>, McpSkill>()
+
+    private fun storedSkill(serverId: Uuid, uri: String): McpSkill? =
+        settingsStore.settingsFlow.value.mcpServers.firstOrNull { it.id == serverId }
+            ?.commonOptions?.skills?.firstOrNull { it.uri == uri }
+            ?: unlistedSkills[serverId to uri]
+
+    private suspend fun fetchSkillEntry(serverId: Uuid, uri: String): McpSkill {
+        val result = sessionRegistry.sendExtensionRequest(
+            serverId = serverId,
+            method = MCP_SKILLS_GET_METHOD,
+            params = buildJsonObject { put("uri", uri) },
+            timeout = requestTimeout(),
+        )
+        val skill = parseSkillsGetResult(result)
+        require(skill.uri == uri) { "skills/get returned ${skill.uri} for $uri" }
+        // 列表里有这个技能就更新持久化的条目，否则只记在内存
+        var stored = false
+        settingsStore.update { settings ->
+            settings.copy(
+                mcpServers = settings.mcpServers.map { server ->
+                    if (server.id != serverId || server.commonOptions.skills.none { it.uri == uri }) return@map server
+                    stored = true
+                    server.clone(
+                        commonOptions = server.commonOptions.copy(
+                            skills = server.commonOptions.skills.map { if (it.uri == uri) skill else it }
+                        )
+                    )
+                }
+            )
+        }
+        if (!stored) unlistedSkills[serverId to uri] = skill
+        return skill
+    }
+
+    /**
+     * 读取 MCP 技能里的一个文件并按清单校验（Skills 扩展的完整性要求）：
+     * 字节数和 SHA-256 必须和清单一致，SKILL.md 的 frontmatter 必须和条目一致。
+     * 校验失败时用 skills/get 刷新一次条目再读；仍然失败就拒绝使用。
+     * [path] 为空时读 SKILL.md，返回去掉 frontmatter 的正文。
+     */
+    suspend fun readSkillFile(serverId: Uuid, skillUri: String, path: String?): McpSkillFileContent =
+        runMcpRequest("resources/read") {
+            var skill = storedSkill(serverId, skillUri) ?: fetchSkillEntry(serverId, skillUri)
+            var lastFailure = ""
+            repeat(2) { attempt ->
+                if (attempt > 0) {
+                    Log.w(TAG, "Skill file failed verification ($lastFailure), refreshing $skillUri")
+                    skill = fetchSkillEntry(serverId, skillUri)
+                }
+                val fileUri = resolveSkillFileUri(skill, path).getOrElse { throw IllegalArgumentException(it.message) }
+                val bytes = readResourceBytes(serverId, fileUri)
+                val failure = verifySkillContent(skill, fileUri, bytes)
+                    ?: return@runMcpRequest McpSkillFileContent(skill = skill, fileUri = fileUri, bytes = bytes)
+                lastFailure = "$fileUri: $failure"
+            }
+            throw IllegalStateException("Skill file failed verification after refreshing the entry: $lastFailure")
+        }
+
+    private suspend fun readResourceBytes(serverId: Uuid, uri: String): ByteArray {
+        val contents = readResourceContents(serverId, uri)
+        val content = contents.firstOrNull { it.uri == uri } ?: contents.singleOrNull()
+            ?: throw IllegalStateException("resources/read returned ${contents.size} parts for $uri")
+        return when (content) {
+            is TextResourceContents -> content.text.toByteArray(Charsets.UTF_8)
+            is BlobResourceContents -> Base64.decode(content.blob)
+            else -> throw IllegalStateException("Unsupported resource content for $uri")
+        }
+    }
+
+    // 搜索用的资源列表缓存，避免每次 search_tools 都把所有服务器的资源列一遍
+    private val resourceListingCache =
+        java.util.concurrent.ConcurrentHashMap<Uuid, Pair<Long, McpResourceListing>>()
+
+    /** 带短时缓存的资源列表，供统一搜索使用；失败时抛异常，由调用方忽略 */
+    suspend fun cachedResourceListing(serverId: Uuid): McpResourceListing {
+        val now = System.currentTimeMillis()
+        resourceListingCache[serverId]?.let { (at, listing) ->
+            if (now - at < RESOURCE_LISTING_CACHE_MS) return listing
+        }
+        val listing = listResources(serverId)
+        resourceListingCache[serverId] = now to listing
+        return listing
     }
 
     /** 按参数展开提示词模板（prompts/get），返回放进输入框的文本 */

@@ -66,6 +66,7 @@ internal fun createOnDemandTools(
     codeModeEnabled: Boolean,
     synonymMap: Map<String, List<String>> = emptyMap(),
     sharedState: SharedToolCatalogState? = null,
+    catalogExtras: McpCatalogExtras? = null,
     clockMs: () -> Long = { System.currentTimeMillis() },
     onUpdateToolMetadata: (
         suspend (
@@ -159,6 +160,7 @@ internal fun createOnDemandTools(
             codeModeEnabled = codeModeEnabled,
             onQueryExecuted = ::recordRecentQuery,
             onExactNamesResolved = ::autoPersistAliasesForResolvedTools,
+            catalogExtras = catalogExtras?.takeUnless { it.isEmpty },
         ),
         buildCallToolTool(
             state = state,
@@ -211,6 +213,7 @@ private fun buildSearchToolsTool(
     codeModeEnabled: Boolean,
     onQueryExecuted: (query: String, matched: List<CatalogToolEntry>, totalMatched: Int) -> Unit,
     onExactNamesResolved: suspend (List<CatalogToolEntry>) -> Unit,
+    catalogExtras: McpCatalogExtras? = null,
 ): Tool {
     val catalogPrompt = buildDeferredCatalogPrompt(
         deferredIndexed = state.deferredIndexed,
@@ -223,7 +226,11 @@ private fun buildSearchToolsTool(
             Prefer `names` for exact lookup (defaults to `compact` typed signatures + auto-expanding prerequisite dependencies, saving ~70% tokens; pass `detail="full"` for raw JSON Schema).
             Use `query` for keyword search across names, servers, aliases/tags, descriptions, and parameters (defaults to `summary` with concise signatures).
             Supports `servers` filtering, strict `read_only` filtering (fail-closed), `include_dependencies`, and `detail` ("summary" | "compact" | "full").
-        """.trimIndent().replace("\n", " "),
+        """.trimIndent().replace("\n", " ") + if (catalogExtras != null) {
+            " A `query` also matches MCP resources and MCP skills, returned under `resources` / `skills`."
+        } else {
+            ""
+        },
         systemPrompt = { _, _ -> catalogPrompt },
         parameters = {
             InputSchema.Obj(
@@ -345,7 +352,14 @@ private fun buildSearchToolsTool(
                 liveMetadata = state.liveMetadata,
                 query = query,
             )
-            listOf(UIMessagePart.Text(payload.toString()))
+            // 统一搜索：同时找资源和技能，附在工具结果后面
+            val extra = if (catalogExtras != null && query.isNotBlank()) {
+                searchMcpCatalogExtras(catalogExtras, query, servers)
+            } else {
+                null
+            }
+            val merged = if (extra != null) JsonObject(payload + extra) else payload
+            listOf(UIMessagePart.Text(merged.toString()))
         },
     )
 }

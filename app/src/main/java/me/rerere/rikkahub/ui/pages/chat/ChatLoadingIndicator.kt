@@ -44,6 +44,7 @@ import me.rerere.rikkahub.data.ai.tools.CONTEXT_SEARCH_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.CodeModeLiveState
 import me.rerere.rikkahub.data.ai.tools.MemoryToolNames
 import me.rerere.rikkahub.data.ai.tools.SEARCH_TOOLS_NAME
+import me.rerere.rikkahub.data.ai.tools.USE_MCP_SKILL_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.WORKSPACE_SEND_FILE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
 import me.rerere.rikkahub.ui.components.message.tools.formatDisplayToolName
@@ -281,7 +282,7 @@ private fun classifyClientToolKind(toolName: String): WorkingKind = when (toolNa
     -> WorkingKind.RECALLING
     "get_time_info" -> WorkingKind.SCHEDULING
     "chart_display" -> WorkingKind.CHARTING
-    "use_skill" -> WorkingKind.SKILL
+    "use_skill", USE_MCP_SKILL_TOOL_NAME -> WorkingKind.SKILL
     else -> WorkingKind.TOOL_GENERIC
 }
 
