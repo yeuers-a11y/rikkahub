@@ -387,42 +387,94 @@ internal fun rankTexts(
         .take(limit)
 }
 
+/**
+ * 数 [term] 在 [text] 里出现几次。英文、数字词要求从词首开始（和 FTS5 的前缀匹配一致）：
+ * "log" 能命中 login，不会命中 catalog；"ok" 不会命中 token。中文等其他文字按子串数。
+ */
 private fun countOccurrences(text: String, term: String): Int {
     if (term.isEmpty()) return 0
+    val wordStart = term.first().isAsciiLetterOrDigit()
     var count = 0
     var from = text.indexOf(term)
     while (from >= 0) {
-        count++
+        if (!wordStart || from == 0 || !text[from - 1].isAsciiLetterOrDigit()) count++
         from = text.indexOf(term, from + term.length)
     }
     return count
 }
 
+private fun Char.isAsciiLetterOrDigit(): Boolean = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
+
 /**
- * 挑出放进上下文的块：先用用户提问里的词打分，一块都没命中再用调用参数里的词，
- * 按 [budgetChars] 预算取，最后按块号排好；都没命中时从开头取。
- * 第二个返回值表示是否真的命中了。
+ * 首次挑选时找不到和提问对得上的块，就找"内容最特别"的块：
+ * 用到了别的块几乎都没有的词（日志里唯一的报错行、文档里专门讲某件事的一节）。
+ * 纯数字不算（日志每行的序号、时间戳都不同），像十六进制 id 片段的短英文串也不算。
+ */
+internal fun rankSalientTexts(texts: List<String>, limit: Int = Int.MAX_VALUE): List<Int> {
+    if (texts.size < 3) return emptyList()
+    val termSets = texts.map { text ->
+        extractQueryTerms(text.lowercase(), keepSingleCjk = false, maxTerms = Int.MAX_VALUE)
+            .filterTo(HashSet()) { term ->
+                !term.all { it in '0'..'9' } && !(term.length <= 8 && term.all { it in 'a'..'f' })
+            }
+    }
+    val df = HashMap<String, Int>()
+    termSets.forEach { set -> set.forEach { df.merge(it, 1, Int::plus) } }
+    val rareLimit = maxOf(1, texts.size / 10)
+    val scores = termSets.map { set ->
+        set.sumOf { term ->
+            val n = df.getValue(term)
+            if (n <= rareLimit) kotlin.math.ln(texts.size.toDouble() / n) else 0.0
+        }
+    }
+    return scores.indices
+        .filter { scores[it] > 0.0 }
+        .sortedByDescending { scores[it] }
+        .take(limit)
+}
+
+/** 首次返回的块是怎么挑出来的 */
+enum class RelevantMode {
+    /** 用提问（含同义词扩展）或调用参数里的词命中 */
+    MATCHED,
+
+    /** 没有命中，取开头加内容最特别的块 */
+    SALIENT,
+
+    /** 没有命中，也没有特别的块，只取开头 */
+    HEAD,
+}
+
+/**
+ * 挑出放进上下文的块：先用用户提问里的词（含同义词扩展）打分，一块都没命中再用调用参数里的词；
+ * 都没命中时取开头那块，再补上内容最特别的块。按 [budgetChars] 预算取，最后按块号排好。
  */
 internal fun selectRelevantChunks(
     chunks: List<ToolOutputChunk>,
     hint: HintTerms,
     budgetChars: Int = CONTEXT_RELEVANT_BUDGET_CHARS,
-): Pair<List<ToolOutputChunk>, Boolean> {
+): Pair<List<ToolOutputChunk>, RelevantMode> {
     val texts = chunks.map { it.title + "\n" + it.text }
-    val ranked = rankTexts(texts, hint.fromUser, limit = 8)
+    val matched = rankTexts(texts, hint.fromUser, limit = 8)
         .ifEmpty { rankTexts(texts, hint.fromArguments, limit = 8) }
-        .map { chunks[it] }
-    val candidates = ranked.ifEmpty { chunks }
+    val (order, mode) = when {
+        matched.isNotEmpty() -> matched to RelevantMode.MATCHED
+        else -> {
+            val salient = rankSalientTexts(texts, limit = 8).filter { it != 0 }
+            if (salient.isNotEmpty()) (listOf(0) + salient) to RelevantMode.SALIENT else chunks.indices.toList() to RelevantMode.HEAD
+        }
+    }
     val picked = mutableListOf<ToolOutputChunk>()
     var used = 0
-    for (chunk in candidates) {
+    for (index in order) {
+        val chunk = chunks[index]
         if (picked.isNotEmpty() && used + chunk.text.length > budgetChars) {
-            if (ranked.isEmpty()) break else continue
+            if (mode == RelevantMode.HEAD) break else continue
         }
         picked += chunk
         used += chunk.text.length
     }
-    return picked.sortedBy { it.index } to ranked.isNotEmpty()
+    return picked.sortedBy { it.index } to mode
 }
 
 internal fun formatIndexedOutput(
@@ -431,7 +483,7 @@ internal fun formatIndexedOutput(
     indexedChars: Int,
     chunks: List<ToolOutputChunk>,
     relevant: List<ToolOutputChunk>,
-    matched: Boolean,
+    mode: RelevantMode,
     jsonShape: String?,
     workspaceHint: List<String>,
 ): String = buildString {
@@ -452,10 +504,12 @@ internal fun formatIndexedOutput(
     buildOutline(chunks).forEach { appendLine(it) }
     appendLine()
     appendLine(
-        if (matched) {
-            "Chunks matching the user's request and the call arguments:"
-        } else {
-            "Nothing matched the request, so here is the beginning:"
+        when (mode) {
+            RelevantMode.MATCHED -> "Chunks matching the user's request:"
+            RelevantMode.SALIENT ->
+                "No chunk uses the request's words, so here is the beginning plus the chunks with the most unusual content " +
+                    "(e.g. the only error lines in a log). Search with the output's own words if these are not it:"
+            RelevantMode.HEAD -> "Nothing matched the request, so here is the beginning:"
         }
     )
     relevant.forEach { chunk ->
@@ -476,32 +530,91 @@ internal fun formatIndexedOutput(
 internal fun jsonShapeOf(text: String): String? =
     parseJsonContainer(text)?.let { truncateStructuredJson(it, maxChars = JSON_SHAPE_MAX_CHARS) }
 
-/** 挑选相关块用的检索词：[fromUser] 来自用户最新的消息，[fromArguments] 来自本次调用参数里的字符串值 */
+/** 挑选相关块用的检索词：[fromUser] 来自用户最新的消息（含同义词扩展），[fromArguments] 来自本次调用参数里的字符串值 */
 data class HintTerms(
     val fromUser: List<String>,
     val fromArguments: List<String>,
 )
 
 /**
- * 用户的提问最能说明要找什么，优先用它。调用参数只在提问一个词都没命中时兜底：
- * 参数里常有文件路径、仓库名这类词，输出开头往往原样回显，按它们挑选会把回显的那一小块排到最前面。
+ * 提问和工具输出常常不用同一套词：问"有没有报错"，日志里写的是 ERROR、超时；问"慢不慢"，输出里是 latency。
+ * 每组是一类意思的中英说法，提问里出现组内任何一个，就把整组都加进检索词。
+ * 只收常见、歧义小的说法；业务专有词由下发配置的 synonymMap 补充。
  */
-internal fun buildHintTerms(userText: String, arguments: JsonElement?): HintTerms {
+private val CONTENT_SYNONYM_GROUPS: List<List<String>> = listOf(
+    listOf("报错", "错误", "异常", "出错", "故障", "失败", "error", "errors", "exception", "fail", "failed", "failure", "fatal", "panic", "traceback"),
+    listOf("超时", "timeout", "timed out"),
+    listOf("警告", "告警", "warn", "warning"),
+    listOf("崩溃", "闪退", "crash", "crashed", "panic", "fatal"),
+    listOf("成功", "success", "succeeded", "passed"),
+    listOf("支付", "付款", "payment", "pay", "paid"),
+    listOf("退款", "refund"),
+    listOf("订单", "order", "orders"),
+    listOf("用户", "账号", "账户", "user", "account"),
+    listOf("价格", "金额", "费用", "price", "amount", "cost", "fee", "total"),
+    listOf("延迟", "耗时", "性能", "latency", "duration", "elapsed", "slow"),
+    listOf("配置", "设置", "config", "configuration", "setting", "settings"),
+    listOf("权限", "permission", "denied", "forbidden", "unauthorized"),
+    listOf("不存在", "找不到", "未找到", "not found", "missing"),
+    listOf("内存", "memory", "oom"),
+    listOf("网络", "连接", "network", "connection", "refused"),
+    listOf("版本", "version"),
+    listOf("删除", "delete", "deleted", "remove", "removed"),
+    listOf("登录", "login", "signin", "auth"),
+    listOf("依赖", "dependency", "dependencies"),
+    listOf("重试", "retry", "retries"),
+)
+
+private const val MAX_SYNONYM_TERMS = 24
+
+/**
+ * 用户的提问最能说明要找什么，优先用它，并按 [CONTENT_SYNONYM_GROUPS] 和 [extraSynonyms] 扩展同义词。
+ * 调用参数只在提问一个词都没命中时兜底：参数里常有文件路径、仓库名这类词，输出开头往往原样回显，
+ * 按它们挑选会把回显的那一小块排到最前面。
+ */
+internal fun buildHintTerms(
+    userText: String,
+    arguments: JsonElement?,
+    extraSynonyms: Map<String, List<String>> = emptyMap(),
+): HintTerms {
     val argText = buildString {
         fun walk(element: JsonElement?) {
             when (element) {
                 is JsonObject -> element.values.forEach(::walk)
                 is JsonArray -> element.forEach(::walk)
-                is JsonPrimitive -> if (element.isString) appendLine(element.content)
+                is JsonPrimitive -> if (element.isString && !looksLikePathOrUrl(element.content)) appendLine(element.content)
                 else -> Unit
             }
         }
         walk(arguments)
     }
+    val userTerms = extractQueryTerms(userText, keepSingleCjk = false)
     return HintTerms(
-        fromUser = extractQueryTerms(userText, keepSingleCjk = false),
+        fromUser = (userTerms + expandSynonyms(userText, extraSynonyms)).distinct(),
         fromArguments = extractQueryTerms(argText, keepSingleCjk = false),
     )
+}
+
+private val FILE_NAME = Regex("^[\\w.-]+\\.[A-Za-z0-9]{1,6}$")
+
+/** 文件路径、URL、文件名：输出开头常原样回显，拿来挑块只会挑中回显那一小块 */
+private fun looksLikePathOrUrl(value: String): Boolean {
+    val v = value.trim()
+    if (v.isEmpty() || v.any { it.isWhitespace() }) return false
+    return "://" in v || '/' in v || '\\' in v || FILE_NAME.matches(v)
+}
+
+/** 提问里出现了哪组的说法，就返回整组（小写）；英文按词首匹配，避免 "pay" 命中 display */
+internal fun expandSynonyms(text: String, extraSynonyms: Map<String, List<String>> = emptyMap()): List<String> {
+    val lower = text.lowercase()
+    val groups = CONTENT_SYNONYM_GROUPS + extraSynonyms.map { (key, values) -> listOf(key) + values }
+    val out = LinkedHashSet<String>()
+    for (group in groups) {
+        val normalized = group.map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        if (normalized.any { countOccurrences(lower, it) > 0 }) out += normalized
+        if (out.size >= MAX_SYNONYM_TERMS) break
+    }
+    return out.take(MAX_SYNONYM_TERMS)
 }
 
 /** 来源标签：工具名加参数摘要，列出来源时给模型认 */
