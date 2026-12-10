@@ -214,10 +214,6 @@ private fun ExtensionPickerPage(
             settings = settings,
             onUpdate = onUpdateAssistant,
             modifier = Modifier.weight(1f),
-            onNavigateToQuickMessages = {
-                onDismissAll()
-                navController.navigate(Screen.QuickMessages)
-            },
             onNavigateToPrompts = {
                 onDismissAll()
                 navController.navigate(Screen.Prompts)
