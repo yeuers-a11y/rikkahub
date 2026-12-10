@@ -39,6 +39,8 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.tools.ANNOTATE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.CODE_EXECUTE_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.CONTEXT_READ_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.CONTEXT_SEARCH_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.CodeModeLiveState
 import me.rerere.rikkahub.data.ai.tools.MemoryToolNames
 import me.rerere.rikkahub.data.ai.tools.SEARCH_TOOLS_NAME
@@ -263,7 +265,7 @@ internal fun deriveChatLoadingActivity(
 }
 
 private fun classifyClientToolKind(toolName: String): WorkingKind = when (toolName) {
-    "search_web", "scrape_web", SEARCH_TOOLS_NAME -> WorkingKind.SEARCHING
+    "search_web", "scrape_web", SEARCH_TOOLS_NAME, CONTEXT_SEARCH_TOOL_NAME, CONTEXT_READ_TOOL_NAME -> WorkingKind.SEARCHING
     "workspace_read_file", "workspace_write_file", "workspace_edit_file", WORKSPACE_SEND_FILE_TOOL_NAME -> WorkingKind.FILES
     "workspace_shell", "workspace_shell_output", "workspace_shell_kill", "eval_javascript", CODE_EXECUTE_TOOL_NAME -> WorkingKind.COMPUTING
     MemoryToolNames.READ,

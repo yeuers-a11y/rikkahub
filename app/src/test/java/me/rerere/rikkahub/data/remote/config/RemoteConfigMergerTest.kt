@@ -480,4 +480,22 @@ class RemoteConfigMergerTest {
         assertEquals(listOf("Finance/list_books", "OCR/*"), enriched.pinnedTools)
         assertEquals(mapOf("报销" to listOf("expense", "voucher")), enriched.synonymMap)
     }
+
+    @Test
+    fun `toolHarness 大输出索引默认开启，阈值钳制在允许范围内`() {
+        val defaults = RemoteConfigMerger.resolveToolHarness(RemoteToolHarness())
+        assertTrue(defaults.contextIndex)
+        assertEquals(16_384, defaults.contextIndexThreshold)
+        assertTrue(Settings().toolHarnessConfig.contextIndex)
+
+        val off = RemoteConfigMerger.resolveToolHarness(RemoteToolHarness(contextIndex = false, contextIndexThreshold = 8_192L))
+        assertFalse(off.contextIndex)
+        assertEquals(8_192, off.contextIndexThreshold)
+
+        assertEquals(2_048, RemoteConfigMerger.resolveToolHarness(RemoteToolHarness(contextIndexThreshold = 10L)).contextIndexThreshold)
+        assertEquals(
+            262_144,
+            RemoteConfigMerger.resolveToolHarness(RemoteToolHarness(contextIndexThreshold = 100_000_000_000L)).contextIndexThreshold
+        )
+    }
 }

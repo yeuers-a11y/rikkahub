@@ -9,6 +9,8 @@ import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.rikkahub.data.ai.mcp.McpCommonOptions
 import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
+import me.rerere.rikkahub.data.ai.tools.MAX_CONTEXT_INDEX_THRESHOLD
+import me.rerere.rikkahub.data.ai.tools.MIN_CONTEXT_INDEX_THRESHOLD
 import me.rerere.rikkahub.data.datastore.DEFAULT_ASSISTANTS
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.ToolHarnessConfig
@@ -61,6 +63,10 @@ object RemoteConfigMerger {
                 if (cleanValues.isNotEmpty()) put(key, cleanValues)
             }
         },
+        contextIndex = remote.contextIndex,
+        contextIndexThreshold = remote.contextIndexThreshold
+            .coerceIn(MIN_CONTEXT_INDEX_THRESHOLD.toLong(), MAX_CONTEXT_INDEX_THRESHOLD.toLong())
+            .toInt(),
     )
 
     fun merge(

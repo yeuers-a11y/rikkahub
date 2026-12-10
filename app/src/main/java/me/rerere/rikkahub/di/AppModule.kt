@@ -74,6 +74,7 @@ val appModule = module {
             backgroundShellManager = get(),
             filesManager = get(),
             codeModeSessionManager = get(),
+            toolOutputStore = get(),
         )
     }
 

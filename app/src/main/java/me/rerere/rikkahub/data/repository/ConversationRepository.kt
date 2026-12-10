@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.repository
 
 import android.database.sqlite.SQLiteBlobTooBigException
+import android.util.Log
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
 import androidx.paging.PagingData
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkahub.data.ai.tools.ToolOutputStore
 import me.rerere.rikkahub.data.datastore.ConversationSortOrder
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.dao.ConversationDAO
@@ -35,6 +37,7 @@ class ConversationRepository(
     private val database: AppDatabase,
     private val filesManager: FilesManager,
     private val messageFtsManager: MessageFtsManager,
+    private val toolOutputStore: ToolOutputStore,
 ) {
     companion object {
         private const val PAGE_SIZE = 20
@@ -346,6 +349,14 @@ class ConversationRepository(
         }
         val conversationId = conversation.id.toString()
         messageFtsManager.deleteConversation(conversationId)
+        // 会话里被索引的大工具输出一起删掉；索引库出问题不影响删除会话
+        try {
+            toolOutputStore.deleteConversation(conversationId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("ConversationRepository", "delete tool output index failed", e)
+        }
         database.withTransaction {
             // 收藏表和会话没有外键，要单独删
             favoriteDAO.deleteNodeFavoritesOfConversation(conversationId)

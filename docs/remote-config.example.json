@@ -106,6 +106,8 @@
   "toolHarness": {
     "onDemandTools": true,
     "onDemandThreshold": 8,
-    "codeMode": true
+    "codeMode": true,
+    "contextIndex": true,
+    "contextIndexThreshold": 16384
   }
 }

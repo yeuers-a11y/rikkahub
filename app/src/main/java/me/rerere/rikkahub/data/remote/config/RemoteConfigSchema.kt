@@ -51,6 +51,9 @@ data class RemoteToolHarness(
     val codeMode: Boolean = true,
     val pinnedTools: List<String> = emptyList(),
     val synonymMap: Map<String, List<String>> = emptyMap(),
+    val contextIndex: Boolean = true,
+    // 同 onDemandThreshold，用 Long 接收防止异常大数让整份配置解码失败
+    val contextIndexThreshold: Long = 16_384L,
 )
 
 /**

@@ -124,7 +124,13 @@
       workspaces: [],
       skills: [],
       defaults: {},
-      toolHarness: { onDemandTools: true, onDemandThreshold: 8, codeMode: true },
+      toolHarness: {
+        onDemandTools: true,
+        onDemandThreshold: 8,
+        codeMode: true,
+        contextIndex: true,
+        contextIndexThreshold: 16384,
+      },
     },
     users: [],
     revokedCodes: [],
@@ -911,12 +917,14 @@
       onDemandTools: true,
       onDemandThreshold: 8,
       codeMode: true,
+      contextIndex: true,
+      contextIndexThreshold: 16384,
       ...(state.config.toolHarness ?? {}),
     };
     const harnessCard = `<div class="panel" style="margin-top:16px">
       <div class="panel-head">
         <div class="panel-title">${icon("wrench")} 工具调度策略（Agent Harness）</div>
-        <span class="badge ${th.onDemandTools || th.codeMode ? "ok" : "muted"}">全局下发</span>
+        <span class="badge ${th.onDemandTools || th.codeMode || th.contextIndex ? "ok" : "muted"}">全局下发</span>
       </div>
       <div class="panel-body">
         <p style="margin:0 0 14px;font-size:12.5px;color:var(--muted)">控制客户端的按需加载工具与工作区代码模式；客户端不暴露独立配置页，由此处统一下发管理。</p>
@@ -940,6 +948,19 @@
               <span>启用工作区代码模式（code_execute）</span>
             </label>
             <p style="margin:0;font-size:12px;color:var(--muted)">助手绑定就绪的工作区（本地 PRoot 或远程 SSH）时注入 <code>code_execute</code>，允许模型在工作区内运行 Python / Node.js 脚本批量编排 MCP 与非交互内置工具，将中间数据消化在沙箱内。</p>
+          </div>
+          <div class="field">
+            <label class="switch ok" style="margin-bottom:8px">
+              <input type="checkbox" data-path="toolHarness.contextIndex"${th.contextIndex ? " checked" : ""} />
+              <span>大工具输出进索引（context_search）</span>
+            </label>
+            <p style="margin:0 0 10px;font-size:12px;color:var(--muted)">超过阈值的工具输出完整写入会话级全文索引，上下文里只放大纲和与提问最相关的几段，模型需要时用 <code>context_search</code> / <code>context_read</code> 取回其余部分。没有工作区时也生效。</p>
+            ${
+              th.contextIndex
+                ? `<div class="field-label"><span>触发阈值（字符数）</span><span style="font-size:11.5px;color:var(--muted)">2048-262144，默认 16384</span></div>
+                   <input type="number" min="2048" max="262144" step="1024" data-path="toolHarness.contextIndexThreshold" value="${esc(th.contextIndexThreshold)}" />`
+                : ""
+            }
           </div>
         </div>
       </div>
@@ -2421,6 +2442,8 @@
       onDemandTools: true,
       onDemandThreshold: 8,
       codeMode: true,
+      contextIndex: true,
+      contextIndexThreshold: 16384,
       ...(state.config.toolHarness ?? {}),
     };
     if (!Array.isArray(state.config.workspaces)) state.config.workspaces = [];

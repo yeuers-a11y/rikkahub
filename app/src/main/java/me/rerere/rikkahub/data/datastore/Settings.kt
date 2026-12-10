@@ -110,6 +110,10 @@ data class ToolHarnessConfig(
     val pinnedTools: List<String> = emptyList(),
     /** 跨语言/领域检索扩展词典（如 {"发票": ["invoice", "receipt"]}），合并进内置词典 */
     val synonymMap: Map<String, List<String>> = emptyMap(),
+    /** 开启后，超过 [contextIndexThreshold] 字符的工具输出完整写入会话级索引，只把相关部分放进上下文，并提供 context_search / context_read */
+    val contextIndex: Boolean = true,
+    /** 工具输出进索引的字符数阈值 */
+    val contextIndexThreshold: Int = 16 * 1024,
 )
 
 @Serializable

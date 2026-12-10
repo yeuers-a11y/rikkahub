@@ -83,10 +83,15 @@ const MAX_REVOKED_CODES = 500;
 
 const SCHEMA_VERSION = 1;
 const MAX_ON_DEMAND_THRESHOLD = 10000;
+/** 大工具输出进索引的字符数阈值范围，和客户端的钳制范围一致 */
+const MIN_CONTEXT_INDEX_THRESHOLD = 2048;
+const MAX_CONTEXT_INDEX_THRESHOLD = 262144;
 const DEFAULT_TOOL_HARNESS = {
   onDemandTools: true,
   onDemandThreshold: 8,
   codeMode: true,
+  contextIndex: true,
+  contextIndexThreshold: 16384,
 };
 const PROVIDER_TYPES = ["openai", "google", "claude"];
 const MCP_TYPES = ["sse", "streamable_http"];
@@ -897,6 +902,11 @@ function sanitizeToolHarness(raw) {
         ? DEFAULT_TOOL_HARNESS.onDemandThreshold
         : raw.onDemandThreshold,
     codeMode: raw.codeMode === undefined ? DEFAULT_TOOL_HARNESS.codeMode : raw.codeMode,
+    contextIndex: raw.contextIndex === undefined ? DEFAULT_TOOL_HARNESS.contextIndex : raw.contextIndex,
+    contextIndexThreshold:
+      raw.contextIndexThreshold === undefined || raw.contextIndexThreshold === null
+        ? DEFAULT_TOOL_HARNESS.contextIndexThreshold
+        : raw.contextIndexThreshold,
   };
 }
 
@@ -1100,6 +1110,20 @@ function validate(config) {
       }
       if (typeof th.codeMode !== "boolean") {
         errors.push("toolHarness.codeMode 必须是布尔值");
+      }
+      // 新增字段：老配置里没有时由 sanitize 补默认值，这里只校验写了的值
+      if (th.contextIndex !== undefined && typeof th.contextIndex !== "boolean") {
+        errors.push("toolHarness.contextIndex 必须是布尔值");
+      }
+      if (
+        th.contextIndexThreshold !== undefined &&
+        (!Number.isInteger(th.contextIndexThreshold) ||
+          th.contextIndexThreshold < MIN_CONTEXT_INDEX_THRESHOLD ||
+          th.contextIndexThreshold > MAX_CONTEXT_INDEX_THRESHOLD)
+      ) {
+        errors.push(
+          `toolHarness.contextIndexThreshold 必须是 ${MIN_CONTEXT_INDEX_THRESHOLD}-${MAX_CONTEXT_INDEX_THRESHOLD} 的整数`,
+        );
       }
     }
   }
