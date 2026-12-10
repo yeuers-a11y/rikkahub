@@ -166,6 +166,12 @@ class ChatRequestFactory(
                 conversationId = conversation.id,
                 workspaceCwd = conversation.workspaceCwd,
                 promptFreezer = promptFreezer,
+                // 大工具输出进索引后，按用户最新的提问挑出相关部分放进上下文
+                latestUserText = conversation.currentMessages
+                    .lastOrNull { it.role == MessageRole.USER }
+                    ?.toText()
+                    .orEmpty()
+                    .take(2_000),
             ),
             promptFreezer = promptFreezer,
         )

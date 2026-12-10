@@ -395,6 +395,8 @@ test("toolHarness 默认开启，支持自定义下发并拦截非法阈值", ()
     onDemandTools: true,
     onDemandThreshold: 8,
     codeMode: true,
+    contextIndex: true,
+    contextIndexThreshold: 16384,
   });
   assert.deepEqual(validate(cleanedDefault), []);
 
@@ -405,6 +407,8 @@ test("toolHarness 默认开启，支持自定义下发并拦截非法阈值", ()
     onDemandTools: true,
     onDemandThreshold: 0,
     codeMode: false,
+    contextIndex: true,
+    contextIndexThreshold: 16384,
   });
   assert.deepEqual(validate(cleanedCustom), []);
 
@@ -423,6 +427,26 @@ test("toolHarness 默认开启，支持自定义下发并拦截非法阈值", ()
   const badBoolErrors = validate(sanitize(badBool));
   assert.ok(badBoolErrors.some((error) => error.includes("onDemandTools")));
   assert.ok(badBoolErrors.some((error) => error.includes("codeMode")));
+
+  // 大输出索引：可关闭、可改阈值，阈值超出范围或类型不对时拦截
+  const indexOff = baseConfig();
+  indexOff.toolHarness = { contextIndex: false, contextIndexThreshold: 8192 };
+  const cleanedIndexOff = sanitize(indexOff);
+  assert.equal(cleanedIndexOff.toolHarness.contextIndex, false);
+  assert.equal(cleanedIndexOff.toolHarness.contextIndexThreshold, 8192);
+  assert.deepEqual(validate(cleanedIndexOff), []);
+
+  for (const bad of [1024, 300000, 4096.5, "16384"]) {
+    const badThreshold = baseConfig();
+    badThreshold.toolHarness = { contextIndexThreshold: bad };
+    assert.ok(
+      validate(sanitize(badThreshold)).some((error) => error.includes("contextIndexThreshold")),
+      `阈值 ${bad} 应被拦截`,
+    );
+  }
+  const badIndexBool = baseConfig();
+  badIndexBool.toolHarness = { contextIndex: "false" };
+  assert.ok(validate(sanitize(badIndexBool)).some((error) => error.includes("contextIndex")));
 });
 
 // 地址里混进空白是复制粘贴时最常见的脏数据：空白会被编码成 %20 发出去，

@@ -2,6 +2,8 @@ package me.rerere.rikkahub.data.ai.tools
 
 import android.content.Context
 import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.JsonElement
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.ToolExecutionException
 import me.rerere.ai.core.toErrorMessageParts
@@ -54,6 +56,7 @@ class ChatToolFactory(
     private val backgroundShellManager: BackgroundShellManager,
     private val filesManager: FilesManager,
     internal val codeModeSessionManager: CodeModeSessionManager,
+    private val toolOutputStore: ToolOutputStore,
 ) {
     suspend fun createTools(
         settings: Settings,
@@ -62,6 +65,7 @@ class ChatToolFactory(
         conversationId: Uuid,
         workspaceCwd: String? = null,
         promptFreezer: PromptFreezer = PromptFreezer.None,
+        latestUserText: String = "",
     ): List<Tool> {
         val readyWorkspace = resolveReadyWorkspace(assistant.workspaceId?.toString())
         val workspaceTools = if (readyWorkspace != null) {
@@ -88,6 +92,9 @@ class ChatToolFactory(
                 addAll(createConversationTools(conversationRepository, assistant.id))
             }
             addAll(workspaceTools)
+            if (settings.toolHarnessConfig.contextIndex) {
+                addAll(createContextTools(toolOutputStore, conversationId))
+            }
             if (assistant.enabledSkills.isNotEmpty()) {
                 addAll(
                     createSkillTools(
@@ -181,7 +188,17 @@ class ChatToolFactory(
                 )
             else -> OutputTruncationMode.NoWorkspace
         }
-        return tools.map { withOutputTruncation(it, outputTruncationMode) }
+        val outputIndexing = if (harness.contextIndex) {
+            OutputIndexing(
+                conversationId = conversationId.toString(),
+                userText = latestUserText,
+                threshold = harness.contextIndexThreshold
+                    .coerceIn(MIN_CONTEXT_INDEX_THRESHOLD, MAX_CONTEXT_INDEX_THRESHOLD),
+            )
+        } else {
+            null
+        }
+        return tools.map { withOutputTruncation(it, outputTruncationMode, outputIndexing) }
     }
 
     private sealed interface OutputTruncationMode {
@@ -194,7 +211,14 @@ class ChatToolFactory(
         data object NoWorkspace : OutputTruncationMode
     }
 
-    private fun withOutputTruncation(tool: Tool, mode: OutputTruncationMode): Tool {
+    /** 大输出进索引所需的会话信息；[userText] 是用户最新一条消息，和调用参数一起用来挑选相关的块 */
+    private data class OutputIndexing(
+        val conversationId: String,
+        val userText: String,
+        val threshold: Int,
+    )
+
+    private fun withOutputTruncation(tool: Tool, mode: OutputTruncationMode, indexing: OutputIndexing?): Tool {
         if (tool.name in TOOLS_WITHOUT_OUTPUT_TRUNCATION) return tool
         val execute = tool.execute
         return tool.copy(execute = { input ->
@@ -204,8 +228,127 @@ class ChatToolFactory(
                 // MCP/工具主动上报的错误同样纳入 32KB 落盘/结构化截断，防止超大错误体绕过保护撑爆上下文与数据库
                 e.toErrorMessageParts()
             }
-            truncateOutput(output, mode)
+            val indexed = indexing?.let { indexOutputIfLarge(tool.name, input, output, mode, it) }
+            indexed ?: truncateOutput(output, mode)
         })
+    }
+
+    /**
+     * 输出超过阈值时整份写入会话索引，返回大纲加最相关的几块；不需要或写入失败时返回 null，走原来的截断。
+     * code_execute 的输出是界面要解析的 JSON 信封，本来就该只打印结果，只在超过原截断上限时才进索引。
+     */
+    private suspend fun indexOutputIfLarge(
+        toolName: String,
+        input: JsonElement,
+        output: List<UIMessagePart>,
+        mode: OutputTruncationMode,
+        indexing: OutputIndexing,
+    ): List<UIMessagePart>? {
+        if (toolName in CONTEXT_TOOL_NAMES) return null
+        val textParts = output.filterIsInstance<UIMessagePart.Text>()
+        val totalChars = textParts.sumOf { it.text.length }
+        val threshold = if (toolName == CODE_EXECUTE_TOOL_NAME) {
+            maxOf(indexing.threshold, MAX_TOOL_OUTPUT_CHARS)
+        } else {
+            indexing.threshold
+        }
+        if (totalChars <= threshold) return null
+
+        return runCatching {
+            val fullText = textParts.joinToString("\n") { it.text }
+            val indexedText = fullText.take(CONTEXT_INDEX_MAX_CHARS)
+            val chunks = chunkToolOutput(indexedText)
+            if (chunks.isEmpty()) return null
+            val sourceId = toolOutputStore.index(
+                conversationId = indexing.conversationId,
+                toolName = toolName,
+                label = sourceLabel(toolName, input),
+                totalChars = totalChars,
+                chunks = chunks,
+            )
+            val hits = toolOutputStore.search(
+                conversationId = indexing.conversationId,
+                query = buildHintQuery(indexing.userText, input),
+                sourceId = sourceId,
+                limit = 4,
+            )
+            val (relevant, matched) = selectRelevantChunks(hits, chunks)
+            val workspaceHint = saveFullOutput(fullText, mode)?.hintLines.orEmpty()
+            Log.i(TAG, "indexOutput: $toolName $totalChars chars -> ${chunks.size} chunks as $sourceId, matched=$matched")
+            listOf(
+                UIMessagePart.Text(
+                    formatIndexedOutput(
+                        sourceId = sourceId,
+                        totalChars = totalChars,
+                        indexedChars = indexedText.length,
+                        chunks = chunks,
+                        relevant = relevant,
+                        matched = matched,
+                        jsonShape = jsonShapeOf(indexedText),
+                        workspaceHint = workspaceHint,
+                    )
+                )
+            ) + output.filter { it !is UIMessagePart.Text }
+        }.onFailure {
+            if (it is CancellationException) throw it
+            Log.w(TAG, "indexOutput failed for $toolName, falling back to truncation", it)
+        }.getOrNull()
+    }
+
+    /** 工作区里保存的完整输出副本，[hintLines] 告诉模型怎么读它 */
+    private class SavedOutput(val hintLines: List<String>)
+
+    /** 有工作区时把完整输出存一份，脚本和 shell 能直接读；没有工作区或写入失败时返回 null */
+    private suspend fun saveFullOutput(fullText: String, mode: OutputTruncationMode): SavedOutput? = when (mode) {
+        is OutputTruncationMode.LocalRootfs -> {
+            val fileName = "${Uuid.random()}.txt"
+            Log.i(TAG, "saveFullOutput(local): saving ${fullText.length} chars to /tool_outputs/$fileName")
+            val outputDir = File(context.filesDir, FileFolders.TOOL_OUTPUTS).apply { mkdirs() }
+            File(outputDir, fileName).writeText(fullText)
+            SavedOutput(
+                buildList {
+                    add("Full output saved to: /tool_outputs/$fileName")
+                    add("Use shell to read: `cat /tool_outputs/$fileName` or `grep \"pattern\" /tool_outputs/$fileName`")
+                    if (mode.codeModeEnabled) {
+                        add("Or in `$CODE_EXECUTE_TOOL_NAME`: `open('/tool_outputs/$fileName').read()`")
+                    }
+                }
+            )
+        }
+
+        is OutputTruncationMode.RemoteSsh -> {
+            val fileName = "${Uuid.random()}.txt"
+            val remotePath = "${mode.workspaceDir.trimEnd('/')}/.code_mode_cache/tool_outputs/$fileName"
+            val saved = runCatching {
+                workspaceRepository.writeAbsoluteText(
+                    id = mode.workspaceId,
+                    path = remotePath,
+                    text = fullText,
+                    overwrite = true,
+                )
+                true
+            }.onFailure { err ->
+                Log.w(TAG, "saveFullOutput(ssh): failed to write $remotePath", err)
+            }.getOrDefault(false)
+            if (saved) {
+                Log.i(TAG, "saveFullOutput(ssh): saved ${fullText.length} chars to $remotePath")
+                SavedOutput(
+                    buildList {
+                        add("Full output saved to remote workspace: $remotePath")
+                        if (mode.codeModeEnabled) {
+                            add(
+                                "In `$CODE_EXECUTE_TOOL_NAME`, read & filter it directly: `open('$remotePath').read()` (or `json.load(open('$remotePath'))`)"
+                            )
+                        }
+                        add("Or use shell: `head -n 80 '$remotePath'` / `grep \"pattern\" '$remotePath'`")
+                    }
+                )
+            } else {
+                null
+            }
+        }
+
+        OutputTruncationMode.NoWorkspace -> null
     }
 
     private suspend fun truncateOutput(
@@ -218,77 +361,18 @@ class ChatToolFactory(
 
         val fullText = textParts.joinToString("\n") { it.text }
         val nonTextParts = output.filter { it !is UIMessagePart.Text }
-
-        return when (mode) {
-            is OutputTruncationMode.LocalRootfs -> {
-                val fileName = "${Uuid.random()}.txt"
-                Log.i(TAG, "truncateOutput(local): saving $totalChars chars to /tool_outputs/$fileName")
-                val outputDir = File(context.filesDir, FileFolders.TOOL_OUTPUTS).apply { mkdirs() }
-                File(outputDir, fileName).writeText(fullText)
-                listOf(
-                    UIMessagePart.Text(
-                        buildString {
-                            appendLine("[Tool output truncated: $totalChars characters total]")
-                            appendLine("Full output saved to: /tool_outputs/$fileName")
-                            appendLine(
-                                "Use shell to read: `cat /tool_outputs/$fileName` or `grep \"pattern\" /tool_outputs/$fileName`"
-                            )
-                            if (mode.codeModeEnabled) {
-                                appendLine("Or in `$CODE_EXECUTE_TOOL_NAME`: `open('/tool_outputs/$fileName').read()`")
-                            }
-                            appendLine()
-                            append(fullText.take(TOOL_OUTPUT_PREVIEW_CHARS))
-                        }
-                    )
-                ) + nonTextParts
-            }
-
-            is OutputTruncationMode.RemoteSsh -> {
-                val fileName = "${Uuid.random()}.txt"
-                val remotePath = "${mode.workspaceDir.trimEnd('/')}/.code_mode_cache/tool_outputs/$fileName"
-                val saved = runCatching {
-                    workspaceRepository.writeAbsoluteText(
-                        id = mode.workspaceId,
-                        path = remotePath,
-                        text = fullText,
-                        overwrite = true,
-                    )
-                    true
-                }.onFailure { err ->
-                    Log.w(
-                        TAG,
-                        "truncateOutput(ssh): failed to write $remotePath, falling back to inline structured truncation",
-                        err
-                    )
-                }.getOrDefault(false)
-
-                if (saved) {
-                    Log.i(TAG, "truncateOutput(ssh): saved $totalChars chars to $remotePath")
-                    listOf(
-                        UIMessagePart.Text(
-                            buildString {
-                                appendLine("[Tool output truncated: $totalChars characters total]")
-                                appendLine("Full output saved to remote workspace: $remotePath")
-                                if (mode.codeModeEnabled) {
-                                    appendLine(
-                                        "In `$CODE_EXECUTE_TOOL_NAME`, read & filter it directly: `open('$remotePath').read()` (or `json.load(open('$remotePath'))`)"
-                                    )
-                                }
-                                appendLine(
-                                    "Or use shell: `head -n 80 '$remotePath'` / `grep \"pattern\" '$remotePath'`"
-                                )
-                                appendLine()
-                                append(fullText.take(TOOL_OUTPUT_PREVIEW_CHARS))
-                            }
-                        )
-                    ) + nonTextParts
-                } else {
-                    truncateToolOutputForNoWorkspace(output)
+        // 没有工作区或远程写入失败时退回结构化截断
+        val saved = saveFullOutput(fullText, mode) ?: return truncateToolOutputForNoWorkspace(output)
+        return listOf(
+            UIMessagePart.Text(
+                buildString {
+                    appendLine("[Tool output truncated: $totalChars characters total]")
+                    saved.hintLines.forEach { appendLine(it) }
+                    appendLine()
+                    append(fullText.take(TOOL_OUTPUT_PREVIEW_CHARS))
                 }
-            }
-
-            OutputTruncationMode.NoWorkspace -> truncateToolOutputForNoWorkspace(output)
-        }
+            )
+        ) + nonTextParts
     }
 
     private data class ReadyWorkspace(
