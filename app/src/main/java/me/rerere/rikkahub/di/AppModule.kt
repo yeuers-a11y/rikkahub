@@ -85,6 +85,7 @@ val appModule = module {
                     },
                 )
             },
+            httpClient = get(),
         )
     }
 
@@ -124,6 +125,7 @@ val appModule = module {
             backgroundShellManager = get(),
             draftStore = get(),
             codeModeSessionManager = get(),
+            toolOutputStore = get(),
         )
     }
 }

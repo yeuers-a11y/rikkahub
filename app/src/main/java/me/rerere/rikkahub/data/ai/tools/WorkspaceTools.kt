@@ -427,7 +427,7 @@ private fun BackgroundShellTask.toJson(extra: JsonObjectBuilder.() -> Unit = {})
 private fun kotlinx.serialization.json.JsonObject.string(name: String): String? =
     this[name]?.jsonPrimitive?.contentOrNull
 
-private suspend fun WorkspaceRepository.readTextInRootfs(
+internal suspend fun WorkspaceRepository.readTextInRootfs(
     workspaceId: String,
     path: String,
 ): String = readRootfsBuffer(workspaceId, path).toString(Charsets.UTF_8.name())

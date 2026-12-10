@@ -50,6 +50,8 @@ data class ToolOutputSource(
     val totalChars: Int,
     val chunkCount: Int,
     val createdAt: Long,
+    /** 首次返回时实际放进上下文的字符数（大纲加相关块），用来统计省下了多少；旧数据为 0 */
+    val contextChars: Int = 0,
 )
 
 /** 检索命中的块，[text] 是整块原文 */
@@ -95,6 +97,9 @@ interface ToolOutputStore {
     suspend fun sources(conversationId: String): List<ToolOutputSource>
 
     suspend fun deleteConversation(conversationId: String)
+
+    /** 记下这份输出首次返回时放进上下文的字符数 */
+    suspend fun recordContextChars(sourceId: String, contextChars: Int) {}
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -621,4 +626,42 @@ internal fun expandSynonyms(text: String, extraSynonyms: Map<String, List<String
 internal fun sourceLabel(toolName: String, arguments: JsonElement?): String {
     val args = arguments?.toString().orEmpty().takeIf { it != "{}" && it != "null" }
     return if (args == null) toolName else "$toolName ${args.take(120)}"
+}
+
+/** 压缩摘要里最多列出多少份已索引的来源 */
+private const val SUMMARY_MAX_SOURCES = 20
+
+/**
+ * 附在压缩摘要后面的已索引来源清单：压缩后原来的工具结果不在上下文里了，
+ * 模型靠这份清单知道还有哪些大输出可以用 context_search / context_read 取回。没有来源时返回 null。
+ */
+internal fun formatIndexedSourcesForSummary(sources: List<ToolOutputSource>): String? {
+    if (sources.isEmpty()) return null
+    return buildString {
+        appendLine(
+            "[Large tool outputs indexed in this conversation, still retrievable with " +
+                "$CONTEXT_SEARCH_TOOL_NAME / $CONTEXT_READ_TOOL_NAME (newest first):]"
+        )
+        sources.take(SUMMARY_MAX_SOURCES).forEach { source ->
+            appendLine("- ${source.id}: ${source.label} (${source.totalChars} chars, ${source.chunkCount} chunks)")
+        }
+        if (sources.size > SUMMARY_MAX_SOURCES) {
+            appendLine("- … ${sources.size - SUMMARY_MAX_SOURCES} older sources, list them with $CONTEXT_SEARCH_TOOL_NAME()")
+        }
+    }.trimEnd()
+}
+
+/** 索引省下的上下文：原始输出总字符数减去实际放进上下文的字符数 */
+internal data class ContextIndexSavings(val sources: Int, val indexedChars: Long, val contextChars: Long) {
+    val savedChars: Long get() = (indexedChars - contextChars).coerceAtLeast(0)
+}
+
+/** 只统计记录了上下文字符数的来源，旧数据不计入 */
+internal fun contextIndexSavings(sources: List<ToolOutputSource>): ContextIndexSavings {
+    val counted = sources.filter { it.contextChars > 0 }
+    return ContextIndexSavings(
+        sources = counted.size,
+        indexedChars = counted.sumOf { it.totalChars.toLong() },
+        contextChars = counted.sumOf { it.contextChars.toLong() },
+    )
 }

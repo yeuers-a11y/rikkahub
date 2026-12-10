@@ -13,7 +13,7 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "ToolOutputIndexStore"
 private const val DB_NAME = "tool_output_index"
-private const val DB_VERSION = 1
+private const val DB_VERSION = 2
 
 /** 索引只是上下文的延伸，不进备份；超过这个天数的来源在打开数据库时清掉，兜住没走删除流程的会话 */
 private const val RETENTION_MILLIS = 30L * 24 * 60 * 60 * 1000
@@ -49,8 +49,12 @@ internal class ToolOutputIndexStore(
                     override fun onCreate(db: SupportSQLiteDatabase) = createTables(db)
 
                     override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
-                        dropTables(db)
-                        createTables(db)
+                        // 1 -> 2：来源表加上下文字符数，用于统计省下的上下文；已索引的内容保留
+                        if (oldVersion < 2) {
+                            db.execSQL(
+                                "ALTER TABLE tool_output_source ADD COLUMN context_chars INTEGER NOT NULL DEFAULT 0"
+                            )
+                        }
                     }
 
                     override fun onDowngrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -232,7 +236,7 @@ internal class ToolOutputIndexStore(
     override suspend fun sources(conversationId: String): List<ToolOutputSource> = withContext(Dispatchers.IO) {
         db.query(
             """
-            SELECT id, tool_name, label, total_chars, chunk_count, created_at
+            SELECT id, tool_name, label, total_chars, chunk_count, created_at, context_chars
             FROM tool_output_source
             WHERE conversation_id = ?
             ORDER BY created_at DESC
@@ -249,10 +253,20 @@ internal class ToolOutputIndexStore(
                             totalChars = cursor.getInt(3),
                             chunkCount = cursor.getInt(4),
                             createdAt = cursor.getLong(5),
+                            contextChars = cursor.getInt(6),
                         )
                     )
                 }
             }
+        }
+    }
+
+    override suspend fun recordContextChars(sourceId: String, contextChars: Int) = withContext(Dispatchers.IO) {
+        writeMutex.withLock {
+            db.execSQL(
+                "UPDATE tool_output_source SET context_chars = ? WHERE id = ?",
+                arrayOf<Any?>(contextChars, sourceId)
+            )
         }
     }
 
@@ -318,7 +332,8 @@ internal class ToolOutputIndexStore(
                 label TEXT NOT NULL,
                 total_chars INTEGER NOT NULL,
                 chunk_count INTEGER NOT NULL,
-                created_at INTEGER NOT NULL
+                created_at INTEGER NOT NULL,
+                context_chars INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
         )

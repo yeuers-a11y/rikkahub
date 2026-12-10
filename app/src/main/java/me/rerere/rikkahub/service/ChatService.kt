@@ -52,6 +52,9 @@ import me.rerere.rikkahub.data.ai.TranslationHandler
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.prompts.buildCompressPrompt
 import me.rerere.rikkahub.data.ai.tools.CodeModeSessionManager
+import me.rerere.rikkahub.data.ai.tools.formatIndexedSourcesForSummary
+import me.rerere.rikkahub.data.ai.tools.ToolOutputStore
+import me.rerere.rikkahub.data.ai.tools.ToolOutputSource
 import me.rerere.rikkahub.data.ai.tools.CodeModeStagedActionExecutor
 import me.rerere.rikkahub.data.ai.tools.InvalidMcpServerNamesException
 import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
@@ -134,6 +137,7 @@ class ChatService(
     private val backgroundShellManager: BackgroundShellManager,
     private val draftStore: ChatDraftStore,
     private val codeModeSessionManager: CodeModeSessionManager,
+    private val toolOutputStore: ToolOutputStore,
 ) {
     /** 一次 agent 运行发给模型的消息，和回复要写进的节点 */
     private class ReplyTarget(val history: List<UIMessage>, val nodeId: Uuid) {
@@ -1321,18 +1325,35 @@ class ChatService(
             ),
         )
 
+        // 压缩后原来的工具结果不在上下文里了，把仍可检索的大输出列在摘要后面，模型才知道还能取回
+        val indexedSources = indexedSourcesForSummary(conversation.id)
+        val checkpointText = listOfNotNull(summary, formatIndexedSourcesForSummary(indexedSources))
+            .joinToString("\n\n")
+
         // 原消息原样保留，摘要插在压缩范围的最后一条消息之后。摘要生成期间对话可能已变化，
         // 因此按节点定位插入到最新状态。
         session.update { latest ->
             val updated = latest.insertContextCheckpoint(
                 afterNodeId = nodes[endIndex - 1].id,
-                summary = summary,
+                summary = checkpointText,
             ) ?: throw IllegalStateException(
                 context.getString(R.string.chat_page_compress_conversation_changed)
             )
             if (clearSuggestions) updated.copy(chatSuggestions = emptyList()) else updated
         }
         session.flush()
+    }
+
+    private suspend fun indexedSourcesForSummary(conversationId: Uuid): List<ToolOutputSource> {
+        if (!settingsStore.settingsFlow.value.toolHarnessConfig.contextIndex) return emptyList()
+        return try {
+            toolOutputStore.sources(conversationId.toString())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to list indexed sources for compression summary", e)
+            emptyList()
+        }
     }
 
     // ---- 聊天页配置 ----
