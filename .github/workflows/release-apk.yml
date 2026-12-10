@@ -5,8 +5,9 @@ name: Release APK
 # - 推送 v 开头的 tag（如 v3.3.3-1），或手动运行时填了 tag：发正式 Release
 # - 手动运行不填 tag：master 上等同于合并后的构建，其他分支只上传 Actions 构件
 # - 改到出包相关文件的 PR：用临时密钥试打一次包，确认流水线能跑通，不发布
-# 签名密钥放在仓库 Secrets（KEYSTORE_BASE64 / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD），
-# GOOGLE_SERVICES_JSON 可选，没配时用占位配置，Firebase 统计和崩溃上报不生效
+# 签名密钥可选：配了仓库 Secrets（KEYSTORE_BASE64 / KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD）就用它签，
+# 没配时每次临时生成一把密钥签名，包能正常安装，但每次签名都不同，不能覆盖安装，只能卸载后全新安装。
+# GOOGLE_SERVICES_JSON 也可选，没配时用占位配置，Firebase 统计和崩溃上报不生效
 on:
   push:
     branches: [master]
@@ -63,16 +64,13 @@ jobs:
             mode=artifact
           fi
 
-          skip=false
-          if [ "$mode" != "check" ] && [ "$HAS_KEYSTORE" != "true" ]; then
-            msg="仓库还没配置签名密钥 Secrets（KEYSTORE_BASE64、KEYSTORE_PASSWORD、KEY_ALIAS、KEY_PASSWORD），无法出签名包"
-            if [ "$EVENT" = "push" ] && [ "$REF_TYPE" = "branch" ]; then
-              # 合并到 master 时不报红，只提示
-              echo "::warning::$msg，本次跳过"
-              skip=true
-            else
-              echo "::error::$msg"
-              exit 1
+          # PR 试打包不碰正式密钥；没配密钥 Secrets 时也用临时密钥
+          if [ "$mode" != "check" ] && [ "$HAS_KEYSTORE" = "true" ]; then
+            signing=release
+          else
+            signing=temp
+            if [ "$mode" != "check" ]; then
+              echo "::notice::未配置签名密钥 Secrets，用临时密钥签名：可以安装，但不能覆盖安装之前的包"
             fi
           fi
 
@@ -81,14 +79,13 @@ jobs:
           {
             echo "mode=$mode"
             echo "tag=${tag:-}"
-            echo "skip=$skip"
+            echo "signing=$signing"
             echo "version=$version"
             echo "short=$short"
           } >> "$GITHUB_OUTPUT"
-          echo "mode=$mode tag=${tag:-} version=$version commit=$short"
+          echo "mode=$mode signing=$signing tag=${tag:-} version=$version commit=$short"
 
       - name: Set up JDK
-        if: steps.mode.outputs.skip != 'true'
         uses: actions/setup-java@v4
         with:
           distribution: 'jetbrains'
@@ -97,14 +94,13 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Gradle
-        if: steps.mode.outputs.skip != 'true'
         uses: gradle/actions/setup-gradle@v4
 
       # 密钥只写到 runner 临时目录，不进工作区
       - name: Prepare signing and Firebase config
-        if: steps.mode.outputs.skip != 'true'
         env:
           MODE: ${{ steps.mode.outputs.mode }}
+          SIGNING: ${{ steps.mode.outputs.signing }}
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -112,14 +108,14 @@ jobs:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
           keystore="$RUNNER_TEMP/release.jks"
-          if [ "$MODE" = "check" ]; then
-            # PR 只验证能出包，用一次性密钥，不碰正式密钥
-            KEYSTORE_PASSWORD=ci-check-only
-            KEY_PASSWORD=ci-check-only
-            KEY_ALIAS=ci
+          if [ "$SIGNING" = "temp" ]; then
+            # 一次性密钥，随 runner 一起销毁
+            KEYSTORE_PASSWORD=$(openssl rand -hex 16)
+            KEY_PASSWORD=$KEYSTORE_PASSWORD
+            KEY_ALIAS=temp
             keytool -genkeypair -keystore "$keystore" -storetype PKCS12 \
               -storepass "$KEYSTORE_PASSWORD" -keypass "$KEY_PASSWORD" -alias "$KEY_ALIAS" \
-              -keyalg RSA -keysize 2048 -validity 1 -dname "CN=CI check" >/dev/null
+              -keyalg RSA -keysize 2048 -validity 36500 -dname "CN=Work temporary key" >/dev/null
           else
             # 兼容带换行的 base64
             printf '%s' "$KEYSTORE_BASE64" | tr -d ' \r\n' | base64 -d > "$keystore"
@@ -145,13 +141,11 @@ jobs:
 
       # 签名密码会进配置缓存，出包时不用配置缓存
       - name: Build APK
-        if: steps.mode.outputs.skip != 'true'
         run: |
           chmod +x gradlew
           ./gradlew --no-configuration-cache $GRADLE_EXTRA assembleGithubRelease
 
       - name: Collect outputs
-        if: steps.mode.outputs.skip != 'true'
         id: out
         env:
           MODE: ${{ steps.mode.outputs.mode }}
@@ -187,23 +181,23 @@ jobs:
           echo "apk=dist/$name" >> "$GITHUB_OUTPUT"
 
       - name: Upload artifact
-        if: steps.mode.outputs.skip != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: work-${{ steps.mode.outputs.version }}-${{ steps.mode.outputs.short }}${{ steps.mode.outputs.mode == 'check' && '-ci-check-unsigned-key' || '' }}
+          name: work-${{ steps.mode.outputs.version }}-${{ steps.mode.outputs.short }}${{ steps.mode.outputs.signing == 'temp' && '-temp-key' || '' }}
           path: dist/*
           retention-days: ${{ steps.mode.outputs.mode == 'check' && 3 || 14 }}
 
       - name: Update latest-master prerelease
-        if: steps.mode.outputs.skip != 'true' && steps.mode.outputs.mode == 'rolling'
+        if: steps.mode.outputs.mode == 'rolling'
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.mode.outputs.version }}
           SHORT: ${{ steps.mode.outputs.short }}
+          SIGN_NOTE: ${{ steps.mode.outputs.signing == 'temp' && '用临时密钥签名，不能覆盖安装，请先卸载旧版再安装。' || '用仓库签名密钥签名，可直接覆盖安装。' }}
         run: |
           subject=$(git log -1 --format=%s)
-          notes=$(printf '最新 master 自动构建，每次合并都会覆盖。\n\n- 版本：%s\n- 提交：%s %s\n- 构建：%s\n\n> 签名和正式 Release 相同，可直接覆盖安装。' \
-            "$VERSION" "$SHORT" "$subject" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
+          notes=$(printf '最新 master 自动构建，每次合并都会覆盖。\n\n- 版本：%s\n- 提交：%s %s\n- 构建：%s\n\n> %s' \
+            "$VERSION" "$SHORT" "$subject" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" "$SIGN_NOTE")
           if gh release view "$ROLLING_TAG" >/dev/null 2>&1; then
             # 把 tag 挪到这次提交，再替换文件
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$ROLLING_TAG" -f sha="$GITHUB_SHA" -F force=true >/dev/null
@@ -218,13 +212,18 @@ jobs:
           fi
 
       - name: Publish release
-        if: steps.mode.outputs.skip != 'true' && steps.mode.outputs.mode == 'release'
+        if: steps.mode.outputs.mode == 'release'
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.mode.outputs.tag }}
+          SIGNING: ${{ steps.mode.outputs.signing }}
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest
+            extra=()
+            if [ "$SIGNING" = "temp" ]; then
+              extra=(--notes "> 用临时密钥签名，不能覆盖安装，请先卸载旧版再安装。")
+            fi
+            gh release create "$TAG" dist/* --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest "${extra[@]}"
           fi
