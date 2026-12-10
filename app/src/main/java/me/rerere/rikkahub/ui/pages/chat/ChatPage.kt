@@ -433,6 +433,7 @@ private fun ChatPageContent(
                     chatScrollAnchor.anchorTurnOf(conversation.messageNodes, it.id)
                     vm.regenerateAtMessage(it)
                 },
+                onContinueAfterError = { vm.continueAfterError(it) },
                 onEdit = {
                     inputState.editingMessage = it.id
                     inputState.setContents(it.parts)

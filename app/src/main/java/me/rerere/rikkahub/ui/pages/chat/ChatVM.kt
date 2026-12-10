@@ -365,6 +365,11 @@ class ChatVM(
         chatService.regenerateAtMessage(_conversationId, message.id)
     }
 
+    fun continueAfterError(message: UIMessage) {
+        analytics.logEvent("ai_continue_after_error", null)
+        chatService.continueAfterError(_conversationId, message.id)
+    }
+
     fun handleToolApproval(
         toolCallId: String,
         approved: Boolean,

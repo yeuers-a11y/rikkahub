@@ -736,6 +736,8 @@
   <string name="tool_ui_shell_background_stopped">已停止 · %1$s</string>
   <string name="tool_ui_shell_background">背景 · %1$s</string>
   <string name="chat_page_notice_retry">重試</string>
+  <string name="chat_message_continue_after_error">繼續</string>
+  <string name="chat_message_regenerate">重新產生</string>
   <string name="notification_background_shell_running">背景指令執行中：%1$d</string>
   <string name="background_shell_notice_exited">背景指令已結束，結束代碼 %1$d：%2$s</string>
   <string name="background_shell_notice_stopped">背景指令已被你停止：%1$s</string>

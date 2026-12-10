@@ -750,6 +750,8 @@
   <string name="tool_ui_shell_background_stopped">已停止 · %1$s</string>
   <string name="tool_ui_shell_background">后台 · %1$s</string>
   <string name="chat_page_notice_retry">重试</string>
+  <string name="chat_message_continue_after_error">继续</string>
+  <string name="chat_message_regenerate">重新生成</string>
   <string name="notification_background_shell_running">后台命令运行中：%1$d</string>
   <string name="background_shell_notice_exited">后台命令已退出，退出码为 %1$d：%2$s</string>
   <string name="background_shell_notice_stopped">后台命令已被你停止：%1$s</string>

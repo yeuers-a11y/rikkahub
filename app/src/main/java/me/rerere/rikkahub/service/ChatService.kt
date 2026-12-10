@@ -73,6 +73,7 @@ import me.rerere.rikkahub.data.model.isAwaitingToolApproval
 import me.rerere.rikkahub.data.model.lastContextTokens
 import me.rerere.rikkahub.data.model.localFileUrls
 import me.rerere.rikkahub.data.model.replaceUserRegexes
+import me.rerere.rikkahub.data.model.resumedAfterError
 import me.rerere.rikkahub.data.model.selectBranch
 import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.data.model.withAssistantUpdate
@@ -616,6 +617,39 @@ class ChatService(
                     } else {
                         runTurn(session, regenerateNodeId = node.id)
                     }
+                } catch (e: Exception) {
+                    reportFailure(session, e, R.string.error_title_regenerate_message)
+                }
+            }
+
+            session.setJob(job)
+        }
+    }
+
+    // ---- 回复失败后继续 ----
+
+    /**
+     * 自动重试用完、回复失败后接着跑：从最后一个成功执行的工具继续，已经完成的步骤（包括有副作用的命令）不会重做。
+     * 只对当前分支最后一条、带错误反馈的助手消息有效，见 [resumedAfterError]。
+     */
+    fun continueAfterError(conversationId: Uuid, messageId: Uuid) {
+        val session = sessionManager.getOrCreate(conversationId)
+        synchronized(session) {
+            val previousJob = session.getJob()
+            val job = launchGenerationJob(conversationId = conversationId) {
+                try {
+                    previousJob?.join()
+                    session.replyMessageId.value = null
+                    ensureInitialized(session)
+                    session.tryUpdate { conversation ->
+                        val node = conversation.messageNodes.lastOrNull() ?: return@tryUpdate null
+                        val message = node.currentMessage
+                        if (message.id != messageId) return@tryUpdate null
+                        val resumed = message.resumedAfterError() ?: return@tryUpdate null
+                        conversation.upsertMessage(node.id, resumed)
+                    } ?: return@launchGenerationJob
+                    session.flush()
+                    runTurn(session)
                 } catch (e: Exception) {
                     reportFailure(session, e, R.string.error_title_regenerate_message)
                 }
