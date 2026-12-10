@@ -194,6 +194,8 @@ class ChatToolFactory(
                 userText = latestUserText,
                 threshold = harness.contextIndexThreshold
                     .coerceIn(MIN_CONTEXT_INDEX_THRESHOLD, MAX_CONTEXT_INDEX_THRESHOLD),
+                // 和按需加载工具共用下发的同义词词典，业务专有词也能对上
+                synonyms = harness.synonymMap,
             )
         } else {
             null
@@ -216,6 +218,7 @@ class ChatToolFactory(
         val conversationId: String,
         val userText: String,
         val threshold: Int,
+        val synonyms: Map<String, List<String>>,
     )
 
     private fun withOutputTruncation(tool: Tool, mode: OutputTruncationMode, indexing: OutputIndexing?): Tool {
@@ -268,13 +271,13 @@ class ChatToolFactory(
                 chunks = chunks,
             )
             // 块都在内存里，直接打分挑选，不经过 FTS5：结果不受分词器影响，也少一次查询
-            val hint = buildHintTerms(indexing.userText, input)
-            val (relevant, matched) = selectRelevantChunks(chunks, hint)
+            val hint = buildHintTerms(indexing.userText, input, indexing.synonyms)
+            val (relevant, mode) = selectRelevantChunks(chunks, hint)
             val workspaceHint = saveFullOutput(fullText, mode)?.hintLines.orEmpty()
             Log.i(
                 TAG,
                 "indexOutput: $toolName $totalChars chars -> ${chunks.size} chunks as $sourceId, " +
-                    "userTerms=${hint.fromUser.size} argTerms=${hint.fromArguments.size} matched=$matched " +
+                    "userTerms=${hint.fromUser.size} argTerms=${hint.fromArguments.size} mode=$mode " +
                     "picked=${relevant.map { it.index }}"
             )
             listOf(
@@ -285,7 +288,7 @@ class ChatToolFactory(
                         indexedChars = indexedText.length,
                         chunks = chunks,
                         relevant = relevant,
-                        matched = matched,
+                        mode = mode,
                         jsonShape = jsonShapeOf(indexedText),
                         workspaceHint = workspaceHint,
                     )

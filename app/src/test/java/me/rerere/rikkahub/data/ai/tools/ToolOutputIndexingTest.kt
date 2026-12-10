@@ -161,13 +161,14 @@ class ToolOutputIndexingTest {
             ToolOutputChunk(i, "c$i", "x".repeat(2_500) + extra)
         }
 
-        val (picked, matched) = selectRelevantChunks(chunks, HintTerms(listOf("缓存"), emptyList()), budgetChars = 6_000)
-        assertTrue(matched)
+        val (picked, mode) = selectRelevantChunks(chunks, HintTerms(listOf("缓存"), emptyList()), budgetChars = 6_000)
+        assertEquals(RelevantMode.MATCHED, mode)
         assertEquals(2, picked.size)
         assertTrue(picked.any { it.index == 7 })
 
-        val (head, headMatched) = selectRelevantChunks(chunks, HintTerms(listOf("nothing"), listOf("nada")), budgetChars = 6_000)
-        assertFalse(headMatched)
+        val plain = (0 until 10).map { ToolOutputChunk(it, "c", "same words here ".repeat(150)) }
+        val (head, headMode) = selectRelevantChunks(plain, HintTerms(listOf("nothing"), listOf("nada")), budgetChars = 6_000)
+        assertEquals(RelevantMode.HEAD, headMode)
         assertEquals(listOf(0, 1), head.map { it.index })
     }
 
@@ -178,14 +179,14 @@ class ToolOutputIndexingTest {
             ToolOutputChunk(1, "$.text", "订单同步正常 order=1\n".repeat(100)),
             ToolOutputChunk(2, "$.text", "订单同步正常 order=2\n支付回调超时 order=8848"),
         )
-        val (picked, matched) = selectRelevantChunks(chunks, HintTerms(listOf("支付", "订单"), listOf("workspace", "test", "log")))
-        assertTrue(matched)
+        val (picked, mode) = selectRelevantChunks(chunks, HintTerms(listOf("支付", "订单"), listOf("workspace", "test", "log")))
+        assertEquals(RelevantMode.MATCHED, mode)
         // 回显路径的那块不会因为参数里的路径排到前面，含"支付"的块一定在
         assertTrue(picked.any { it.index == 2 })
         assertFalse(picked.any { it.index == 0 })
 
-        val (byArgs, byArgsMatched) = selectRelevantChunks(chunks, HintTerms(listOf("退款"), listOf("workspace", "test", "log")))
-        assertTrue(byArgsMatched)
+        val (byArgs, byArgsMode) = selectRelevantChunks(chunks, HintTerms(listOf("退款"), listOf("workspace", "test", "log")))
+        assertEquals(RelevantMode.MATCHED, byArgsMode)
         assertEquals(0, byArgs.first().index)
     }
 
@@ -197,6 +198,50 @@ class ToolOutputIndexingTest {
         assertEquals(3, rankTexts(texts, listOf("订单"), ignoreUbiquitous = false).size)
         // 英文前缀命中、不区分大小写
         assertEquals(listOf(1), rankTexts(listOf("nothing", "Configuration error"), listOf("config")))
+    }
+
+    private fun paymentLogOutput(): String {
+        val log = buildString {
+            for (i in 1..3000) {
+                append("[$i] INFO 订单同步正常 order=$i shop=north latency=12ms\n")
+                if (i == 1777) append("[1777] ERROR 支付回调超时 order=8848 gateway=alipay retry=3\n")
+            }
+        }
+        return buildJsonObject {
+            put("path", "/workspace/test_log.txt")
+            put("text", log)
+        }.toString()
+    }
+
+    private val readArgs = buildJsonObject { put("path", "/workspace/test_log.txt") }
+
+    @Test
+    fun `questions worded differently from the log still find the error line through synonyms`() {
+        val chunks = chunkToolOutput(paymentLogOutput())
+        for (question in listOf("日志里有没有异常？", "帮我看看有没有出错的地方", "有请求超时吗", "any errors in this file?")) {
+            val (picked, mode) = selectRelevantChunks(chunks, buildHintTerms(question, readArgs))
+            assertEquals(question, RelevantMode.MATCHED, mode)
+            assertTrue(question, picked.any { "支付回调超时" in it.text })
+        }
+    }
+
+    @Test
+    fun `an unrelated question falls back to the beginning plus the most unusual chunk`() {
+        val chunks = chunkToolOutput(paymentLogOutput())
+        val (picked, mode) = selectRelevantChunks(chunks, buildHintTerms("这个文件主要讲了什么？", readArgs))
+
+        assertEquals(RelevantMode.SALIENT, mode)
+        assertEquals(0, picked.first().index)
+        assertTrue(picked.any { "支付回调超时" in it.text })
+    }
+
+    @Test
+    fun `english terms match at word starts only`() {
+        assertEquals(listOf(1), rankTexts(listOf("catalog display token", "login pay ok"), listOf("log", "pay", "ok")))
+        assertTrue(expandSynonyms("please display the token").isEmpty())
+        assertTrue("payment" in expandSynonyms("付款失败了"))
+        assertTrue("error" in expandSynonyms("付款失败了"))
+        assertEquals(listOf("发票", "invoice"), expandSynonyms("发票在哪", mapOf("发票" to listOf("Invoice"))))
     }
 
     @Test
@@ -219,11 +264,11 @@ class ToolOutputIndexingTest {
             args,
         )
 
-        val (picked, matched) = selectRelevantChunks(chunks, hint)
+        val (picked, mode) = selectRelevantChunks(chunks, hint)
 
-        assertTrue(matched)
+        assertEquals(RelevantMode.MATCHED, mode)
         assertTrue(picked.any { "支付回调超时" in it.text })
-        val text = formatIndexedOutput("o1", output.length, output.length, chunks, picked, matched, jsonShapeOf(output), emptyList())
+        val text = formatIndexedOutput("o1", output.length, output.length, chunks, picked, mode, jsonShapeOf(output), emptyList())
         assertTrue(text.contains("ERROR 支付回调超时 order=8848"))
     }
 
@@ -236,7 +281,9 @@ class ToolOutputIndexingTest {
         }
         val hint = buildHintTerms("帮我看看哪些 issue 和缓存有关", args)
 
-        assertEquals(listOf("vitejs", "vite", "open"), hint.fromArguments)
+        // 路径、URL、仓库名这类带 "/" 的值不当检索词，输出里常原样回显
+        assertEquals(listOf("open"), hint.fromArguments)
+        assertTrue(buildHintTerms("", buildJsonObject { put("url", "https://example.com/a"); put("file", "notes.md") }).fromArguments.isEmpty())
         assertTrue("缓存" in hint.fromUser)
         assertTrue("issue" in hint.fromUser)
         assertFalse("vite" in hint.fromUser)
@@ -251,7 +298,7 @@ class ToolOutputIndexingTest {
             indexedChars = 80_000,
             chunks = chunks,
             relevant = chunks.take(1),
-            matched = true,
+            mode = RelevantMode.MATCHED,
             jsonShape = jsonShapeOf(bigJsonArray(300).toString()),
             workspaceHint = listOf("Full output saved to: /tool_outputs/x.txt"),
         )
