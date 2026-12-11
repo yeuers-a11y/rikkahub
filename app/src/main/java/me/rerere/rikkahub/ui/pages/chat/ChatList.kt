@@ -64,18 +64,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
-import kotlin.math.pow
-import kotlin.math.roundToInt
-import kotlin.uuid.Uuid
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.tools.CodeModeLiveStateRegistry
 import me.rerere.rikkahub.data.datastore.DisplaySetting
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.model.Assistant
@@ -86,7 +84,6 @@ import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.model.replaceRegexes
 import me.rerere.rikkahub.service.ChatError
-import me.rerere.rikkahub.data.ai.tools.CodeModeLiveStateRegistry
 import me.rerere.rikkahub.ui.components.message.ChatMessage
 import me.rerere.rikkahub.ui.components.message.splitMarkdownParagraphs
 import me.rerere.rikkahub.ui.components.richtext.MarkdownDocumentCache
@@ -96,6 +93,9 @@ import me.rerere.rikkahub.ui.components.ui.UIAvatar
 import me.rerere.rikkahub.ui.hooks.ImeLazyListAutoScroller
 import me.rerere.rikkahub.ui.theme.ChatFontProvider
 import me.rerere.ui.components.ListSelectableItem
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.uuid.Uuid
 
 private const val TAG = "ChatList"
 private const val ScrollBottomKey = "ScrollBottomKey"
@@ -333,7 +333,9 @@ private fun ChatListNormal(
                     settings.displaySetting.volumeKeyScrollRatio
                 scope.launch { state.scrollBy(if (isVolumeUp) -scrollAmount else scrollAmount) }
                 true
-            } else false
+            } else {
+                false
+            }
         }
         activity?.volumeKeyListeners?.add(listener)
         onDispose {
@@ -408,7 +410,9 @@ private fun ChatListNormal(
     ) {
         // 用户主动滚动时根据是否停在底部决定是否保持自动跟随，避免向上翻看历史时被拉回
         LaunchedEffect(state) {
-            snapshotFlow { state.isScrollInProgress to state.layoutInfo.visibleItemsInfo }.collect { (scrolling, visible) ->
+            snapshotFlow {
+                state.isScrollInProgress to state.layoutInfo.visibleItemsInfo
+            }.collect { (scrolling, visible) ->
                 if (scrolling) {
                     followBottomSticky = visible.isNearBottom()
                 }
@@ -484,110 +488,114 @@ private fun ChatListNormal(
                     .topFadingEdge(innerPadding.calculateTopPadding() + 24.dp)
                     .hazeSource(state = hazeState),
             ) {
-            itemsIndexed(
-                items = conversation.messageNodes,
-                key = { index, item -> item.id },
-            ) { index, node ->
-                Column(
-                    modifier = Modifier
-                        // 新消息加入列表时柔和淡入；只做透明度，不做位移动画，避免干扰滚动锚定与吸底
-                        .animateItem(
-                            fadeInSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
-                            placementSpec = null,
-                            fadeOutSpec = null,
-                        )
-                        .then(
-                            if (index == lastMessageIndex) {
-                                Modifier.chatAnchorMinHeight(lastNodeMinHeight)
-                            } else {
-                                Modifier.padding(bottom = 20.dp)
-                            },
-                        ),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    ListSelectableItem(
-                        key = node.id,
-                        modifier = if (node.id == scrollAnchor.nodeId) Modifier.chatAnchorMessage(scrollAnchor) else Modifier,
-                        onSelectChange = {
-                            if (!selectedItems.contains(node.id)) {
-                                selectedItems.add(node.id)
-                            } else {
-                                selectedItems.remove(node.id)
-                            }
-                        },
-                        selectedKeys = selectedItems,
-                        enabled = selectionState.selecting,
+                itemsIndexed(
+                    items = conversation.messageNodes,
+                    key = { index, item -> item.id },
+                ) { index, node ->
+                    Column(
+                        modifier = Modifier
+                            // 新消息加入列表时柔和淡入；只做透明度，不做位移动画，避免干扰滚动锚定与吸底
+                            .animateItem(
+                                fadeInSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+                                placementSpec = null,
+                                fadeOutSpec = null,
+                            )
+                            .then(
+                                if (index == lastMessageIndex) {
+                                    Modifier.chatAnchorMinHeight(lastNodeMinHeight)
+                                } else {
+                                    Modifier.padding(bottom = 20.dp)
+                                },
+                            ),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        ChatMessage(
-                            node = node,
-                            model = node.currentMessage.modelId?.let(modelById::get)
-                                ?: node.currentMessage.snapshotModel(),
-                            assistant = assistant,
-                            loading = loading && !compressing && index == lastMessageIndex,
-                            onRegenerate = {
-                                onRegenerate(node.currentMessage)
-                            },
-                            onContinueAfterError = {
-                                onContinueAfterError(node.currentMessage)
-                            },
-                            onEdit = {
-                                onEdit(node.currentMessage)
-                            },
-                            onFork = {
-                                onForkMessage(node.currentMessage)
-                            },
-                            onDelete = {
-                                onDelete(node.currentMessage)
-                            },
-                            onShare = {
-                                // 默认选中从第一条到这一条
-                                selectionState.start(
-                                    conversation.messageNodes.map { it.id }
-                                        .subList(0, conversation.messageNodes.indexOf(node) + 1)
-                                )
-                            },
-                            onUpdate = {
-                                onUpdateMessage(it)
-                            },
-                            isFavorite = node.isFavorite,
-                            onToggleFavorite = {
-                                onToggleFavorite?.invoke(node)
-                            },
-                            onTranslate = onTranslate,
-                            onClearTranslation = onClearTranslation,
-                            onToolApproval = onToolApproval,
-                            onToolAnswer = onToolAnswer,
-                            onStreamingAnimatingChange = if (index == lastMessageIndex) {
-                                { isLastMessageAnimating = it }
+                        ListSelectableItem(
+                            key = node.id,
+                            modifier = if (node.id == scrollAnchor.nodeId) {
+                                Modifier.chatAnchorMessage(scrollAnchor)
                             } else {
-                                null
+                                Modifier
                             },
-                            lastMessage = index == lastMessageIndex,
-                            conversationId = conversation.id,
-                        )
+                            onSelectChange = {
+                                if (!selectedItems.contains(node.id)) {
+                                    selectedItems.add(node.id)
+                                } else {
+                                    selectedItems.remove(node.id)
+                                }
+                            },
+                            selectedKeys = selectedItems,
+                            enabled = selectionState.selecting,
+                        ) {
+                            ChatMessage(
+                                node = node,
+                                model = node.currentMessage.modelId?.let(modelById::get)
+                                    ?: node.currentMessage.snapshotModel(),
+                                assistant = assistant,
+                                loading = loading && !compressing && index == lastMessageIndex,
+                                onRegenerate = {
+                                    onRegenerate(node.currentMessage)
+                                },
+                                onContinueAfterError = {
+                                    onContinueAfterError(node.currentMessage)
+                                },
+                                onEdit = {
+                                    onEdit(node.currentMessage)
+                                },
+                                onFork = {
+                                    onForkMessage(node.currentMessage)
+                                },
+                                onDelete = {
+                                    onDelete(node.currentMessage)
+                                },
+                                onShare = {
+                                    // 默认选中从第一条到这一条。读最新的会话而不是捕获 conversation：
+                                    // 流式输出时它每个分块都在变，捕获它会让所有消息的回调跟着变、整列表重组
+                                    val nodeIds = conversationUpdated.messageNodes.map { it.id }
+                                    selectionState.start(nodeIds.subList(0, nodeIds.indexOf(node.id) + 1))
+                                },
+                                onUpdate = {
+                                    onUpdateMessage(it)
+                                },
+                                isFavorite = node.isFavorite,
+                                onToggleFavorite = {
+                                    onToggleFavorite?.invoke(node)
+                                },
+                                onTranslate = onTranslate,
+                                onClearTranslation = onClearTranslation,
+                                onToolApproval = onToolApproval,
+                                onToolAnswer = onToolAnswer,
+                                onStreamingAnimatingChange = if (index == lastMessageIndex) {
+                                    { isLastMessageAnimating = it }
+                                } else {
+                                    null
+                                },
+                                lastMessage = index == lastMessageIndex,
+                                conversationId = conversation.id,
+                            )
+                        }
                     }
                 }
-            }
 
-            if (!loading && assistant?.allowConversationSystemPrompt == true && onConversationSystemPromptChange != null) {
-                item(key = "ConversationSystemPrompt") {
-                    Box(modifier = Modifier.padding(top = 12.dp)) {
-                        ConversationSystemPromptButton(
-                            customSystemPrompt = conversation.customSystemPrompt,
-                            onSystemPromptChange = onConversationSystemPromptChange,
-                        )
+                val showSystemPromptButton = !loading && assistant?.allowConversationSystemPrompt == true
+                if (showSystemPromptButton && onConversationSystemPromptChange != null) {
+                    item(key = "ConversationSystemPrompt") {
+                        Box(modifier = Modifier.padding(top = 12.dp)) {
+                            ConversationSystemPromptButton(
+                                customSystemPrompt = conversation.customSystemPrompt,
+                                onSystemPromptChange = onConversationSystemPromptChange,
+                            )
+                        }
                     }
                 }
-            }
 
-            // 1.dp 底部哨兵 + 7.dp bottom contentPadding = 8.dp，与消息操作栏上方间距一致
-            item(ScrollBottomKey) {
-                Spacer(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(1.dp)
-                )
-            }
+                // 1.dp 底部哨兵 + 7.dp bottom contentPadding = 8.dp，与消息操作栏上方间距一致
+                item(ScrollBottomKey) {
+                    Spacer(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                    )
+                }
             }
         }
 
