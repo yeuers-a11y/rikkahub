@@ -18,6 +18,9 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          # spotless 用 ratchetFrom("origin/master") 只查改过的文件，需要 master 的历史
+          fetch-depth: 0
 
       # 与 Android Studio 自带的 JetBrains Runtime 21 保持一致
       - name: Set up JDK
@@ -51,6 +54,29 @@ jobs:
             python3 .github/scripts/report_failures.py build.log
           fi
           exit "$status"
+
+      # 只检查相对 master 改过的 Kotlin 文件；本地用 ./gradlew spotlessApply 修
+      - name: Check formatting
+        run: ./gradlew spotlessCheck
+
+      # 存量问题在 app/lint-baseline.xml 里；baseline 还不存在时这一步会生成它，下面上传后提交进仓库
+      - name: Android Lint
+        run: ./gradlew :app:lintGithubDebug -Dlint.baselines.continue=true
+
+      - name: Upload lint baseline
+        if: always() && hashFiles('app/lint-baseline.xml') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: lint-baseline
+          path: app/lint-baseline.xml
+
+      - name: Upload lint report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lint-report
+          path: app/build/reports/lint-results-*.html
+          if-no-files-found: ignore
 
       - name: Upload test reports
         if: failure()
