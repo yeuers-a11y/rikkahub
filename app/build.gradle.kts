@@ -121,6 +121,11 @@ android {
             excludes += "org/bouncycastle/pqc/crypto/picnic/**"
         }
     }
+    lint {
+        // 存量问题记在 baseline 里，CI 只拦新增的；baseline 不存在时由 CI 生成后提交
+        baseline = file("lint-baseline.xml")
+        checkDependencies = false
+    }
     tasks.withType<KotlinCompile>().configureEach {
         compilerOptions.optIn.add("androidx.compose.material3.ExperimentalMaterial3Api")
         compilerOptions.optIn.add("androidx.compose.material3.ExperimentalMaterial3ExpressiveApi")

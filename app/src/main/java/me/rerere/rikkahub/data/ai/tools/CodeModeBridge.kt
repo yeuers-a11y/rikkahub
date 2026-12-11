@@ -1,7 +1,6 @@
 package me.rerere.rikkahub.data.ai.tools
 
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -50,239 +49,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
-
-internal enum class CodeModeLanguage(val id: String) {
-    PYTHON("python"),
-    JAVASCRIPT("javascript"),
-    ;
-
-    companion object {
-        fun parse(raw: String?): CodeModeLanguage = when (raw?.trim()?.lowercase()) {
-            null, "", "python", "py", "python3" -> PYTHON
-            "javascript", "js", "node", "nodejs" -> JAVASCRIPT
-            else -> error("Unsupported language '$raw'. Supported languages: python, javascript.")
-        }
-    }
-}
-
-internal data class CodeModeToolTrace(
-    val name: String,
-    val durationMs: Long,
-    val ok: Boolean,
-    val error: String? = null,
-)
-
-internal data class EmittedWorkspaceArtifact(
-    val kind: String,
-    val path: String,
-    val fileName: String,
-    val caption: String? = null,
-)
-
-internal data class CodeModeEmitOutcome(
-    val part: UIMessagePart,
-    val fileName: String,
-    val mimeType: String? = null,
-    val sizeBytes: Long? = null,
-)
-
-internal data class CodeModeExecutionResult(
-    val ok: Boolean,
-    val language: CodeModeLanguage,
-    val stdout: String,
-    val stderr: String,
-    val result: JsonElement,
-    val error: String? = null,
-    val timedOut: Boolean = false,
-    val toolCalls: List<CodeModeToolTrace> = emptyList(),
-    val extraParts: List<UIMessagePart> = emptyList(),
-    val stagedActions: List<StagedToolAction> = emptyList(),
-    val emittedFiles: List<EmittedWorkspaceArtifact> = emptyList(),
-    val sessionReset: Boolean = false,
-    val resetReason: String? = null,
-    val reusedSession: Boolean = false,
-    val variables: JsonObject? = null,
-) {
-    fun toMessageParts(): List<UIMessagePart> {
-        val payload = buildJsonObject {
-            put("ok", ok)
-            put("language", language.id)
-            if (timedOut) put("timedOut", true)
-            if (reusedSession) put("reusedSession", true)
-            if (sessionReset) {
-                put("sessionReset", true)
-                resetReason?.let { put("resetReason", it) }
-            }
-            if (stdout.isNotEmpty()) put("stdout", stdout)
-            if (stderr.isNotEmpty()) put("stderr", stderr)
-            if (result !is JsonNull) put("result", result)
-            error?.takeIf { it.isNotBlank() }?.let { put("error", it) }
-            if (variables != null && variables.isNotEmpty()) {
-                put("variables", variables)
-            }
-            if (toolCalls.isNotEmpty()) {
-                put("toolCalls", buildJsonArray {
-                    toolCalls.forEach { trace ->
-                        add(buildJsonObject {
-                            put("name", trace.name)
-                            put("durationMs", trace.durationMs)
-                            put("ok", trace.ok)
-                            trace.error?.let { put("error", it) }
-                        })
-                    }
-                })
-            }
-            if (emittedFiles.isNotEmpty()) {
-                put("emittedFiles", buildJsonArray {
-                    emittedFiles.forEach { item ->
-                        add(buildJsonObject {
-                            put("kind", item.kind)
-                            put("path", item.path)
-                            put("fileName", item.fileName)
-                            item.caption?.takeIf { it.isNotBlank() }?.let { put("caption", it) }
-                        })
-                    }
-                })
-            }
-            if (stagedActions.isNotEmpty()) {
-                put("stagedActions", buildJsonArray {
-                    stagedActions.forEach { action ->
-                        add(buildJsonObject {
-                            put("index", action.index)
-                            put("name", action.name)
-                            put("arguments", action.arguments)
-                            if (action.summary.isNotBlank()) put("summary", action.summary)
-                            if (action.requiresApproval) put("requiresApproval", true)
-                        })
-                    }
-                })
-            }
-        }
-        return listOf(UIMessagePart.Text(payload.toString())) + extraParts
-    }
-}
-
-/**
- * 可暂停执行预算计时器：等待用户审批时调用 [pause] 冻结剩余时间，审批完成后 [resume] 继续计时，
- * 避免用户阅读审批卡片期间误触发脚本超时。支持并发重入（引用计数）。
- */
-internal class PausableDeadline(
-    private val budgetMillis: Long,
-    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
-) {
-    private val lock = Any()
-    private var activeElapsedMs: Long = 0L
-    private var activeSinceMs: Long? = nowMs()
-    private var pauseDepth: Int = 0
-    private var resumeSignal = CompletableDeferred<Unit>()
-
-    fun pause() {
-        synchronized(lock) {
-            if (pauseDepth == 0) {
-                activeSinceMs?.let { started ->
-                    activeElapsedMs += (nowMs() - started).coerceAtLeast(0L)
-                }
-                activeSinceMs = null
-                if (resumeSignal.isCompleted) {
-                    resumeSignal = CompletableDeferred()
-                }
-            }
-            pauseDepth++
-        }
-    }
-
-    fun resume() {
-        val toComplete = synchronized(lock) {
-            if (pauseDepth <= 0) return
-            pauseDepth--
-            if (pauseDepth == 0) {
-                activeSinceMs = nowMs()
-                resumeSignal
-            } else {
-                null
-            }
-        }
-        toComplete?.complete(Unit)
-    }
-
-    fun remainingMillis(): Long = synchronized(lock) {
-        val running = activeSinceMs?.let { (nowMs() - it).coerceAtLeast(0L) } ?: 0L
-        (budgetMillis - (activeElapsedMs + running)).coerceAtLeast(0L)
-    }
-
-    fun isPaused(): Boolean = synchronized(lock) { pauseDepth > 0 }
-
-    suspend fun awaitExpiration() {
-        while (true) {
-            val (paused, signal, remaining) = synchronized(lock) {
-                val running = activeSinceMs?.let { (nowMs() - it).coerceAtLeast(0L) } ?: 0L
-                val rem = (budgetMillis - (activeElapsedMs + running)).coerceAtLeast(0L)
-                Triple(pauseDepth > 0, resumeSignal, rem)
-            }
-            if (paused) {
-                signal.await()
-            } else {
-                if (remaining <= 0L) return
-                delay(remaining)
-            }
-        }
-    }
-}
-
-/**
- * 校验并规范化代码模式 `show_image` / `emit_file` 请求的路径，拦截 `..` 路径穿越逃出 `workspaceDir`。
- */
-internal fun resolveAndValidateWorkspaceEmitPath(
-    rawPath: String,
-    workspaceDir: String,
-    cwd: String,
-): Result<String> {
-    val trimmed = rawPath.replace('\\', '/').trim()
-    if (trimmed.isEmpty()) return Result.failure(IllegalArgumentException("path is required"))
-    if ('\u0000' in trimmed) return Result.failure(IllegalArgumentException("path contains invalid NUL character"))
-
-    val normalizedRoot = normalizePosixPath(workspaceDir.replace('\\', '/').trim())
-    if (normalizedRoot.isEmpty() || !normalizedRoot.startsWith("/")) {
-        return Result.failure(IllegalArgumentException("workspace directory is unavailable"))
-    }
-
-    val combined = if (trimmed.startsWith("/")) {
-        trimmed
-    } else {
-        val cleanCwd = cwd.replace('\\', '/').trim().trim('/')
-        val base = if (cleanCwd.isEmpty()) normalizedRoot else "$normalizedRoot/$cleanCwd"
-        "$base/$trimmed"
-    }
-    val resolved = normalizePosixPath(combined)
-
-    val withinWorkspace = if (normalizedRoot == "/") {
-        resolved.startsWith("/") && resolved != "/"
-    } else {
-        resolved.startsWith("$normalizedRoot/")
-    }
-    if (!withinWorkspace) {
-        return Result.failure(
-            SecurityException("Path '$rawPath' escapes workspace directory '$normalizedRoot' and is blocked.")
-        )
-    }
-    return Result.success(resolved)
-}
-
-private fun normalizePosixPath(path: String): String {
-    val segments = ArrayDeque<String>()
-    for (part in path.split('/')) {
-        when {
-            part.isEmpty() || part == "." -> Unit
-            part == ".." -> if (segments.isNotEmpty()) segments.removeLast()
-            else -> segments.addLast(part)
-        }
-    }
-    return "/" + segments.joinToString("/")
-}
-
-internal val ALLOWED_EMIT_IMAGE_EXTENSIONS: Set<String> = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
-internal const val MAX_EMIT_IMAGE_BYTES: Long = 10L * 1024 * 1024
-internal const val MAX_EMIT_FILE_BYTES: Long = 50L * 1024 * 1024
 
 /**
  * 工作区代码模式桥接器（RPC v2）：
@@ -565,7 +331,9 @@ internal object CodeModeBridge {
                             when (frame["type"]?.jsonPrimitive?.contentOrNull) {
                                 "done" -> {
                                     val frameExecId = frame["execId"]?.jsonPrimitive?.contentOrNull
-                                    if (expectedExecId == null || frameExecId == null || frameExecId == expectedExecId) {
+                                    val matchesExec = expectedExecId == null || frameExecId == null ||
+                                        frameExecId == expectedExecId
+                                    if (matchesExec) {
                                         doneFrame = frame
                                         break
                                     }
@@ -777,7 +545,7 @@ internal object CodeModeBridge {
         val includeDependencies = frame["includeDependencies"]?.jsonPrimitive?.booleanOrNull
             ?: frame["include_dependencies"]?.jsonPrimitive?.booleanOrNull
             ?: (op == "describe" || names.isNotEmpty())
-        val defaultDetail = if (op == "describe" || names.isNotEmpty()) SearchDetailMode.COMPACT else SearchDetailMode.COMPACT
+        val defaultDetail = SearchDetailMode.COMPACT
         val detail = frame["detail"]?.jsonPrimitive?.contentOrNull?.let {
             SearchDetailMode.parse(it, hasExplicitNames = op == "describe" || names.isNotEmpty())
         } ?: defaultDetail
@@ -827,7 +595,11 @@ internal object CodeModeBridge {
         val caption = frame["caption"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
 
         val effectiveWsDir = workspaceDir?.takeIf { it.isNotBlank() }
-            ?: return rpcError(reqId, code = "emit_unavailable", message = "Workspace directory is not configured for emit.")
+            ?: return rpcError(
+                reqId,
+                code = "emit_unavailable",
+                message = "Workspace directory is not configured for emit."
+            )
 
         val resolvedPath = resolveAndValidateWorkspaceEmitPath(rawPath, effectiveWsDir, cwd)
             .getOrElse { err ->
@@ -839,16 +611,21 @@ internal object CodeModeBridge {
                 .substringAfterLast('.', "")
                 .lowercase(Locale.ROOT)
             if (ext !in ALLOWED_EMIT_IMAGE_EXTENSIONS) {
+                val supportedExtensions = ALLOWED_EMIT_IMAGE_EXTENSIONS.sorted().joinToString(", ")
                 return rpcError(
                     reqId,
                     code = "invalid_arguments",
-                    message = "Unsupported image extension '.$ext'. Supported: ${ALLOWED_EMIT_IMAGE_EXTENSIONS.sorted().joinToString(", ")}.",
+                    message = "Unsupported image extension '.$ext'. Supported: $supportedExtensions.",
                 )
             }
         }
 
         if (onEmit == null) {
-            return rpcError(reqId, code = "emit_unavailable", message = "File/image emission is not available in this runtime.")
+            return rpcError(
+                reqId,
+                code = "emit_unavailable",
+                message = "File/image emission is not available in this runtime."
+            )
         }
 
         return try {
@@ -885,7 +662,8 @@ internal object CodeModeBridge {
         } catch (e: IllegalArgumentException) {
             rpcError(reqId, code = "invalid_arguments", message = e.message ?: "Invalid emit file")
         } catch (e: Throwable) {
-            rpcError(reqId, code = "emit_failed", message = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName)
+            val message = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
+            rpcError(reqId, code = "emit_failed", message = message)
         }
     }
 
@@ -1409,7 +1187,9 @@ internal object CodeModeBridge {
         val text = CodeModeBridge::class.java.getResourceAsStream(path)
             ?.use { it.readBytes().toString(Charsets.UTF_8) }
             ?: error("Code mode bootstrap script not found in resources: $path")
-        check(RPC_FRAME_PREFIX_PLACEHOLDER in text) { "Bootstrap script $path is missing $RPC_FRAME_PREFIX_PLACEHOLDER" }
+        check(RPC_FRAME_PREFIX_PLACEHOLDER in text) {
+            "Bootstrap script $path is missing $RPC_FRAME_PREFIX_PLACEHOLDER"
+        }
         return text.replace(RPC_FRAME_PREFIX_PLACEHOLDER, RPC_FRAME_PREFIX)
     }
 }
