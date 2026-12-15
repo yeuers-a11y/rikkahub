@@ -352,6 +352,69 @@ class CodeModeSessionManagerTest {
         watcher.cancel()
     }
 
+    @Test
+    fun `node persistent repl truncates stdout buffer between runs without leaking prior output or null bytes`() =
+        runBlocking {
+            assumeTrue("node not installed", hasCommand("node"))
+            val manager = CodeModeSessionManager(idleTimeoutMs = 5 * 60 * 1000L)
+            val key = CodeModeSessionKey(
+                conversationId = Uuid.random(),
+                workspaceId = "ws-node-stdout",
+                language = CodeModeLanguage.JAVASCRIPT,
+                cwd = "",
+            )
+            try {
+                val first = manager.execute(
+                    key = key,
+                    code = """
+                        state.counter = 1;
+                        console.log("A".repeat(4000));
+                        return state.counter;
+                    """.trimIndent(),
+                    timeoutMillis = 15_000L,
+                    allowedTools = emptyMap(),
+                    startProcess = ::startHostProcess,
+                )
+                assertTrue("First node run failed: ${first.error}", first.ok)
+                assertEquals("A".repeat(4000), first.stdout.trim())
+                assertEquals(1, first.result.jsonPrimitive.int)
+
+                val second = manager.execute(
+                    key = key,
+                    code = """
+                        state.counter += 1;
+                        console.log("short-second");
+                        return state.counter;
+                    """.trimIndent(),
+                    timeoutMillis = 15_000L,
+                    allowedTools = emptyMap(),
+                    startProcess = ::startHostProcess,
+                )
+                assertTrue("Second node run failed: ${second.error}", second.ok)
+                assertTrue("Should reuse persistent Node REPL", second.reusedSession)
+                assertEquals(2, second.result.jsonPrimitive.int)
+                assertEquals("short-second", second.stdout.trim())
+                assertFalse("Stdout must not contain NUL bytes", second.stdout.contains('\u0000'))
+
+                val third = manager.execute(
+                    key = key,
+                    code = """
+                        console.log("third-run");
+                        return "ok";
+                    """.trimIndent(),
+                    timeoutMillis = 15_000L,
+                    allowedTools = emptyMap(),
+                    startProcess = ::startHostProcess,
+                )
+                assertTrue("Third node run failed: ${third.error}", third.ok)
+                assertTrue(third.reusedSession)
+                assertEquals("third-run", third.stdout.trim())
+                assertFalse(third.stdout.contains('\u0000'))
+            } finally {
+                manager.closeAll()
+            }
+        }
+
     /** 挂在远程连接上的进程。连接断了之后写入不报错，代码不会执行；读到的是结尾，或者一直等不到数据 */
     private class BreakableProcess(private val process: WorkspaceProcess) : WorkspaceProcess by process {
         enum class State { CONNECTED, DISCONNECTED, UNREACHABLE }

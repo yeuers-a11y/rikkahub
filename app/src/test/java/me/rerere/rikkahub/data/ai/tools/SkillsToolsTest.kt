@@ -76,4 +76,26 @@ class SkillsToolsTest {
         val result = tool.execute(buildJsonObject { put("name", "a&amp;b") })
         assertEquals("Escaped body", (result.single() as UIMessagePart.Text).text)
     }
+
+    @Test
+    fun `shuffled local skills produce identical sorted system prompt`() {
+        val dirA = tempFolder.newFolder("alpha")
+        val dirB = tempFolder.newFolder("beta")
+        val dirC = tempFolder.newFolder("gamma")
+        val skills = listOf(
+            SkillMetadata(name = "gamma", description = "G", skillDir = dirC),
+            SkillMetadata(name = "alpha", description = "A", skillDir = dirA),
+            SkillMetadata(name = "beta", description = "B", skillDir = dirB),
+        )
+        val enabled = setOf("alpha", "beta", "gamma")
+
+        val prompt1 = createSkillTools(enabled, skills).single().systemPrompt(Model(), emptyList())
+        val prompt2 = createSkillTools(enabled, skills.reversed()).single().systemPrompt(Model(), emptyList())
+
+        assertEquals(prompt1, prompt2)
+        val alphaIdx = prompt1.indexOf("<name>alpha</name>")
+        val betaIdx = prompt1.indexOf("<name>beta</name>")
+        val gammaIdx = prompt1.indexOf("<name>gamma</name>")
+        assertTrue(alphaIdx in 0 until betaIdx && betaIdx < gammaIdx)
+    }
 }

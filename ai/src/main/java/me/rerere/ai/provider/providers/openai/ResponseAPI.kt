@@ -59,6 +59,7 @@ import me.rerere.ai.util.json
 import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
+import me.rerere.ai.util.shouldMarkKeyFailed
 import me.rerere.ai.util.stringSafe
 import me.rerere.common.http.awaitAndUse
 import me.rerere.common.http.jsonObjectOrNull
@@ -86,6 +87,8 @@ internal class ResponsesEndpoint(
     val capabilities: ResponseProviderCapabilities = ResponseProviderCapabilities(),
     // 构建请求时调用，负责请求头和鉴权；可挂起，以便先刷新 token
     val configureRequest: suspend Request.Builder.() -> Unit,
+    /** HTTP 失败时回调（例如多 Key 粘性轮询标记该 Key 冷却） */
+    val onHttpFailure: (Int) -> Unit = {},
 )
 
 class ResponseAPI(
@@ -104,16 +107,28 @@ class ResponseAPI(
         params: TextGenerationParams
     ): Flow<StreamChunk> = streamText(providerSetting.toResponsesEndpoint(params), messages, params)
 
-    private fun ProviderSetting.OpenAI.toResponsesEndpoint(params: TextGenerationParams) = ResponsesEndpoint(
-        url = "$baseUrl$responsesPath",
-        capabilities = resolveResponseProviderCapabilities(baseUrl.toHttpUrl().host),
-        configureRequest = {
-            headers(mergeCustomHeaders(params.customHeaders))
-            addHeader("Authorization", "Bearer ${keyRoulette.next(apiKey, id.toString())}")
-            configureReferHeaders(baseUrl)
-            configureSessionHeaders(baseUrl, params.sessionId)
-        },
-    )
+    private fun ProviderSetting.OpenAI.toResponsesEndpoint(params: TextGenerationParams): ResponsesEndpoint {
+        val providerId = id.toString()
+        var selectedKey: String? = null
+        return ResponsesEndpoint(
+            url = "$baseUrl$responsesPath",
+            capabilities = resolveResponseProviderCapabilities(baseUrl.toHttpUrl().host),
+            configureRequest = {
+                headers(mergeCustomHeaders(params.customHeaders))
+                val key = keyRoulette.next(apiKey, providerId, stickyKey = params.sessionId)
+                selectedKey = key
+                addHeader("Authorization", "Bearer $key")
+                configureReferHeaders(baseUrl)
+                configureSessionHeaders(baseUrl, params.sessionId)
+            },
+            onHttpFailure = { status ->
+                val key = selectedKey
+                if (key != null && shouldMarkKeyFailed(status)) {
+                    keyRoulette.markFailed(providerId, key)
+                }
+            },
+        )
+    }
 
     internal suspend fun generateText(
         endpoint: ResponsesEndpoint,
@@ -137,6 +152,7 @@ class ResponseAPI(
 
         client.newCall(request).awaitAndUse { response ->
             if (!response.isSuccessful) {
+                endpoint.onHttpFailure(response.code)
                 throw buildHttpFailureException(response, response.body.stringSafe())
             }
 
@@ -196,6 +212,7 @@ class ResponseAPI(
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
                 t?.printStackTrace()
                 println("[onFailure] 发生错误: ${t?.javaClass?.name} ${t?.message} / $response")
+                if (response != null) endpoint.onHttpFailure(response.code)
 
                 val exception = try {
                     val bodyRaw = response?.body?.stringSafe()
@@ -247,7 +264,7 @@ class ResponseAPI(
 
             // system instructions
             val systemPrompt = messages.firstOrNull { it.role == MessageRole.SYSTEM }
-                ?.parts?.filterIsInstance<UIMessagePart.Text>()?.joinToString("\n") { it.text }
+                ?.parts?.filterIsInstance<UIMessagePart.Text>()?.joinToString("\n\n") { it.text }
             val systemRole = capabilities.systemMessageRole
             if (systemPrompt != null && systemRole == null) put("instructions", systemPrompt)
 

@@ -79,7 +79,12 @@ class ConversationMetaGenerator(
                     )
                 ),
             ),
-            params = backgroundTextGenerationParams(model, conversation.id, settings.fastModelReasoningLevel),
+            // 后台标题/建议请求使用独立固定 sessionId，既不污染主对话的 prompt_cache_key / 会话路由，也能互相复用前缀缓存
+            params = backgroundTextGenerationParams(
+                model = model,
+                sessionId = "meta:${source.name.lowercase()}",
+                reasoningLevel = settings.fastModelReasoningLevel,
+            ),
         )
         return result.message.toText()
     }

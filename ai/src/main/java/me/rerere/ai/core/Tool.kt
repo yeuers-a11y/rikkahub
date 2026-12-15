@@ -15,7 +15,10 @@ data class Tool(
     val name: String,
     val description: String,
     val parameters: () -> InputSchema? = { null },
+    /** 跨会话稳定的静态提示词（放在系统提示词最前面，可跨会话复用缓存） */
     val systemPrompt: (model: Model, messages: List<UIMessage>) -> String = { _, _ -> "" },
+    /** 随工作区、运行时或会话状态变化的提示词（放在静态块之后，变动时不破坏前置静态缓存） */
+    val dynamicSystemPrompt: (model: Model, messages: List<UIMessage>) -> String = { _, _ -> "" },
     val needsApproval: (JsonElement) -> Boolean = { false },
     /**
      * 这次调用能否和同一批里其他同样安全的调用并发执行：只读、不依赖同批其他调用的结果、乱序完成也没有副作用。

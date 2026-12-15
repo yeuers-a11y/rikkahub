@@ -94,7 +94,8 @@ internal fun ProviderSetting.Google.interactionsUrl(): String {
  */
 internal class InteractionsAPI(
     private val client: OkHttpClient,
-    private val authorize: suspend (ProviderSetting.Google, Request) -> Request = { _, request -> request },
+    private val authorize: suspend (ProviderSetting.Google, Request, String?) -> Request = { _, request, _ -> request },
+    private val onHttpFailure: (ProviderSetting.Google, Request, Int) -> Unit = { _, _, _ -> },
 ) {
     suspend fun generateText(
         providerSetting: ProviderSetting.Google,
@@ -106,6 +107,7 @@ internal class InteractionsAPI(
 
         client.newCall(request).awaitAndUse { response ->
             if (!response.isSuccessful) {
+                onHttpFailure(providerSetting, request, response.code)
                 throw buildHttpFailureException(response, response.body.stringSafe())
             }
             val bodyJson = json.parseToJsonElement(response.body.string()).jsonObject
@@ -152,6 +154,7 @@ internal class InteractionsAPI(
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
+                if (response != null) onHttpFailure(providerSetting, request, response.code)
                 val exception = try {
                     val bodyRaw = response?.body?.stringSafe()
                     buildHttpFailureException(response, bodyRaw, t)
@@ -192,7 +195,7 @@ internal class InteractionsAPI(
             .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
             .configureReferHeaders(providerSetting.baseUrl)
             .build()
-        return authorize(providerSetting, request)
+        return authorize(providerSetting, request, params.sessionId)
     }
 
     internal fun buildRequestBody(
@@ -210,7 +213,7 @@ internal class InteractionsAPI(
         if (systemMessage != null && !outputsImage) {
             put(
                 "system_instruction",
-                systemMessage.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+                systemMessage.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n\n") { it.text }
             )
         }
 

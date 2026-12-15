@@ -66,6 +66,7 @@ import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
 import me.rerere.ai.util.removeElements
+import me.rerere.ai.util.shouldMarkKeyFailed
 import me.rerere.ai.util.stringSafe
 import me.rerere.common.http.await
 import me.rerere.common.http.awaitAndUse
@@ -91,7 +92,16 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
     private val serviceAccountTokenProvider by lazy {
         ServiceAccountTokenProvider(client)
     }
-    private val interactionsAPI = InteractionsAPI(client = client, authorize = ::transformRequest)
+    private val interactionsAPI = InteractionsAPI(
+        client = client,
+        authorize = { setting, request, stickyKey -> transformRequest(setting, request, stickyKey) },
+        onHttpFailure = { setting, request, status ->
+            if (shouldMarkKeyFailed(status)) {
+                val key = request.header("x-goog-api-key") ?: request.url.queryParameter("key")
+                if (!key.isNullOrBlank()) keyRoulette.markFailed(setting.id.toString(), key)
+            }
+        },
+    )
 
     override suspend fun getQuota(providerSetting: ProviderSetting.Google): ProviderQuota? =
         client.runQuotaQuery(providerSetting) {
@@ -114,7 +124,8 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
 
     private suspend fun transformRequest(
         providerSetting: ProviderSetting.Google,
-        request: Request
+        request: Request,
+        stickyKey: String? = null,
     ): Request {
         return if (providerSetting.vertexAI && providerSetting.useServiceAccount) {
             val accessToken = serviceAccountTokenProvider.fetchAccessToken(
@@ -125,7 +136,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 .addHeader("Authorization", "Bearer $accessToken")
                 .build()
         } else {
-            val key = keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString())
+            val key = keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString(), stickyKey = stickyKey)
             if (providerSetting.vertexAI) {
                 request.newBuilder()
                     .url(request.url.newBuilder().addQueryParameter("key", key).build())
@@ -135,6 +146,14 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                     .addHeader("x-goog-api-key", key)
                     .build()
             }
+        }
+    }
+
+    private fun markFailedKeyIfNeeded(providerSetting: ProviderSetting.Google, request: Request, status: Int) {
+        if (!shouldMarkKeyFailed(status) || (providerSetting.vertexAI && providerSetting.useServiceAccount)) return
+        val key = request.header("x-goog-api-key") ?: request.url.queryParameter("key")
+        if (!key.isNullOrBlank()) {
+            keyRoulette.markFailed(providerSetting.id.toString(), key)
         }
     }
 
@@ -211,11 +230,13 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                     json.encodeToString(requestBody).toRequestBody("application/json".toMediaType())
                 )
                 .configureReferHeaders(providerSetting.baseUrl)
-                .build()
+                .build(),
+            stickyKey = params.sessionId,
         )
 
         client.newCall(request).awaitAndUse { response ->
             if (!response.isSuccessful) {
+                markFailedKeyIfNeeded(providerSetting, request, response.code)
                 throw buildHttpFailureException(response, response.body.stringSafe())
             }
 
@@ -270,7 +291,8 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                     json.encodeToString(requestBody).toRequestBody("application/json".toMediaType())
                 )
                 .configureReferHeaders(providerSetting.baseUrl)
-                .build()
+                .build(),
+            stickyKey = params.sessionId,
         )
 
         logRequestBody(TAG, "streamText") { json.encodeToString(requestBody) }
@@ -312,6 +334,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
             ) {
                 t?.printStackTrace()
                 println("[onFailure] 发生错误: ${t?.message}")
+                if (response != null) markFailedKeyIfNeeded(providerSetting, request, response.code)
 
                 val exception = try {
                     val bodyStr = response?.body?.stringSafe()
@@ -355,7 +378,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                         put(
                             "text",
                             systemMessage.parts.filterIsInstance<UIMessagePart.Text>()
-                                .joinToString { it.text })
+                                .joinToString("\n\n") { it.text })
                     })
                 }
             })

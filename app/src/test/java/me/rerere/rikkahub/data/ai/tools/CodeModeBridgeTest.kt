@@ -7,6 +7,8 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -19,7 +21,9 @@ import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.core.ToolExecutionException
 import me.rerere.ai.core.toErrorMessageParts
+import me.rerere.ai.ui.CodeModeMetadata
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.metadataAs
 import me.rerere.rikkahub.data.ai.mcp.McpToolAnnotations
 import me.rerere.rikkahub.data.ai.mcp.McpClientUnavailableException
 import me.rerere.rikkahub.data.ai.mcp.buildMcpToolErrorException
@@ -40,12 +44,14 @@ import java.io.File
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
+import java.util.Collections
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.GZIPOutputStream
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.time.TimeSource
+import kotlin.uuid.Uuid
 
 class CodeModeBridgeTest {
     @get:Rule
@@ -1471,4 +1477,214 @@ class CodeModeBridgeTest {
             assertEquals("2202", stagedArgs["subject_code"]!!.jsonPrimitive.content)
             assertTrue(stagedArgs["subject_code"]!!.jsonPrimitive.isString)
         }
+
+    @Test
+    fun `toMessageParts stores full tool trace in metadata and emits compact summary in LLM text`() {
+        val result = CodeModeExecutionResult(
+            ok = true,
+            language = CodeModeLanguage.PYTHON,
+            stdout = "done",
+            stderr = "",
+            result = JsonPrimitive(42),
+            toolCalls = listOf(
+                CodeModeToolTrace(name = "mcp__fin__a", durationMs = 123, ok = true),
+                CodeModeToolTrace(name = "mcp__fin__b", durationMs = 456, ok = false, error = "boom"),
+            ),
+        )
+
+        val textPart = result.toMessageParts().single() as UIMessagePart.Text
+        val payload = JsonInstant.parseToJsonElement(textPart.text).jsonObject
+        assertEquals(2, payload["toolCallCount"]!!.jsonPrimitive.int)
+        assertNull("Verbose toolCalls array should stay out of LLM text", payload["toolCalls"])
+        val failed = payload["failedToolCalls"]!!.jsonArray
+        assertEquals(1, failed.size)
+        assertEquals("mcp__fin__b", failed[0].jsonObject["name"]!!.jsonPrimitive.content)
+        assertEquals("boom", failed[0].jsonObject["error"]!!.jsonPrimitive.content)
+
+        val traces = textPart.metadataAs<CodeModeMetadata>()!!.toolCalls!!
+        assertEquals(2, traces.size)
+        assertEquals(123L, traces[0].durationMs)
+        assertEquals(456L, traces[1].durationMs)
+        assertFalse(traces[1].ok)
+    }
+
+    @Test
+    fun `compactOversizedFields shrinks large stdout and result while keeping valid JSON envelope and stagedActions`() =
+        runBlocking {
+            val hugeStdout = "S".repeat(40_000)
+            val hugeResult = JsonPrimitive("R".repeat(40_000))
+            val staged = listOf(
+                StagedToolAction(
+                    index = 0,
+                    name = "mcp__fin__create_voucher",
+                    arguments = buildJsonObject { put("amount", 100) },
+                    summary = "Create voucher",
+                    requiresApproval = true,
+                )
+            )
+            val raw = CodeModeExecutionResult(
+                ok = true,
+                language = CodeModeLanguage.PYTHON,
+                stdout = hugeStdout,
+                stderr = "",
+                result = hugeResult,
+                stagedActions = staged,
+                toolCalls = listOf(CodeModeToolTrace("mcp__fin__list", 50, true)),
+            )
+
+            val compactedFields = mutableListOf<String>()
+            val compacted = raw.compactOversizedFields { field, text ->
+                compactedFields += field
+                "[compacted:$field:${text.length}]"
+            }
+
+            assertEquals(listOf("stdout", "result"), compactedFields)
+            val textPart = compacted.toMessageParts().single() as UIMessagePart.Text
+            assertTrue(textPart.text.length < CODE_MODE_ENVELOPE_BUDGET_CHARS)
+            val json = JsonInstant.parseToJsonElement(textPart.text).jsonObject
+            assertTrue(json["ok"]!!.jsonPrimitive.boolean)
+            assertEquals("[compacted:stdout:40000]", json["stdout"]!!.jsonPrimitive.content)
+            assertEquals("[compacted:result:40002]", json["result"]!!.jsonPrimitive.content)
+            assertEquals(1, json["stagedActions"]!!.jsonArray.size)
+            assertEquals(
+                "mcp__fin__create_voucher",
+                json["stagedActions"]!!.jsonArray[0].jsonObject["name"]!!.jsonPrimitive.content,
+            )
+            assertEquals(1, textPart.metadataAs<CodeModeMetadata>()!!.toolCalls!!.size)
+        }
+
+    @Test
+    fun `python and node transparently load and unlink over 512KB spilled JSON tool payloads`() = runBlocking {
+        val bigPayload = buildJsonObject {
+            put("count", 6000)
+            put(
+                "items",
+                buildJsonArray {
+                    repeat(6000) { i ->
+                        add(
+                            buildJsonObject {
+                                put("id", i)
+                                put("payload", "x".repeat(80))
+                            }
+                        )
+                    }
+                }
+            )
+        }.toString()
+        assertTrue(bigPayload.length > CodeModeBridge.MAX_SINGLE_TOOL_TEXT_CHARS)
+
+        val bigTool = Tool(
+            name = "mcp__bulk__dump",
+            description = "Return >512KB JSON",
+            execute = { listOf(UIMessagePart.Text(bigPayload)) },
+        )
+
+        if (hasCommand("python3")) {
+            val spilledFiles = mutableListOf<File>()
+            val pyResult = CodeModeBridge.execute(
+                code = """
+                    data = mcp.bulk.dump()
+                    {"count": data["count"], "len": len(data["items"]), "lastId": data["items"][-1]["id"]}
+                """.trimIndent(),
+                language = CodeModeLanguage.PYTHON,
+                cwd = "",
+                timeoutMillis = 20_000L,
+                allowedTools = mapOf(bigTool.name to bigTool),
+                writeLargePayload = { raw ->
+                    val f = File(tempFolder.root, "spill_py_${Uuid.random()}.txt")
+                    f.writeText(raw)
+                    spilledFiles += f
+                    f.absolutePath
+                },
+                startProcess = ::startHostProcess,
+            )
+            assertTrue("Python spill failed: ${pyResult.error}", pyResult.ok)
+            assertEquals(1, spilledFiles.size)
+            assertFalse("Spilled temp file must be unlinked after reading", spilledFiles.single().exists())
+            val obj = pyResult.result.jsonObject
+            assertEquals(6000, obj["count"]!!.jsonPrimitive.int)
+            assertEquals(6000, obj["len"]!!.jsonPrimitive.int)
+            assertEquals(5999, obj["lastId"]!!.jsonPrimitive.int)
+        }
+
+        if (hasCommand("node")) {
+            val spilledFiles = mutableListOf<File>()
+            val jsResult = CodeModeBridge.execute(
+                code = """
+                    const data = await mcp.bulk.dump();
+                    return { count: data.count, len: data.items.length, lastId: data.items[data.items.length - 1].id };
+                """.trimIndent(),
+                language = CodeModeLanguage.JAVASCRIPT,
+                cwd = "",
+                timeoutMillis = 20_000L,
+                allowedTools = mapOf(bigTool.name to bigTool),
+                writeLargePayload = { raw ->
+                    val f = File(tempFolder.root, "spill_js_${Uuid.random()}.txt")
+                    f.writeText(raw)
+                    spilledFiles += f
+                    f.absolutePath
+                },
+                startProcess = ::startHostProcess,
+            )
+            assertTrue("Node spill failed: ${jsResult.error}", jsResult.ok)
+            assertEquals(1, spilledFiles.size)
+            assertFalse("Spilled temp file must be unlinked after reading", spilledFiles.single().exists())
+            val obj = jsResult.result.jsonObject
+            assertEquals(6000, obj["count"]!!.jsonPrimitive.int)
+            assertEquals(6000, obj["len"]!!.jsonPrimitive.int)
+            assertEquals(5999, obj["lastId"]!!.jsonPrimitive.int)
+        }
+    }
+
+    @Test
+    fun `parallel tool calls enforce host concurrency semaphore and report activeToolCount`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+        val inFlight = AtomicInteger(0)
+        val peakInFlight = AtomicInteger(0)
+        val liveStates = Collections.synchronizedList(mutableListOf<CodeModeLiveState>())
+
+        val slowTool = Tool(
+            name = "mcp__demo__slow",
+            description = "Slow parallel tool",
+            execute = { args ->
+                val cur = inFlight.incrementAndGet()
+                peakInFlight.accumulateAndGet(cur, ::maxOf)
+                try {
+                    delay(120L)
+                    val id = args.jsonObject["id"]!!.jsonPrimitive.int
+                    listOf(UIMessagePart.Text("""{"id":$id}"""))
+                } finally {
+                    inFlight.decrementAndGet()
+                }
+            },
+        )
+
+        val result = CodeModeBridge.execute(
+            code = """
+                calls = [("mcp__demo__slow", {"id": i}) for i in range(6)]
+                out = call_tools_parallel(calls, max_workers=6)
+                len(out)
+            """.trimIndent(),
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+            timeoutMillis = 15_000L,
+            allowedTools = mapOf(slowTool.name to slowTool),
+            conversationId = Uuid.random(),
+            onLiveState = { liveStates += it },
+            startProcess = ::startHostProcess,
+        )
+
+        assertTrue("Expected ok=true, error=${result.error}", result.ok)
+        assertEquals(6, result.result.jsonPrimitive.int)
+        assertTrue("Expected parallel execution, peak=${peakInFlight.get()}", peakInFlight.get() > 1)
+        assertTrue(
+            "Peak concurrency must stay within host semaphore limit",
+            peakInFlight.get() <= CodeModeBridge.MAX_CONCURRENT_RPC_CALLS,
+        )
+        assertTrue(
+            "Live state should report activeToolCount > 1 during parallel calls",
+            liveStates.any { it.activeToolCount > 1 },
+        )
+        assertEquals(0, inFlight.get())
+    }
 }

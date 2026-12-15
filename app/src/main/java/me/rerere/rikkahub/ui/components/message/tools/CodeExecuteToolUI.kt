@@ -59,7 +59,10 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
+import me.rerere.ai.ui.CodeModeMetadata
+import me.rerere.ai.ui.CodeModeToolTraceItem
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.metadataAs
 import me.rerere.common.http.jsonObjectOrNull
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.ComputerTerminal01
@@ -105,10 +108,23 @@ object CodeExecuteToolUI : ToolUIRenderer {
             if (it == "javascript" || it == "js" || it == "node") "javascript" else "python"
         }
 
-    private fun toolCallsOf(content: JsonElement?): List<JsonObject> =
-        (content?.jsonObjectOrNull?.get("toolCalls") as? JsonArray)
-            ?.mapNotNull { it as? JsonObject }
+    private fun toolCallsOf(tool: UIMessagePart.Tool, content: JsonElement?): List<CodeModeToolTraceItem> {
+        val fromMetadata = tool.output.firstOrNull()?.metadataAs<CodeModeMetadata>()?.toolCalls
+        if (!fromMetadata.isNullOrEmpty()) return fromMetadata
+        // 兼容旧会话里直接序列化在输出 JSON 正文里的 toolCalls 字段
+        return (content?.jsonObjectOrNull?.get("toolCalls") as? JsonArray)
+            ?.mapNotNull { elem ->
+                val obj = elem as? JsonObject ?: return@mapNotNull null
+                val name = obj["name"]?.jsonPrimitiveOrNull?.contentOrNull ?: return@mapNotNull null
+                CodeModeToolTraceItem(
+                    name = name,
+                    durationMs = obj["durationMs"]?.jsonPrimitiveOrNull?.longOrNull ?: 0L,
+                    ok = obj["ok"]?.jsonPrimitiveOrNull?.booleanOrNull ?: true,
+                    error = obj["error"]?.jsonPrimitiveOrNull?.contentOrNull,
+                )
+            }
             .orEmpty()
+    }
 
     @Composable
     override fun title(context: ToolUIContext): String {
@@ -147,6 +163,8 @@ object CodeExecuteToolUI : ToolUIRenderer {
                                 append(" ($current/$total)")
                             }
                         }
+                        activeLive.activeToolCount > 1 ->
+                            append("正在并行调用 ${activeLive.activeToolCount} 个工具")
                         activeLive.currentTool != null ->
                             append("正在调用 ${formatDisplayToolName(activeLive.currentTool)}")
                         else -> append("正在运行脚本")
@@ -188,7 +206,7 @@ object CodeExecuteToolUI : ToolUIRenderer {
         }
 
         val content = context.content
-        val calls = remember(content) { toolCallsOf(content) }
+        val calls = remember(context.tool, content) { toolCallsOf(context.tool, content) }
         val stagedActions = remember(content) { parseStagedActionsFromJson(content) }
         val ok = content?.jsonObjectOrNull?.get("ok")?.jsonPrimitiveOrNull?.booleanOrNull
         val timedOut = content?.jsonObjectOrNull?.get("timedOut")?.jsonPrimitiveOrNull?.booleanOrNull == true
@@ -262,16 +280,13 @@ object CodeExecuteToolUI : ToolUIRenderer {
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     calls.take(6).forEach { call ->
-                        val name = call["name"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
-                        val callOk = call["ok"]?.jsonPrimitiveOrNull?.booleanOrNull ?: true
-                        val duration = call["durationMs"]?.jsonPrimitiveOrNull?.longOrNull
                         val suffix = buildString {
-                            if (duration != null) append(" ${duration}ms")
-                            append(if (callOk) " ✓" else " ✕")
+                            append(" ${call.durationMs}ms")
+                            append(if (call.ok) " ✓" else " ✕")
                         }
                         ToolTagChip(
-                            text = "${formatDisplayToolName(name)}$suffix",
-                            isError = !callOk,
+                            text = "${formatDisplayToolName(call.name)}$suffix",
+                            isError = !call.ok,
                         )
                     }
                     if (calls.size > 6) {
@@ -308,7 +323,7 @@ object CodeExecuteToolUI : ToolUIRenderer {
         val code = context.arguments.getStringContent("code").orEmpty()
         val language = languageOf(context)
         val content = context.content
-        val calls = remember(content) { toolCallsOf(content) }
+        val calls = remember(context.tool, content) { toolCallsOf(context.tool, content) }
         val stagedActions = remember(content) { parseStagedActionsFromJson(content) }
         val variables = content?.jsonObjectOrNull?.get("variables") as? JsonObject
         val stdout = content?.getStringContent("stdout").orEmpty()
@@ -379,10 +394,10 @@ object CodeExecuteToolUI : ToolUIRenderer {
                 )
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     calls.forEach { call ->
-                        val name = call["name"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
-                        val duration = call["durationMs"]?.jsonPrimitiveOrNull?.longOrNull ?: 0L
-                        val callOk = call["ok"]?.jsonPrimitiveOrNull?.booleanOrNull ?: true
-                        val callError = call["error"]?.jsonPrimitiveOrNull?.contentOrNull
+                        val name = call.name
+                        val duration = call.durationMs
+                        val callOk = call.ok
+                        val callError = call.error
                         Surface(
                             shape = MaterialTheme.shapes.small,
                             color = MaterialTheme.colorScheme.surfaceContainerLow,

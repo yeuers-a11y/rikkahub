@@ -57,6 +57,7 @@ import me.rerere.ai.util.json
 import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
+import me.rerere.ai.util.shouldMarkKeyFailed
 import me.rerere.ai.util.stringSafe
 import me.rerere.common.http.awaitAndUse
 import me.rerere.common.http.jsonArrayOrNull
@@ -91,14 +92,13 @@ class ChatCompletionsAPI(
                 providerSetting = providerSetting
             )
 
+        val providerId = providerSetting.id.toString()
+        val apiKey = keyRoulette.next(providerSetting.apiKey, providerId, stickyKey = params.sessionId)
         val request = Request.Builder()
             .url("${providerSetting.baseUrl}${providerSetting.chatCompletionsPath}")
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
             .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
-            .addHeader(
-                "Authorization",
-                "Bearer ${keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString())}"
-            )
+            .addHeader("Authorization", "Bearer $apiKey")
             .configureReferHeaders(providerSetting.baseUrl)
             .configureSessionHeaders(providerSetting.baseUrl, params.sessionId)
             .build()
@@ -107,6 +107,7 @@ class ChatCompletionsAPI(
 
         client.newCall(request).awaitAndUse { response ->
             if (!response.isSuccessful) {
+                if (shouldMarkKeyFailed(response.code)) keyRoulette.markFailed(providerId, apiKey)
                 throw buildHttpFailureException(response, response.body.stringSafe())
             }
 
@@ -147,14 +148,13 @@ class ChatCompletionsAPI(
             stream = true,
         )
 
+        val providerId = providerSetting.id.toString()
+        val apiKey = keyRoulette.next(providerSetting.apiKey, providerId, stickyKey = params.sessionId)
         val request = Request.Builder()
             .url("${providerSetting.baseUrl}${providerSetting.chatCompletionsPath}")
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
             .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
-            .addHeader(
-                "Authorization",
-                "Bearer ${keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString())}"
-            )
+            .addHeader("Authorization", "Bearer $apiKey")
             .addHeader("Content-Type", "application/json")
             .configureReferHeaders(providerSetting.baseUrl)
             .configureSessionHeaders(providerSetting.baseUrl, params.sessionId)
@@ -195,6 +195,9 @@ class ChatCompletionsAPI(
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
                 t?.printStackTrace()
                 println("[onFailure] 发生错误: ${t?.javaClass?.name} ${t?.message} / $response")
+                if (response != null && shouldMarkKeyFailed(response.code)) {
+                    keyRoulette.markFailed(providerId, apiKey)
+                }
 
                 val exception = try {
                     val bodyRaw = response?.body?.stringSafe()
@@ -233,6 +236,7 @@ class ChatCompletionsAPI(
     ): JsonObject {
         val host = providerSetting.baseUrl.toHttpUrl().host
         val isOpenRouter = host == "openrouter.ai"
+        val useAnthropicBreakpoints = isOpenRouter && isClaudeModelId(params.model.modelId)
         return buildJsonObject {
             put("model", params.model.modelId)
             val requestMessages = buildMessages(
@@ -244,11 +248,12 @@ class ChatCompletionsAPI(
                     else -> ReasoningReplayFormat.REASONING_CONTENT
                 },
                 supportInputModalities = params.model.inputModalities,
+                preserveSystemContentBlocks = useAnthropicBreakpoints,
             )
             put(
                 "messages",
                 // OpenRouter 上的 Claude 不会自动缓存，要显式打 cache_control 断点
-                if (isOpenRouter && isClaudeModelId(params.model.modelId)) {
+                if (useAnthropicBreakpoints) {
                     requestMessages.withAnthropicCacheBreakpoints()
                 } else {
                     requestMessages
@@ -471,6 +476,7 @@ class ChatCompletionsAPI(
         includeHistoryReasoning: Boolean = true,
         reasoningReplayFormat: ReasoningReplayFormat = ReasoningReplayFormat.REASONING_CONTENT,
         supportInputModalities: List<Modality> = listOf(Modality.TEXT, Modality.IMAGE),
+        preserveSystemContentBlocks: Boolean = false,
     ) = buildJsonArray {
         val filteredMessages = messages.filter { it.isValidToUpload() }
 
@@ -483,7 +489,7 @@ class ChatCompletionsAPI(
                     supportInputModalities = supportInputModalities,
                 )
             } else {
-                addNonAssistantMessage(message)
+                addNonAssistantMessage(message, preserveSystemContentBlocks = preserveSystemContentBlocks)
             }
         }
     }
@@ -661,11 +667,28 @@ class ChatCompletionsAPI(
         }
     }
 
-    private fun JsonArrayBuilder.addNonAssistantMessage(message: UIMessage) {
+    private fun JsonArrayBuilder.addNonAssistantMessage(
+        message: UIMessage,
+        preserveSystemContentBlocks: Boolean = false,
+    ) {
         add(buildJsonObject {
             put("role", JsonPrimitive(message.role.name.lowercase()))
 
-            if (message.parts.isOnlyTextPart()) {
+            // 许多 OpenAI 兼容网关（DeepSeek、百炼、火山、Mistral 等）要求 system 的 content 必须是纯字符串；
+            // 仅在需要按块打 Anthropic 缓存断点（OpenRouter Claude）时才保留分段数组。
+            val flattenSystemText = message.role == MessageRole.SYSTEM &&
+                !preserveSystemContentBlocks &&
+                message.parts.all { it is UIMessagePart.Text }
+
+            if (flattenSystemText) {
+                put(
+                    "content",
+                    message.parts.filterIsInstance<UIMessagePart.Text>()
+                        .map { it.text }
+                        .filter { it.isNotEmpty() }
+                        .joinToString("\n\n")
+                )
+            } else if (message.parts.isOnlyTextPart()) {
                 put("content", message.parts.filterIsInstance<UIMessagePart.Text>().first().text)
             } else {
                 putJsonArray("content") {

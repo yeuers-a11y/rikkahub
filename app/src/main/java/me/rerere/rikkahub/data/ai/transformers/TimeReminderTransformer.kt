@@ -1,6 +1,5 @@
 package me.rerere.rikkahub.data.ai.transformers
 
-import kotlin.time.Instant
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
 import me.rerere.ai.core.MessageRole
@@ -9,6 +8,7 @@ import me.rerere.rikkahub.utils.toLocalDateTime
 import java.time.ZoneId
 import java.time.format.TextStyle
 import java.util.Locale
+import kotlin.time.Instant
 import kotlin.time.toJavaInstant
 
 /**
@@ -69,7 +69,13 @@ private fun buildTimeReminderMessage(gapSeconds: Long?, instant: Instant): UIMes
     } else {
         "<time_reminder>Current time: $dayOfWeek, $timeStr</time_reminder>"
     }
-    return UIMessage.user(content).copy(isSynthetic = true)
+    return UIMessage(
+        id = kotlin.uuid.Uuid.NIL,
+        role = MessageRole.USER,
+        parts = listOf(me.rerere.ai.ui.UIMessagePart.Text(content)),
+        createdAt = kotlinx.datetime.LocalDateTime(2000, 1, 1, 0, 0),
+        isSynthetic = true,
+    )
 }
 
 private fun formatGap(seconds: Long): String {

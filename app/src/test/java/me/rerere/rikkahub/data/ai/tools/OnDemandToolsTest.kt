@@ -1228,4 +1228,37 @@ class OnDemandToolsTest {
             assertEquals("122114", received.single()["subject_code"]!!.jsonPrimitive.content)
             assertTrue(received.single()["subject_code"]!!.jsonPrimitive.isString)
         }
+
+    @Test
+    fun `non-deferred mcp tools are sorted deterministically regardless of input order`() {
+        val s1 = Uuid.random()
+        val s2 = Uuid.random()
+        val listA = listOf(
+            Triple(s1, "zeta", McpTool(name = "z_tool")),
+            Triple(s2, "alpha", McpTool(name = "b_tool")),
+            Triple(s2, "alpha", McpTool(name = "a_tool")),
+        )
+        val assembled1 = assembleChatTools(
+            baseTools = emptyList(),
+            mcpTools = listA,
+            harness = ToolHarnessConfig(onDemandTools = false, codeMode = false),
+            callMcpTool = { _, _, _ -> emptyList() },
+            codeModeBuilder = null,
+        )
+        val assembled2 = assembleChatTools(
+            baseTools = emptyList(),
+            mcpTools = listA.reversed(),
+            harness = ToolHarnessConfig(onDemandTools = false, codeMode = false),
+            callMcpTool = { _, _, _ -> emptyList() },
+            codeModeBuilder = null,
+        )
+
+        val expected = listOf(
+            "mcp__alpha__a_tool",
+            "mcp__alpha__b_tool",
+            "mcp__zeta__z_tool",
+        )
+        assertEquals(expected, assembled1.map { it.name })
+        assertEquals(expected, assembled2.map { it.name })
+    }
 }

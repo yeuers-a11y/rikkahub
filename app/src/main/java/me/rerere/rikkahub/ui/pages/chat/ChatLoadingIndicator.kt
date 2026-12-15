@@ -131,6 +131,11 @@ internal fun deriveChatLoadingActivity(
                     codeModeLiveState.progressMessage
                 }
             }
+            codeModeLiveState.activeToolCount > 1 -> {
+                val count = codeModeLiveState.completedCalls.size
+                val base = "正在并行调用 ${codeModeLiveState.activeToolCount} 个工具"
+                if (count > 0) "$base · 已执行 $count 次" else base
+            }
             codeModeLiveState.currentTool != null -> {
                 val count = codeModeLiveState.completedCalls.size
                 val base = "正在调用 ${formatDisplayToolName(codeModeLiveState.currentTool)}"

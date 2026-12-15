@@ -30,7 +30,8 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.limitContext
 import me.rerere.rikkahub.R
-import me.rerere.rikkahub.data.ai.prompts.buildMemoryPrompt
+import me.rerere.rikkahub.data.ai.prompts.buildMemoryStatePrompt
+import me.rerere.rikkahub.data.ai.prompts.buildMemoryStaticPrompt
 import me.rerere.rikkahub.data.ai.tools.ChatToolFactory
 import me.rerere.rikkahub.data.ai.transformers.Base64ImageToLocalFileTransformer
 import me.rerere.rikkahub.data.ai.transformers.DocumentAsPromptTransformer
@@ -301,30 +302,44 @@ class ChatRequestFactory(
     ): StepRequest {
         val assistant = turn.assistant
         val requestMessages = buildList {
-            val system = buildString {
+            // 系统提示词按稳定性分两段：
+            // 1) 静态段（助手提示词 + 记忆规则 + 工具静态说明/L0 目录）：跨会话、记忆更新和切目录时完全不变；
+            // 2) 动态段（工具环境探测 + 当前记忆快照）：变化时不破坏前置静态前缀缓存。
+            val staticSystem = buildList {
                 val effectiveSystemPrompt =
                     if (assistant.allowConversationSystemPrompt && !turn.conversationSystemPrompt.isNullOrBlank()) {
                         turn.conversationSystemPrompt
                     } else {
                         assistant.systemPrompt
                     }
-                if (effectiveSystemPrompt.isNotBlank()) {
-                    append(effectiveSystemPrompt)
-                }
-
-                // 记忆
-                if (assistant.enableMemory) {
-                    appendLine()
-                    append(buildMemoryPrompt(turn.memories))
-                }
-                // 工具prompt
+                if (effectiveSystemPrompt.isNotBlank()) add(effectiveSystemPrompt.trim())
+                if (assistant.enableMemory) add(buildMemoryStaticPrompt().trim())
                 turn.tools.forEach { tool ->
-                    appendLine()
-                    append(tool.systemPrompt(turn.model, messages))
+                    tool.systemPrompt(turn.model, messages).trim().takeIf { it.isNotEmpty() }?.let(::add)
                 }
+            }.joinToString("\n\n")
+
+            val dynamicSystem = buildList {
+                turn.tools.forEach { tool ->
+                    tool.dynamicSystemPrompt(turn.model, messages).trim().takeIf { it.isNotEmpty() }?.let(::add)
+                }
+                if (assistant.enableMemory) add(buildMemoryStatePrompt(turn.memories).trim())
+            }.joinToString("\n\n")
+
+            val systemParts = buildList {
+                if (staticSystem.isNotEmpty()) add(UIMessagePart.Text(staticSystem))
+                if (dynamicSystem.isNotEmpty()) add(UIMessagePart.Text(dynamicSystem))
             }
-            if (system.isNotBlank()) {
-                add(UIMessage.system(prompt = system).copy(isSynthetic = true))
+            if (systemParts.isNotEmpty()) {
+                add(
+                    UIMessage(
+                        id = Uuid.NIL,
+                        role = MessageRole.SYSTEM,
+                        parts = systemParts,
+                        createdAt = SYNTHETIC_SYSTEM_CREATED_AT,
+                        isSynthetic = true,
+                    )
+                )
             }
             // 生成失败时写给用户看的错误反馈不是模型输出，不能发回给模型
             addAll(
@@ -345,8 +360,21 @@ class ChatRequestFactory(
             ),
             cache = transformedMessages,
             conversationId = turn.conversationId,
-            // 逐条转换的结果只取决于这些；任何一个变了都整份重算
-            fingerprint = listOf(turn.model, assistant, turn.settings, turn.workspaceCwd),
+            // 只包含 MessageLocalTransformer 真正依赖的字段：annotate_tool / MCP 重连 / 界面设置更新不会清空本地历史转换缓存
+            fingerprint = LocalTransformFingerprint(
+                modelId = turn.model.id,
+                modelApiId = turn.model.modelId,
+                modelDisplayName = turn.model.displayName,
+                inputModalities = turn.model.inputModalities,
+                assistantId = assistant.id,
+                assistantName = assistant.name,
+                messageTemplate = assistant.messageTemplate,
+                workspaceId = assistant.workspaceId,
+                userNickname = turn.settings.displaySetting.userNickname,
+                ocrModelId = turn.settings.ocrModelId,
+                ocrPrompt = turn.settings.ocrPrompt,
+                workspaceCwd = turn.workspaceCwd,
+            ),
         ).expandNotices()
         val params = TextGenerationParams(
             model = turn.model,
@@ -417,17 +445,45 @@ internal suspend fun UIMessage.transformNewParts(
     return transformed.copy(parts = parts.take(newPartsFrom) + transformed.parts)
 }
 
+private val SYNTHETIC_SYSTEM_CREATED_AT = kotlinx.datetime.LocalDateTime(2000, 1, 1, 0, 0)
+
+private data class LocalTransformFingerprint(
+    val modelId: Uuid,
+    val modelApiId: String,
+    val modelDisplayName: String,
+    val inputModalities: List<me.rerere.ai.provider.Modality>,
+    val assistantId: Uuid,
+    val assistantName: String,
+    val messageTemplate: String,
+    val workspaceId: Uuid?,
+    val userNickname: String,
+    val ocrModelId: Uuid?,
+    val ocrPrompt: String,
+    val workspaceCwd: String?,
+)
+
 /** 标题、建议、记忆整理这类后台请求的参数：只带模型自己的自定义请求头和请求体 */
 internal fun backgroundTextGenerationParams(
     model: Model,
     sessionId: Uuid,
+    reasoningLevel: ReasoningLevel = ReasoningLevel.AUTO,
+): TextGenerationParams = backgroundTextGenerationParams(
+    model = model,
+    sessionId = sessionId.toString(),
+    reasoningLevel = reasoningLevel,
+)
+
+/** 支持用稳定字符串键（如 `"meta:title"`、`"memory-consolidator:<id>"`）路由后台缓存，避免污染主会话 */
+internal fun backgroundTextGenerationParams(
+    model: Model,
+    sessionId: String,
     reasoningLevel: ReasoningLevel = ReasoningLevel.AUTO,
 ): TextGenerationParams = TextGenerationParams(
     model = model,
     reasoningLevel = reasoningLevel,
     customHeaders = model.customHeaders,
     customBody = model.customBodies,
-    sessionId = sessionId.toString(),
+    sessionId = sessionId,
 )
 
 /** 传了 [network] 就在断网时一直等到恢复；没有人等着结果的后台任务不传，失败了下次再做 */

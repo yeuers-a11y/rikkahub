@@ -3,7 +3,10 @@ package me.rerere.rikkahub.data.ai.tools
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.Tool
@@ -37,8 +40,10 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "ChatToolFactory"
 
-// 搜索结果的体积由用户设置的结果数决定，且结果列表 UI 与引用跳转都依赖完整的 JSON 结构，不参与截断
-private val TOOLS_WITHOUT_OUTPUT_TRUNCATION = setOf("search_web")
+// search_web 结果列表 UI 与引用跳转依赖完整 JSON；
+// code_execute 在 JSON 信封内部对超长 stdout/result/stderr 单独做索引/落盘压缩，不走外层文本截断，避免摧毁信封与 stagedActions
+private val TOOLS_WITHOUT_OUTPUT_TRUNCATION = setOf("search_web", CODE_EXECUTE_TOOL_NAME)
+private const val CODE_MODE_COMPACT_FIELD_FALLBACK_CHARS = 12 * 1024
 
 internal fun shouldUseExternalWebSearch(assistant: Assistant, model: Model): Boolean {
     return assistant.enableWebSearch && BuiltInTools.Search !in model.tools
@@ -85,8 +90,15 @@ class ChatToolFactory(
             emptyList()
         }
 
-        val resourceServers = mcpManager.getResourceServers(assistant)
-        val skillSources = mcpSkillSources(mcpManager.getSkillServers(assistant))
+        val mcpServerKey = assistant.mcpServers.map { it.toString() }.sorted().joinToString(",")
+        // 后台重连 syncTools 或 use_mcp_skill 拉取详情都会写回 settingsStore，缓存还热时冻结资源/技能清单，
+        // 避免中途增删工具或改写 <available_mcp_skills> 打碎 Prompt Cache
+        val resourceServers = promptFreezer.freeze("mcp_resource_servers:$mcpServerKey") {
+            mcpManager.getResourceServers(assistant)
+        }
+        val skillSources = promptFreezer.freeze("mcp_skills:$mcpServerKey") {
+            mcpSkillSources(mcpManager.getSkillServers(assistant))
+        }
         val baseTools = buildList {
             if (assistant.enableMemory) {
                 addAll(buildMemoryTools(memoryRepository, assistant.memoryId))
@@ -159,16 +171,28 @@ class ChatToolFactory(
                 )
             }
             if (assistant.enabledSkills.isNotEmpty()) {
+                val enabledSkillKey = assistant.enabledSkills.sorted().joinToString(",")
+                val localSkills = promptFreezer.freeze("local_skills:$enabledSkillKey") {
+                    skillManager.listSkills()
+                }
                 addAll(
                     createSkillTools(
                         enabledSkills = assistant.enabledSkills,
-                        allSkills = skillManager.listSkills(),
+                        allSkills = localSkills,
                     )
                 )
             }
         }
 
-        val mcpTools = mcpManager.getAllAvailableTools(assistant)
+        val liveMcpTools = mcpManager.getAllAvailableTools(assistant)
+        val enabledMcpToolKey = liveMcpTools
+            .map { (serverId, _, tool) -> "$serverId:${tool.name}" }
+            .sorted()
+            .joinToString(",")
+        // 只要启用的工具集合没变，缓存还热时沿用同一份 MCP 工具定义快照，防止后台重连时服务端微调顺序或描述打破缓存
+        val mcpTools = promptFreezer.freeze("mcp_tools:$mcpServerKey:$enabledMcpToolKey") {
+            liveMcpTools
+        }
         val invalidNames = mcpTools
             .map { it.second }
             .distinct()
@@ -182,8 +206,7 @@ class ChatToolFactory(
         val shouldBuildCodeMode = harness.codeMode &&
             readyWorkspace != null &&
             workspaceTools.isNotEmpty()
-        // 运行时探测结果写在代码模式提示词和 code_execute 参数说明里：缓存还热时沿用，
-        // 装包或探测抖动不会让工具定义和系统提示词中途变化
+        // 运行时探测结果写在代码模式提示词里：缓存还热时沿用，装包或探测抖动不会让系统提示词中途变化
         val runtimeCapabilities = if (shouldBuildCodeMode) {
             promptFreezer.freeze("runtime_capabilities:${readyWorkspace.entity.id}") {
                 workspaceRepository.probeRuntimeCapabilities(readyWorkspace.entity.id)
@@ -193,7 +216,6 @@ class ChatToolFactory(
         }
         // 工具数在阈值附近（例如调整工具白名单）时不让整个会话在直出和按需加载之间来回切换；
         // 开关、阈值或助手启用的 MCP 服务器变了（工具定义本来就要变）才立即重新判断
-        val mcpServerKey = assistant.mcpServers.map { it.toString() }.sorted().joinToString(",")
         val onDemandKey = "on_demand_mcp:${harness.onDemandTools}:${harness.onDemandThreshold}:$mcpServerKey"
         val deferMcp = promptFreezer.freeze(onDemandKey) {
             shouldUseOnDemandMcp(harness.onDemandTools, harness.onDemandThreshold, uniqueMcpTools.size)
@@ -203,6 +225,30 @@ class ChatToolFactory(
             uniqueMcpTools.associate { (_, serverName, tool) ->
                 "mcp__${serverName}__${tool.name}" to tool.localMetadata?.dependencies.orEmpty()
             }
+        }
+        val codeModeActive = shouldBuildCodeMode
+        val outputTruncationMode = when {
+            readyWorkspace != null && workspaceTools.isNotEmpty() && readyWorkspace.entity.capabilities().rootfs ->
+                OutputTruncationMode.LocalRootfs(codeModeEnabled = codeModeActive)
+            readyWorkspace != null && workspaceTools.isNotEmpty() ->
+                OutputTruncationMode.RemoteSsh(
+                    workspaceId = readyWorkspace.entity.id,
+                    workspaceDir = readyWorkspace.layout.workspaceDir,
+                    codeModeEnabled = codeModeActive,
+                )
+            else -> OutputTruncationMode.NoWorkspace
+        }
+        val outputIndexing = if (harness.contextIndex) {
+            OutputIndexing(
+                conversationId = conversationId.toString(),
+                userText = latestUserText,
+                threshold = harness.contextIndexThreshold
+                    .coerceIn(MIN_CONTEXT_INDEX_THRESHOLD, MAX_CONTEXT_INDEX_THRESHOLD),
+                // 和按需加载工具共用下发的同义词词典，业务专有词也能对上
+                synonyms = harness.synonymMap,
+            )
+        } else {
+            null
         }
         val tools = assembleChatTools(
             baseTools = baseTools,
@@ -237,37 +283,18 @@ class ChatToolFactory(
                         sessionManager = codeModeSessionManager,
                         filesManager = filesManager,
                         approvalCoordinator = CodeModeApprovalCoordinator.global,
+                        writeLargePayload = { rawText ->
+                            writeCodeModeRpcSpillPayload(rawText, outputTruncationMode)
+                        },
+                        compactOutputField = { fieldName, rawText ->
+                            compactCodeModeField(fieldName, rawText, outputTruncationMode, outputIndexing)
+                        },
                     )
                 }
             } else {
                 null
             },
         )
-
-        val codeModeActive = shouldBuildCodeMode
-        val outputTruncationMode = when {
-            readyWorkspace != null && workspaceTools.isNotEmpty() && readyWorkspace.entity.capabilities().rootfs ->
-                OutputTruncationMode.LocalRootfs(codeModeEnabled = codeModeActive)
-            readyWorkspace != null && workspaceTools.isNotEmpty() ->
-                OutputTruncationMode.RemoteSsh(
-                    workspaceId = readyWorkspace.entity.id,
-                    workspaceDir = readyWorkspace.layout.workspaceDir,
-                    codeModeEnabled = codeModeActive,
-                )
-            else -> OutputTruncationMode.NoWorkspace
-        }
-        val outputIndexing = if (harness.contextIndex) {
-            OutputIndexing(
-                conversationId = conversationId.toString(),
-                userText = latestUserText,
-                threshold = harness.contextIndexThreshold
-                    .coerceIn(MIN_CONTEXT_INDEX_THRESHOLD, MAX_CONTEXT_INDEX_THRESHOLD),
-                // 和按需加载工具共用下发的同义词词典，业务专有词也能对上
-                synonyms = harness.synonymMap,
-            )
-        } else {
-            null
-        }
         return tools.map { withOutputTruncation(it, outputTruncationMode, outputIndexing) }
     }
 
@@ -305,9 +332,117 @@ class ChatToolFactory(
     }
 
     /**
+     * 代码模式内部单个工具输出超过 512KB 时落盘为临时文件，让引导脚本原地读取并删除，
+     * 避免直接硬截断打碎合法 JSON；异常崩溃残留也会随 `/tool_outputs` 或远端清理器自动回收。
+     */
+    private suspend fun writeCodeModeRpcSpillPayload(
+        rawText: String,
+        mode: OutputTruncationMode,
+    ): String? = when (mode) {
+        is OutputTruncationMode.LocalRootfs -> runCatching {
+            withContext(Dispatchers.IO) {
+                val fileName = "rpc_payload_${Uuid.random()}.txt"
+                val outputDir = File(context.filesDir, FileFolders.TOOL_OUTPUTS).apply { mkdirs() }
+                File(outputDir, fileName).writeText(rawText)
+                "/tool_outputs/$fileName"
+            }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            Log.w(TAG, "writeCodeModeRpcSpillPayload(local) failed", err)
+        }.getOrNull()
+
+        is OutputTruncationMode.RemoteSsh -> runCatching {
+            val fileName = "rpc_payload_${Uuid.random()}.txt"
+            val remoteDir = "${mode.workspaceDir.trimEnd('/')}/.code_mode_cache/tool_outputs"
+            val remotePath = "$remoteDir/$fileName"
+            workspaceRepository.writeAbsoluteText(
+                id = mode.workspaceId,
+                path = remotePath,
+                text = rawText,
+                overwrite = true,
+            )
+            remoteToolOutputCleaner.onSaved(mode.workspaceId, remoteDir)
+            remotePath
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            Log.w(TAG, "writeCodeModeRpcSpillPayload(ssh) failed", err)
+        }.getOrNull()
+
+        OutputTruncationMode.NoWorkspace -> null
+    }
+
+    /**
+     * 仅对 `code_execute` JSON 信封内超长的 `stdout` / `result` / `stderr` 字段做索引或落盘摘要，
+     * 保证返回体始终是合法 JSON 信封。
+     */
+    private suspend fun compactCodeModeField(
+        fieldName: String,
+        rawText: String,
+        mode: OutputTruncationMode,
+        indexing: OutputIndexing?,
+    ): String {
+        val labelToolName = "$CODE_EXECUTE_TOOL_NAME.$fieldName"
+        if (indexing != null) {
+            val indexed = indexTextForCompactField(labelToolName, rawText, mode, indexing)
+            if (indexed != null) return indexed
+        }
+        val saved = saveFullOutput(rawText, mode)
+        if (saved != null) {
+            return buildString {
+                appendLine("[$labelToolName truncated: ${rawText.length} characters total]")
+                saved.hintLines.forEach { appendLine(it) }
+                appendLine()
+                append(rawText.take(TOOL_OUTPUT_PREVIEW_CHARS))
+            }
+        }
+        val fallback = truncateToolOutputForNoWorkspace(
+            output = listOf(UIMessagePart.Text(rawText)),
+            maxChars = CODE_MODE_COMPACT_FIELD_FALLBACK_CHARS,
+        )
+        return fallback.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+    }
+
+    private suspend fun indexTextForCompactField(
+        toolName: String,
+        fullText: String,
+        mode: OutputTruncationMode,
+        indexing: OutputIndexing,
+    ): String? = runCatching {
+        val totalChars = fullText.length
+        val indexedText = fullText.take(CONTEXT_INDEX_MAX_CHARS)
+        val chunks = chunkToolOutput(indexedText)
+        if (chunks.isEmpty()) return null
+        val sourceId = toolOutputStore.index(
+            conversationId = indexing.conversationId,
+            toolName = toolName,
+            label = toolName,
+            totalChars = totalChars,
+            chunks = chunks,
+        )
+        val hint = buildHintTerms(indexing.userText, JsonObject(emptyMap()), indexing.synonyms)
+        val (relevant, relevantMode) = selectRelevantChunks(chunks, hint)
+        val workspaceHint = saveFullOutput(fullText, mode)?.hintLines.orEmpty()
+        val formatted = formatIndexedOutput(
+            sourceId = sourceId,
+            totalChars = totalChars,
+            indexedChars = indexedText.length,
+            chunks = chunks,
+            relevant = relevant,
+            mode = relevantMode,
+            jsonShape = jsonShapeOf(indexedText),
+            workspaceHint = workspaceHint,
+        )
+        runCatching { toolOutputStore.recordContextChars(sourceId, formatted.length) }
+            .onFailure { if (it is CancellationException) throw it }
+        formatted
+    }.onFailure {
+        if (it is CancellationException) throw it
+        Log.w(TAG, "indexTextForCompactField failed for $toolName, falling back to preview", it)
+    }.getOrNull()
+
+    /**
      * 输出超过阈值时整份写入会话索引，并在工作区保存完整副本，返回大纲、最相关的几块和副本路径；
      * 不需要或写入失败时返回 null，走原来的截断。会话都绑定工作区，工作区未就绪（如 SSH 断开）时只有索引没有副本。
-     * code_execute 的输出是界面要解析的 JSON 信封，本来就该只打印结果，只在超过原截断上限时才进索引。
      */
     private suspend fun indexOutputIfLarge(
         toolName: String,
@@ -319,12 +454,7 @@ class ChatToolFactory(
         if (toolName in CONTEXT_TOOL_NAMES) return null
         val textParts = output.filterIsInstance<UIMessagePart.Text>()
         val totalChars = textParts.sumOf { it.text.length }
-        val threshold = if (toolName == CODE_EXECUTE_TOOL_NAME) {
-            maxOf(indexing.threshold, MAX_TOOL_OUTPUT_CHARS)
-        } else {
-            indexing.threshold
-        }
-        if (totalChars <= threshold) return null
+        if (totalChars <= indexing.threshold) return null
 
         return runCatching {
             val fullText = textParts.joinToString("\n") { it.text }
@@ -381,7 +511,9 @@ class ChatToolFactory(
             SavedOutput(
                 buildList {
                     add("Full output saved to: /tool_outputs/$fileName")
-                    add("Use shell to read: `cat /tool_outputs/$fileName` or `grep \"pattern\" /tool_outputs/$fileName`")
+                    add(
+                        "Use shell to read: `cat /tool_outputs/$fileName` or `grep \"pattern\" /tool_outputs/$fileName`"
+                    )
                     if (mode.codeModeEnabled) {
                         add("Or in `$CODE_EXECUTE_TOOL_NAME`: `open('/tool_outputs/$fileName').read()`")
                     }
@@ -603,7 +735,8 @@ internal fun assembleChatTools(
                 )
             )
         } else {
-            addAll(mcpCatalogEntries.map { it.tool })
+            // 直出模式同样按名称升序排列，保证跨轮和 MCP 重连后顶层 tools 数组顺序稳定
+            addAll(mcpCatalogEntries.sortedBy { it.tool.name }.map { it.tool })
         }
 
         if (shouldEnableCodeMode) {

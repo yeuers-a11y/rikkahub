@@ -5,8 +5,8 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.InjectionPosition
-import me.rerere.rikkahub.data.model.PromptInjection
 import me.rerere.rikkahub.data.model.Lorebook
+import me.rerere.rikkahub.data.model.PromptInjection
 import me.rerere.rikkahub.data.model.extractContextForMatching
 import me.rerere.rikkahub.data.model.isTriggered
 
@@ -117,24 +117,34 @@ internal fun applyInjections(
 
         if (beforeContent.isNotEmpty() || afterContent.isNotEmpty()) {
             val systemMessage = result[systemIndex]
-            val originalText = systemMessage.parts
-                .filterIsInstance<UIMessagePart.Text>()
-                .joinToString("") { it.text }
-
-            val newText = buildString {
-                if (beforeContent.isNotEmpty()) {
-                    append(beforeContent)
-                    appendLine()
+            val textIndices = systemMessage.parts.indices.filter { systemMessage.parts[it] is UIMessagePart.Text }
+            val updatedParts = if (textIndices.isEmpty()) {
+                val combined = buildString {
+                    if (beforeContent.isNotEmpty()) append(beforeContent)
+                    if (afterContent.isNotEmpty()) {
+                        if (isNotEmpty()) appendLine()
+                        append(afterContent)
+                    }
                 }
-                append(originalText)
-                if (afterContent.isNotEmpty()) {
-                    appendLine()
-                    append(afterContent)
+                systemMessage.parts + UIMessagePart.Text(combined)
+            } else {
+                // 保留 system 消息的分段结构（静态段 + 动态段），避免把分层缓存拍扁成单块
+                systemMessage.parts.toMutableList().apply {
+                    if (beforeContent.isNotEmpty()) {
+                        val firstIdx = textIndices.first()
+                        val first = this[firstIdx] as UIMessagePart.Text
+                        this[firstIdx] = first.copy(text = "$beforeContent\n${first.text}")
+                    }
+                    if (afterContent.isNotEmpty()) {
+                        val lastIdx = textIndices.last()
+                        val last = this[lastIdx] as UIMessagePart.Text
+                        this[lastIdx] = last.copy(text = "${last.text}\n$afterContent")
+                    }
                 }
             }
 
             result[systemIndex] = systemMessage.copy(
-                parts = listOf(UIMessagePart.Text(newText)),
+                parts = updatedParts,
                 isSynthetic = true,
             )
         }
@@ -156,7 +166,16 @@ internal fun applyInjections(
         }
 
         if (combinedContent.isNotEmpty()) {
-            result.add(0, UIMessage.system(combinedContent).copy(isSynthetic = true))
+            result.add(
+                0,
+                UIMessage(
+                    id = kotlin.uuid.Uuid.NIL,
+                    role = MessageRole.SYSTEM,
+                    parts = listOf(UIMessagePart.Text(combinedContent)),
+                    createdAt = SYNTHETIC_INJECTION_TIME,
+                    isSynthetic = true,
+                )
+            )
         }
     }
 
@@ -205,6 +224,8 @@ internal fun applyInjections(
     return result
 }
 
+private val SYNTHETIC_INJECTION_TIME = kotlinx.datetime.LocalDateTime(2000, 1, 1, 0, 0)
+
 /**
  * 将同一 role 的注入合并成消息列表
  * 按 role 分组后合并内容，返回合并后的消息列表
@@ -214,10 +235,12 @@ private fun createMergedInjectionMessages(injections: List<PromptInjection>): Li
         .groupBy { it.role }
         .map { (role, grouped) ->
             val mergedContent = grouped.joinToString("\n") { it.content }
-            when (role) {
-                MessageRole.ASSISTANT -> UIMessage.assistant(mergedContent)
-                else -> UIMessage.user(mergedContent)
-            }.copy(
+            val targetRole = if (role == MessageRole.ASSISTANT) MessageRole.ASSISTANT else MessageRole.USER
+            UIMessage(
+                id = kotlin.uuid.Uuid.NIL,
+                role = targetRole,
+                parts = listOf(UIMessagePart.Text(mergedContent)),
+                createdAt = SYNTHETIC_INJECTION_TIME,
                 isSynthetic = true,
             )
         }
@@ -239,8 +262,8 @@ internal fun findSafeInsertIndex(messages: List<UIMessage>, targetIndex: Int): I
 
         // 不能插入到 USER → ASSISTANT(含Tool) 之间
         val isPrevUser = prevMessage?.role == MessageRole.USER
-        val isCurrentAssistantWithTools = currentMessage?.role == MessageRole.ASSISTANT
-            && currentMessage.getTools().isNotEmpty()
+        val isCurrentAssistantWithTools = currentMessage?.role == MessageRole.ASSISTANT &&
+            currentMessage.getTools().isNotEmpty()
 
         if (isPrevUser && isCurrentAssistantWithTools) {
             index--

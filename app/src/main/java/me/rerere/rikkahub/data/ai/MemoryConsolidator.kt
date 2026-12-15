@@ -181,8 +181,8 @@ class MemoryConsolidator(
             .filter { fullReview || it.name != MemoryToolNames.DELETE } +
             createMemoryConversationTools(conversationRepo, assistantIds)
         val systemPrompt = buildMemoryConsolidationPrompt(fullReview)
-        // 整次整理的每一步用同一个会话 ID，服务端才能命中前面几步的缓存
-        val params = backgroundTextGenerationParams(model, Uuid.random(), reasoningLevel)
+        // 按记忆库固定会话 ID：既保证单次多步整理命中缓存，也能跨次复用静态的记忆整理系统提示词
+        val params = backgroundTextGenerationParams(model, "memory-consolidator:$memoryId", reasoningLevel)
         val hooks = object : AgentHooks {
             override suspend fun prepareStep(messages: List<UIMessage>): StepRequest {
                 val system = (listOf(systemPrompt) + tools.map { it.systemPrompt(model, messages) })

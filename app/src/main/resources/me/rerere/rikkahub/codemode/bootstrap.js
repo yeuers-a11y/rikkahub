@@ -8,9 +8,15 @@ const zlib = require("zlib");
 const PREFIX = "{{RPC_FRAME_PREFIX}}";
 const outPath = process.env.RIKKAHUB_CODE_OUT || "";
 let outFd = null;
+let outFdWritable = false;
 let stdoutReadPos = 0;
 if (outPath && fs.existsSync(outPath)) {
-  outFd = fs.openSync(outPath, "r");
+  try {
+    outFd = fs.openSync(outPath, "r+");
+    outFdWritable = true;
+  } catch (_) {
+    outFd = fs.openSync(outPath, "r");
+  }
   try { fs.unlinkSync(outPath); } catch (_) {}
 }
 
@@ -55,8 +61,18 @@ function readNewStdout(limit) {
     total += n;
   }
   const truncatedByBytes = available > maxBytes;
-  stdoutReadPos = stat.size;
   const text = buf.toString("utf8", 0, total);
+  if (outFdWritable) {
+    // 配合 shell 的 1>> (O_APPEND)，每轮读完即截断归零，常驻 REPL 临时文件不会无限膨胀
+    try {
+      fs.ftruncateSync(outFd, 0);
+      stdoutReadPos = 0;
+    } catch (_) {
+      stdoutReadPos = stat.size;
+    }
+  } else {
+    stdoutReadPos = stat.size;
+  }
   if (text.length > limit || truncatedByBytes) {
     return text.slice(0, limit) + "\n[stdout truncated]";
   }
@@ -663,6 +679,27 @@ rl.on("line", (line) => {
       );
     } else if (Object.prototype.hasOwnProperty.call(msg, "json")) {
       p.resolve(msg.json);
+    } else if (typeof msg.filePath === "string" && msg.filePath) {
+      let content;
+      try {
+        content = fs.readFileSync(msg.filePath, "utf8");
+      } catch (readErr) {
+        p.reject(
+          new ToolError("Failed to read spilled tool output: " + (readErr && readErr.message ? readErr.message : String(readErr)), {
+            code: "payload_read_error",
+          })
+        );
+        return;
+      } finally {
+        try { fs.unlinkSync(msg.filePath); } catch (_) {}
+      }
+      if (msg.parseJson) {
+        try {
+          p.resolve(JSON.parse(content));
+          return;
+        } catch (_) {}
+      }
+      p.resolve(content);
     } else {
       p.resolve(msg.text || "");
     }

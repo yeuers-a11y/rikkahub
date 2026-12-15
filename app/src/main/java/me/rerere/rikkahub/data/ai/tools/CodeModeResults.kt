@@ -3,10 +3,17 @@ package me.rerere.rikkahub.data.ai.tools
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import me.rerere.ai.ui.CodeModeMetadata
+import me.rerere.ai.ui.CodeModeToolTraceItem
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.toMetadata
+
+internal const val CODE_MODE_ENVELOPE_BUDGET_CHARS = MAX_TOOL_OUTPUT_CHARS
+private const val CODE_MODE_MIN_COMPACT_FIELD_CHARS = 4 * 1024
 
 internal enum class CodeModeLanguage(val id: String) {
     PYTHON("python"),
@@ -60,61 +67,117 @@ internal data class CodeModeExecutionResult(
     val reusedSession: Boolean = false,
     val variables: JsonObject? = null,
 ) {
-    fun toMessageParts(): List<UIMessagePart> {
-        val payload = buildJsonObject {
-            put("ok", ok)
-            put("language", language.id)
-            if (timedOut) put("timedOut", true)
-            if (reusedSession) put("reusedSession", true)
-            if (sessionReset) {
-                put("sessionReset", true)
-                resetReason?.let { put("resetReason", it) }
-            }
-            if (stdout.isNotEmpty()) put("stdout", stdout)
-            if (stderr.isNotEmpty()) put("stderr", stderr)
-            if (result !is JsonNull) put("result", result)
-            error?.takeIf { it.isNotBlank() }?.let { put("error", it) }
-            if (variables != null && variables.isNotEmpty()) {
-                put("variables", variables)
-            }
-            if (toolCalls.isNotEmpty()) {
-                put("toolCalls", buildJsonArray {
-                    toolCalls.forEach { trace ->
+    /**
+     * 当 JSON 信封总长超过 [maxEnvelopeChars] 时，只对超长的 `stdout` / `result` / `stderr` 字段做索引或落盘压缩，
+     * 始终保持外层 JSON 信封完整，避免外层截断摧毁 `stagedActions` / `emittedFiles` / `ok` 等结构化字段。
+     */
+    suspend fun compactOversizedFields(
+        maxEnvelopeChars: Int = CODE_MODE_ENVELOPE_BUDGET_CHARS,
+        compactTextField: suspend (fieldName: String, rawText: String) -> String,
+    ): CodeModeExecutionResult {
+        if (toPayloadJson().toString().length <= maxEnvelopeChars) return this
+        val fieldLimit = (maxEnvelopeChars / 2).coerceAtLeast(CODE_MODE_MIN_COMPACT_FIELD_CHARS)
+
+        var nextStdout = stdout
+        var nextResult = result
+        var nextStderr = stderr
+
+        if (nextStdout.length > fieldLimit) {
+            nextStdout = compactTextField("stdout", nextStdout)
+        }
+        val resultEncoded = if (nextResult !is JsonNull) nextResult.toString() else ""
+        if (resultEncoded.length > fieldLimit) {
+            nextResult = JsonPrimitive(compactTextField("result", resultEncoded))
+        }
+        var candidate = copy(stdout = nextStdout, result = nextResult, stderr = nextStderr)
+        if (candidate.toPayloadJson().toString().length <= maxEnvelopeChars) return candidate
+
+        // 单字段都没超一半但合计超预算时，把超过 4KB 的大字段也压一下
+        if (nextStdout.length > CODE_MODE_MIN_COMPACT_FIELD_CHARS && nextStdout == stdout) {
+            nextStdout = compactTextField("stdout", nextStdout)
+        }
+        if (resultEncoded.length > CODE_MODE_MIN_COMPACT_FIELD_CHARS && nextResult == result) {
+            nextResult = JsonPrimitive(compactTextField("result", resultEncoded))
+        }
+        if (nextStderr.length > CODE_MODE_MIN_COMPACT_FIELD_CHARS) {
+            nextStderr = compactTextField("stderr", nextStderr)
+        }
+        candidate = copy(stdout = nextStdout, result = nextResult, stderr = nextStderr)
+        return candidate
+    }
+
+    internal fun toPayloadJson(): JsonObject = buildJsonObject {
+        put("ok", ok)
+        put("language", language.id)
+        if (timedOut) put("timedOut", true)
+        if (reusedSession) put("reusedSession", true)
+        if (sessionReset) {
+            put("sessionReset", true)
+            resetReason?.let { put("resetReason", it) }
+        }
+        if (stdout.isNotEmpty()) put("stdout", stdout)
+        if (stderr.isNotEmpty()) put("stderr", stderr)
+        if (result !is JsonNull) put("result", result)
+        error?.takeIf { it.isNotBlank() }?.let { put("error", it) }
+        if (variables != null && variables.isNotEmpty()) {
+            put("variables", variables)
+        }
+        // 完整轨迹（含毫秒耗时）放进 part.metadata 给 UI 展示，发给模型的正文只留总次数与失败明细，省上下文
+        if (toolCalls.isNotEmpty()) {
+            put("toolCallCount", toolCalls.size)
+            val failed = toolCalls.filter { !it.ok }
+            if (failed.isNotEmpty()) {
+                put("failedToolCalls", buildJsonArray {
+                    failed.forEach { trace ->
                         add(buildJsonObject {
                             put("name", trace.name)
-                            put("durationMs", trace.durationMs)
-                            put("ok", trace.ok)
                             trace.error?.let { put("error", it) }
                         })
                     }
                 })
             }
-            if (emittedFiles.isNotEmpty()) {
-                put("emittedFiles", buildJsonArray {
-                    emittedFiles.forEach { item ->
-                        add(buildJsonObject {
-                            put("kind", item.kind)
-                            put("path", item.path)
-                            put("fileName", item.fileName)
-                            item.caption?.takeIf { it.isNotBlank() }?.let { put("caption", it) }
-                        })
-                    }
-                })
-            }
-            if (stagedActions.isNotEmpty()) {
-                put("stagedActions", buildJsonArray {
-                    stagedActions.forEach { action ->
-                        add(buildJsonObject {
-                            put("index", action.index)
-                            put("name", action.name)
-                            put("arguments", action.arguments)
-                            if (action.summary.isNotBlank()) put("summary", action.summary)
-                            if (action.requiresApproval) put("requiresApproval", true)
-                        })
-                    }
-                })
-            }
         }
-        return listOf(UIMessagePart.Text(payload.toString())) + extraParts
+        if (emittedFiles.isNotEmpty()) {
+            put("emittedFiles", buildJsonArray {
+                emittedFiles.forEach { item ->
+                    add(buildJsonObject {
+                        put("kind", item.kind)
+                        put("path", item.path)
+                        put("fileName", item.fileName)
+                        item.caption?.takeIf { it.isNotBlank() }?.let { put("caption", it) }
+                    })
+                }
+            })
+        }
+        if (stagedActions.isNotEmpty()) {
+            put("stagedActions", buildJsonArray {
+                stagedActions.forEach { action ->
+                    add(buildJsonObject {
+                        put("index", action.index)
+                        put("name", action.name)
+                        put("arguments", action.arguments)
+                        if (action.summary.isNotBlank()) put("summary", action.summary)
+                        if (action.requiresApproval) put("requiresApproval", true)
+                    })
+                }
+            })
+        }
+    }
+
+    fun toMessageParts(): List<UIMessagePart> {
+        val payload = toPayloadJson()
+        val metadata = toolCalls.takeIf { it.isNotEmpty() }?.let { traces ->
+            CodeModeMetadata(
+                toolCalls = traces.map { trace ->
+                    CodeModeToolTraceItem(
+                        name = trace.name,
+                        durationMs = trace.durationMs,
+                        ok = trace.ok,
+                        error = trace.error,
+                    )
+                }
+            ).toMetadata()
+        }
+        return listOf(UIMessagePart.Text(text = payload.toString(), metadata = metadata)) + extraParts
     }
 }

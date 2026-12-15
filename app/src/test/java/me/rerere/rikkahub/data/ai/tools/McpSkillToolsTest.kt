@@ -9,9 +9,13 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import me.rerere.ai.core.InputSchema
+import me.rerere.rikkahub.data.ai.mcp.McpCommonOptions
 import me.rerere.rikkahub.data.ai.mcp.McpResourceInfo
 import me.rerere.rikkahub.data.ai.mcp.McpResourceListing
 import me.rerere.rikkahub.data.ai.mcp.McpResourceTemplateInfo
+import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.ai.mcp.McpSkill
 import me.rerere.rikkahub.data.ai.mcp.McpSkillFile
 import me.rerere.rikkahub.data.ai.mcp.McpSkillFileContent
@@ -49,7 +53,9 @@ class McpSkillToolsTest {
     @Test
     fun duplicateNamesNeedUri() {
         val source = McpSkillSource(
-            serverId, "docs", listOf(skill("review"), skill("review", root = "skill://team/review"))
+            serverId,
+            "docs",
+            listOf(skill("review"), skill("review", root = "skill://team/review"))
         )
         val error = runCatching { resolveMcpSkillUri(source, "review") }.exceptionOrNull()!!.message!!
         assertTrue(error.contains("skill://team/review/SKILL.md"))
@@ -104,7 +110,10 @@ class McpSkillToolsTest {
             skillSources = listOf(McpSkillSource(serverId, "docs", listOf(skill("code-review"), skill("deploy")))),
         )
         val result = searchMcpCatalogExtras(extras, "review")!!
-        assertEquals("file:///review/notes.md", result["resources"]!!.jsonArray.single().jsonObject["uri"].toString().trim('"'))
+        assertEquals(
+            "file:///review/notes.md",
+            result["resources"]!!.jsonArray.single().jsonObject["uri"].toString().trim('"')
+        )
         assertEquals(1, result["skills"]!!.jsonArray.size)
         assertNull(searchMcpCatalogExtras(extras, "nothing-matches"))
         // 按服务器过滤
@@ -139,5 +148,46 @@ class McpSkillToolsTest {
         val array = Json.parseToJsonElement(multi) as JsonArray
         assertEquals(2, array.size)
         assertEquals("a://2", array[1].jsonObject["uri"]!!.let { (it as JsonPrimitive).content })
+    }
+
+    @Test
+    fun shuffledMcpSkillsProduceIdenticalSortedPrompt() {
+        val srcZ = McpSkillSource(Uuid.random(), "zeta", listOf(skill("z-two"), skill("a-one")))
+        val srcA = McpSkillSource(Uuid.random(), "alpha", listOf(skill("deploy"), skill("audit")))
+
+        val prompt1 = buildMcpSkillsPrompt(listOf(srcZ, srcA))
+        val prompt2 = buildMcpSkillsPrompt(listOf(srcA.copy(skills = srcA.skills.reversed()), srcZ))
+
+        assertEquals(prompt1, prompt2)
+        assertTrue(prompt1.indexOf("<skill server=\"alpha\">") < prompt1.indexOf("<skill server=\"zeta\">"))
+        assertTrue(prompt1.indexOf("<name>audit</name>") < prompt1.indexOf("<name>deploy</name>"))
+        assertTrue(prompt1.indexOf("<name>a-one</name>") < prompt1.indexOf("<name>z-two</name>"))
+    }
+
+    @Test
+    fun mcpResourceToolsSortServerEnumAndOmitWorkspaceDirFromSchema() {
+        val tools = createMcpResourceTools(
+            servers = listOf("zeta", "alpha", "mid").map { name ->
+                McpServerConfig.SseTransportServer(
+                    commonOptions = McpCommonOptions(name = name, supportsResources = true),
+                )
+            },
+            listResources = { McpResourceListing(emptyList(), emptyList()) },
+            readResource = { _, _ -> emptyList() },
+            saveTarget = McpResourceSaveTarget(
+                workspaceDir = "/srv/secret-workspace-123",
+                needsApproval = { false },
+                save = { _, _, _ -> "{}" },
+            ),
+        )
+
+        val readTool = tools.single { it.name == MCP_READ_RESOURCE_TOOL_NAME }
+        val schema = readTool.parameters() as InputSchema.Obj
+        val serverEnum = schema.properties["server"]!!.jsonObject["enum"]!!.jsonArray
+            .map { it.jsonPrimitive.content }
+        assertEquals(listOf("alpha", "mid", "zeta"), serverEnum)
+
+        val saveToDesc = schema.properties["save_to"]!!.jsonObject["description"]!!.jsonPrimitive.content
+        assertFalse(saveToDesc.contains("/srv/secret-workspace-123"))
     }
 }

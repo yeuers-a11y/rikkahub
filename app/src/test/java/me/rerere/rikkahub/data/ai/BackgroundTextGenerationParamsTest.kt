@@ -28,5 +28,10 @@ class BackgroundTextGenerationParamsTest {
         assertEquals(headers, params.customHeaders)
         assertEquals(bodies, params.customBody)
         assertEquals(conversationId.toString(), params.sessionId)
+
+        val scoped = backgroundTextGenerationParams(model, sessionId = "meta:title")
+        assertEquals("meta:title", scoped.sessionId)
+        assertEquals(headers, scoped.customHeaders)
+        assertEquals(bodies, scoped.customBody)
     }
 }

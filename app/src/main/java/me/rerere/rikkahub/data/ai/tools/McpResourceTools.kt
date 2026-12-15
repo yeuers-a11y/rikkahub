@@ -48,7 +48,8 @@ internal fun createMcpResourceTools(
 ): List<Tool> {
     if (servers.isEmpty()) return emptyList()
     val serverIdsByName = uniqueServerNames(servers)
-    val names = serverIdsByName.keys.toList()
+    // 按名称升序输出 enum，保证顶层 tools schema 字节级稳定
+    val names = serverIdsByName.keys.sorted()
 
     fun resolveServer(raw: String?): Pair<String, Uuid> {
         val name = raw?.trim()?.takeIf { it.isNotEmpty() }
@@ -141,7 +142,7 @@ internal fun createMcpResourceTools(
                                 put(
                                     "description",
                                     "Optional absolute path inside Rootfs to save the resource to (overwrites). " +
-                                        "Use ${saveTarget.workspaceDir} for the workspace files area. Text only; " +
+                                        "Use the workspace directory shown in <workspace> for the workspace files area. Text only; " +
                                         "multi-part resources are saved as a JSON array."
                                 )
                             }

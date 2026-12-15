@@ -34,10 +34,15 @@ internal data class McpSkillSource(
 
 internal fun mcpSkillSources(servers: List<McpServerConfig>): List<McpSkillSource> {
     val byId = servers.associateBy { it.id }
-    return uniqueServerNames(servers).mapNotNull { (name, id) ->
-        val skills = byId[id]?.commonOptions?.skills.orEmpty()
-        if (skills.isEmpty()) null else McpSkillSource(id, name, skills)
-    }
+    // 按服务器名、技能名和 URI 升序排列，保证 <available_mcp_skills> 和 enum 顺序确定，不破坏 Prompt Cache
+    return uniqueServerNames(servers)
+        .entries
+        .sortedBy { it.key }
+        .mapNotNull { (name, id) ->
+            val skills = byId[id]?.commonOptions?.skills.orEmpty()
+                .sortedWith(compareBy<McpSkill> { it.name }.thenBy { it.uri })
+            if (skills.isEmpty()) null else McpSkillSource(id, name, skills)
+        }
 }
 
 /**
@@ -132,6 +137,9 @@ internal fun resolveMcpSkillUri(source: McpSkillSource, requested: String): Stri
 }
 
 internal fun buildMcpSkillsPrompt(sources: List<McpSkillSource>): String = buildString {
+    val sortedSources = sources.sortedBy { it.serverName }.map { source ->
+        source.copy(skills = source.skills.sortedWith(compareBy<McpSkill> { it.name }.thenBy { it.uri }))
+    }
     appendLine("**MCP skills**")
     appendLine(
         "These skills come from MCP servers. Use `$USE_MCP_SKILL_TOOL_NAME` to load a skill's instructions " +
@@ -139,8 +147,8 @@ internal fun buildMcpSkillsPrompt(sources: List<McpSkillSource>): String = build
     )
     appendLine("<available_mcp_skills>")
     var listed = 0
-    val total = sources.sumOf { it.skills.size }
-    for (source in sources) {
+    val total = sortedSources.sumOf { it.skills.size }
+    for (source in sortedSources) {
         for (skill in source.skills) {
             if (listed >= MAX_LISTED_MCP_SKILLS) break
             appendLine("  <skill server=\"${source.serverName.escapeXmlAttribute()}\">")

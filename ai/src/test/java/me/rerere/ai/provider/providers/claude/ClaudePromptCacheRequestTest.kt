@@ -1,10 +1,13 @@
 package me.rerere.ai.provider.providers.claude
 
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.ai.core.InputSchema
+import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.ClaudePromptCacheTtl
 import me.rerere.ai.provider.Model
@@ -12,10 +15,11 @@ import me.rerere.ai.provider.ModelAbility
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -204,7 +208,9 @@ class ClaudePromptCacheRequestTest {
                     it.jsonObject["type"]?.jsonPrimitive?.content == "tool_result"
                 } == true
                 if (!isToolResult) index else null
-            } else null
+            } else {
+                null
+            }
         }
 
         // Should have 3 real user messages
@@ -249,5 +255,48 @@ class ClaudePromptCacheRequestTest {
                 assertNull(block.jsonObject["cache_control"])
             }
         }
+    }
+
+    @Test
+    fun `layered system prompt puts cache_control on static and dynamic blocks without exceeding 4 breakpoints`() {
+        val providerSetting = ProviderSetting.Claude(promptCaching = true)
+        val messages = listOf(
+            UIMessage(
+                role = MessageRole.SYSTEM,
+                parts = listOf(
+                    UIMessagePart.Text("static cross-session prefix"),
+                    UIMessagePart.Text("dynamic workspace and memory block"),
+                ),
+            ),
+            UIMessage.user("first question"),
+            UIMessage.assistant("first answer"),
+            UIMessage.user("second question"),
+        )
+        val params = TextGenerationParams(
+            model = Model(modelId = "claude-test", abilities = listOf(ModelAbility.TOOL)),
+            tools = listOf(dummyTool()),
+        )
+
+        val request = buildRequest(providerSetting, messages, params)
+
+        val system = request["system"]!!.jsonArray
+        assertEquals(2, system.size)
+        assertEquals("ephemeral", system[0].jsonObject["cache_control"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("ephemeral", system[1].jsonObject["cache_control"]!!.jsonObject["type"]!!.jsonPrimitive.content)
+
+        // Separate tools breakpoint is omitted when system is layered so total breakpoints stay <= 4
+        val tools = request["tools"]!!.jsonArray
+        assertNull(tools.last().jsonObject["cache_control"])
+
+        assertTrue(countCacheControlBlocks(request) <= 4)
+    }
+
+    private fun countCacheControlBlocks(element: JsonElement): Int = when (element) {
+        is JsonObject -> {
+            val own = if ("cache_control" in element) 1 else 0
+            own + element.filterKeys { it != "cache_control" }.values.sumOf(::countCacheControlBlocks)
+        }
+        is JsonArray -> element.sumOf(::countCacheControlBlocks)
+        else -> 0
     }
 }

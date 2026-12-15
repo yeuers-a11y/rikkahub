@@ -43,13 +43,15 @@ class ChatCompletionsRequestMessageTest {
         messages: List<UIMessage>,
         includeHistoryReasoning: Boolean = true,
         reasoningReplayFormat: ReasoningReplayFormat = ReasoningReplayFormat.REASONING_CONTENT,
+        preserveSystemBlocks: Boolean = false,
     ): JsonArray {
         val method = ChatCompletionsAPI::class.java.getDeclaredMethod(
             "buildMessages",
             List::class.java,
             Boolean::class.javaPrimitiveType,
             ReasoningReplayFormat::class.java,
-            List::class.java
+            List::class.java,
+            Boolean::class.javaPrimitiveType,
         )
         method.isAccessible = true
         return method.invoke(
@@ -57,7 +59,8 @@ class ChatCompletionsRequestMessageTest {
             messages,
             includeHistoryReasoning,
             reasoningReplayFormat,
-            listOf(Modality.TEXT, Modality.IMAGE)
+            listOf(Modality.TEXT, Modality.IMAGE),
+            preserveSystemBlocks,
         ) as JsonArray
     }
 
@@ -598,6 +601,29 @@ class ChatCompletionsRequestMessageTest {
         )[1].jsonObject
 
         assertEquals("Answer", assistant["content"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun `multi-part system message flattens to plain string by default and preserves blocks when requested`() {
+        val messages = listOf(
+            UIMessage(
+                role = MessageRole.SYSTEM,
+                parts = listOf(
+                    UIMessagePart.Text("static instructions"),
+                    UIMessagePart.Text("dynamic environment"),
+                ),
+            ),
+            UIMessage.user("hi"),
+        )
+
+        val flattened = invokeBuildMessages(messages, preserveSystemBlocks = false)[0].jsonObject
+        assertEquals("static instructions\n\ndynamic environment", flattened["content"]?.jsonPrimitive?.content)
+
+        val layered = invokeBuildMessages(messages, preserveSystemBlocks = true)[0].jsonObject
+        val blocks = layered["content"]!!.jsonArray
+        assertEquals(2, blocks.size)
+        assertEquals("static instructions", blocks[0].jsonObject["text"]?.jsonPrimitive?.content)
+        assertEquals("dynamic environment", blocks[1].jsonObject["text"]?.jsonPrimitive?.content)
     }
 
     // ==================== Helper Functions ====================

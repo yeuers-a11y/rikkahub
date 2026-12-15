@@ -20,13 +20,18 @@ import kotlinx.serialization.json.put
  */
 internal fun JsonArray.withAnthropicCacheBreakpoints(): JsonArray {
     if (isEmpty()) return this
+    val systemIndex = indexOfLast { it.role() == "system" }
     val targets = LinkedHashSet<Int>()
-    indexOfLast { it.role() == "system" }.takeIf { it >= 0 }?.let(targets::add)
+    if (systemIndex >= 0) targets += systemIndex
     val userIndices = indices.filter { this[it].role() == "user" }
     if (userIndices.size >= 2) targets += userIndices[userIndices.size - 2]
     targets += lastIndex
     return JsonArray(mapIndexed { index, message ->
-        if (index in targets) message.withCacheControlOnLastBlock() else message
+        when {
+            index == systemIndex -> message.withCacheControlOnSystemBlocks()
+            index in targets -> message.withCacheControlOnLastBlock()
+            else -> message
+        }
     })
 }
 
@@ -34,6 +39,27 @@ private fun JsonElement.role(): String? =
     (this as? JsonObject)?.get("role")?.jsonPrimitive?.contentOrNull
 
 private val CACHE_CONTROL_EPHEMERAL = buildJsonObject { put("type", "ephemeral") }
+
+/**
+ * 分层 system 消息（[静态块, 动态块]）在首块与末块各打一个断点（共 2 个，加上倒数第二条 user 和最后一条消息
+ * 合计不超过 Anthropic 4 断点上限），这样记忆或环境变化时静态段仍可跨会话命中缓存。
+ */
+private fun JsonElement.withCacheControlOnSystemBlocks(): JsonElement {
+    val message = this as? JsonObject ?: return this
+    val content = message["content"]
+    if (content is JsonArray && content.size >= 2) {
+        val updated = JsonArray(content.mapIndexed { idx, block ->
+            val obj = block as? JsonObject ?: return@mapIndexed block
+            if (idx == 0 || idx == content.lastIndex) {
+                JsonObject(obj + ("cache_control" to CACHE_CONTROL_EPHEMERAL))
+            } else {
+                block
+            }
+        })
+        return JsonObject(message + ("content" to updated))
+    }
+    return withCacheControlOnLastBlock()
+}
 
 private fun JsonElement.withCacheControlOnLastBlock(): JsonElement {
     val message = this as? JsonObject ?: return this

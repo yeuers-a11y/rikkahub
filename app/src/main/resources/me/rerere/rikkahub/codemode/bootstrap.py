@@ -87,6 +87,22 @@ def _rpc_request(frame, tool_label=None):
         )
     if "json" in resp:
         return resp["json"]
+    if "filePath" in resp:
+        file_path = resp["filePath"]
+        try:
+            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+                content = f.read()
+        finally:
+            try:
+                os.unlink(file_path)
+            except OSError:
+                pass
+        if resp.get("parseJson"):
+            try:
+                return json.loads(content)
+            except Exception:
+                return content
+        return content
     return resp.get("text", "")
 
 def _reader_loop():

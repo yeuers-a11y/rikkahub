@@ -4,9 +4,21 @@ import android.content.Context
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.File
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 
 interface KeyRoulette {
-    fun next(keys: String, providerId: String = ""): String
+    /**
+     * 选择一个 API Key。
+     *
+     * 当传入非空 [stickyKey]（如会话 ID）且配置了多个 Key 时，同一会话始终粘性绑定到同一个健康 Key，
+     * 避免多 Key 轮询把各厂商按账号/组织隔离的 Prompt Cache 打碎；仅在 [markFailed] 标记该 Key 失败后
+     * 才在冷却期内故障转移到下一个 Key。未传 [stickyKey] 时保持原有轮询逻辑。
+     */
+    fun next(keys: String, providerId: String = "", stickyKey: String? = null): String
+
+    /** 标记某个 Key 在本进程内短暂故障（如 401/403/429/5xx），冷却期内粘性选择会自动切到下一个 Key */
+    fun markFailed(providerId: String, key: String) {}
 
     companion object {
         fun default(): KeyRoulette = DefaultKeyRoulette()
@@ -20,6 +32,7 @@ interface KeyRoulette {
 }
 
 private val SPLIT_KEY_REGEX = "[\\s,]+".toRegex() // 空格换行和逗号
+private const val FAILED_KEY_COOLDOWN_MS = 5 * 60 * 1000L
 
 private fun splitKey(key: String): List<String> {
     return key
@@ -29,14 +42,68 @@ private fun splitKey(key: String): List<String> {
         .distinct()
 }
 
-private class DefaultKeyRoulette : KeyRoulette {
-    override fun next(keys: String, providerId: String): String {
-        val keyList = splitKey(keys)
-        return if (keyList.isNotEmpty()) {
-            keyList.random()
-        } else {
-            keys
+internal fun selectStickyKey(
+    keyList: List<String>,
+    providerId: String,
+    stickyKey: String,
+    isCoolingDown: (String) -> Boolean,
+): String {
+    if (keyList.size == 1) return keyList.first()
+    val startIndex = stableKeyIndex("$providerId|$stickyKey", keyList.size)
+    for (offset in keyList.indices) {
+        val candidate = keyList[(startIndex + offset) % keyList.size]
+        if (!isCoolingDown(candidate)) return candidate
+    }
+    return keyList[startIndex]
+}
+
+private fun stableKeyIndex(seed: String, size: Int): Int {
+    val digest = MessageDigest.getInstance("SHA-256").digest(seed.toByteArray(Charsets.UTF_8))
+    val value = ((digest[0].toInt() and 0x7F) shl 24) or
+        ((digest[1].toInt() and 0xFF) shl 16) or
+        ((digest[2].toInt() and 0xFF) shl 8) or
+        (digest[3].toInt() and 0xFF)
+    return value % size
+}
+
+internal fun shouldMarkKeyFailed(httpStatus: Int): Boolean =
+    httpStatus == 401 || httpStatus == 403 || httpStatus == 429 || httpStatus >= 500
+
+private class StickyFailureTracker(
+    private val cooldownMs: Long = FAILED_KEY_COOLDOWN_MS,
+    private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+    private val failedAt = ConcurrentHashMap<Pair<String, String>, Long>()
+
+    fun markFailed(providerId: String, key: String) {
+        if (key.isBlank()) return
+        failedAt[providerId to key] = clockMs()
+    }
+
+    fun isCoolingDown(providerId: String, key: String): Boolean {
+        val ts = failedAt[providerId to key] ?: return false
+        if (clockMs() - ts >= cooldownMs) {
+            failedAt.remove(providerId to key, ts)
+            return false
         }
+        return true
+    }
+}
+
+private class DefaultKeyRoulette : KeyRoulette {
+    private val failures = StickyFailureTracker()
+
+    override fun next(keys: String, providerId: String, stickyKey: String?): String {
+        val keyList = splitKey(keys)
+        if (keyList.isEmpty()) return keys
+        if (!stickyKey.isNullOrBlank()) {
+            return selectStickyKey(keyList, providerId, stickyKey) { failures.isCoolingDown(providerId, it) }
+        }
+        return keyList.random()
+    }
+
+    override fun markFailed(providerId: String, key: String) {
+        failures.markFailed(providerId, key)
     }
 }
 
@@ -52,10 +119,14 @@ private typealias LruCache = Map<String, Map<String, Long>>
 private class LruKeyRoulette(
     private val context: Context,
 ) : KeyRoulette {
+    private val failures = StickyFailureTracker()
 
-    override fun next(keys: String, providerId: String): String {
+    override fun next(keys: String, providerId: String, stickyKey: String?): String {
         val keyList = splitKey(keys)
         if (keyList.isEmpty()) return keys
+        if (!stickyKey.isNullOrBlank()) {
+            return selectStickyKey(keyList, providerId, stickyKey) { failures.isCoolingDown(providerId, it) }
+        }
 
         synchronized(LruFileLock) {
             val now = System.currentTimeMillis()
@@ -81,6 +152,10 @@ private class LruKeyRoulette(
             saveCache(allCache)
             return selected
         }
+    }
+
+    override fun markFailed(providerId: String, key: String) {
+        failures.markFailed(providerId, key)
     }
 
     private fun loadCache(): LruCache {

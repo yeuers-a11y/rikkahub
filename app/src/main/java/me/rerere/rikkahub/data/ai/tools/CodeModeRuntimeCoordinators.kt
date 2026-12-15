@@ -39,6 +39,7 @@ internal data class CodeModeLiveState(
     val conversationId: Uuid,
     val currentTool: String? = null,
     val currentToolStartedAtMs: Long? = null,
+    val activeToolCount: Int = 0,
     val progressMessage: String? = null,
     val progressCurrent: Int? = null,
     val progressTotal: Int? = null,

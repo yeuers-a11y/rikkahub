@@ -121,6 +121,26 @@ data class DiffMetadata(
 ) : PartMetadata
 
 /**
+ * 代码模式单次内部工具调用的轨迹，随 [CodeModeMetadata] 供 UI 展示，不进入发给模型的文本上下文
+ */
+@Serializable
+data class CodeModeToolTraceItem(
+    val name: String,
+    val durationMs: Long = 0L,
+    val ok: Boolean = true,
+    val error: String? = null,
+)
+
+/**
+ * 代码模式（code_execute）输出部件的元数据，携带完整内部工具调用轨迹供 UI 展示，不会发送给 API
+ */
+@Serializable
+data class CodeModeMetadata(
+    @SerialName("code_mode_tool_calls")
+    val toolCalls: List<CodeModeToolTraceItem>? = null,
+) : PartMetadata
+
+/**
  * 将 metadata 解析为类型化的 [PartMetadata], 解析失败或 metadata 为 null 时返回 null
  *
  * 由于 json 配置了 ignoreUnknownKeys, 不同 provider 的 metadata 互不干扰

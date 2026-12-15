@@ -279,6 +279,7 @@ class CodeModeSessionManager(
         onLiveState: ((CodeModeLiveState) -> Unit)? = null,
         onEmit: (suspend (kind: String, resolvedPath: String, caption: String?) -> CodeModeEmitOutcome)? = null,
         requestApproval: (suspend (toolName: String, args: JsonObject) -> CodeModeApprovalDecision)? = null,
+        writeLargePayload: (suspend (rawText: String) -> String?)? = null,
         startProcess: suspend (command: String, cwd: String) -> WorkspaceProcess,
     ): CodeModeExecutionResult {
         if (!stateful) {
@@ -295,6 +296,7 @@ class CodeModeSessionManager(
                 onLiveState = onLiveState,
                 onEmit = onEmit,
                 requestApproval = requestApproval,
+                writeLargePayload = writeLargePayload,
                 startProcess = startProcess,
             )
         }
@@ -394,6 +396,7 @@ class CodeModeSessionManager(
                     onLiveState = onLiveState,
                     onEmit = onEmit,
                     requestApproval = requestApproval,
+                    writeLargePayload = writeLargePayload,
                     reader = activeWorker.reader,
                     sendLine = { activeWorker.sendLine(it) },
                     onAbort = { activeWorker.forceClose() },

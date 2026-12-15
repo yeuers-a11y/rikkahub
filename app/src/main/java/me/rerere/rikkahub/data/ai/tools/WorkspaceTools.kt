@@ -105,13 +105,13 @@ private fun createReadFileTool(
     concurrencySafe = { true },
     description = """
         Read a file using the assistant's bound workspace Rootfs. Paths must be absolute inside Rootfs.
-        Use ${layout.workspaceDir} for the workspace files area.
+        Use the workspace directory shown in <workspace> for the workspace files area.
         Supports UTF-8 text files and image files (png, jpg, jpeg, gif, webp, bmp, svg, heic, heif, avif, ico).
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                putPathProperty(layout, required = true)
+                putPathProperty(required = true)
             },
             required = listOf("path"),
         )
@@ -146,12 +146,12 @@ private fun createWriteFileTool(
     name = "workspace_write_file",
     description = """
         Write a UTF-8 text file using the assistant's bound workspace Rootfs. Paths must be absolute inside Rootfs.
-        Use ${layout.workspaceDir} for the workspace files area.
+        Use the workspace directory shown in <workspace> for the workspace files area.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                putPathProperty(layout, required = true)
+                putPathProperty(required = true)
                 put("text", buildJsonObject {
                     put("type", "string")
                     put("description", "UTF-8 text content to write")
@@ -184,14 +184,14 @@ private fun createEditFileTool(
     name = "workspace_edit_file",
     description = """
         Edit a UTF-8 text file using the assistant's bound workspace Rootfs. Paths must be absolute inside Rootfs.
-        Use ${layout.workspaceDir} for the workspace files area.
+        Use the workspace directory shown in <workspace> for the workspace files area.
         Provide old_text and new_text. By default old_text must occur exactly once; set replace_all=true to replace every occurrence.
         If no exact match is found, whitespace-tolerant line matching is attempted automatically.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                putPathProperty(layout, required = true)
+                putPathProperty(required = true)
                 put("old_text", buildJsonObject {
                     put("type", "string")
                     put("description", "Exact text to replace")
@@ -255,20 +255,12 @@ private fun createShellTool(
     name = "workspace_shell",
     description = buildString {
         append(
-            "Run a shell command in the assistant's bound workspace Rootfs. The workspace files area is mounted at ${layout.workspaceDir}. "
+            "Run a shell command in the assistant's bound workspace Rootfs. The workspace files area is at the workspace directory shown in <workspace>. "
         )
-        append("Use cwd for a path relative to the workspace files root. ")
-        if (!defaultCwd.isNullOrBlank()) {
-            append("Defaults to '$defaultCwd'. ")
-        }
+        append("Use cwd for a path relative to the workspace files root (defaults to the conversation's current working directory). ")
         if (background != null) {
             append(
-                "Set run_in_background for long-running commands such as dev servers, watchers or long builds; " +
-                    if (background.remote) {
-                        "processes left running with `&` are not tracked and can keep this call waiting until it times out. "
-                    } else {
-                        "processes left running with `&` are killed when the command returns. "
-                    }
+                "Set run_in_background for long-running commands such as dev servers, watchers or long builds instead of appending `&`. "
             )
         }
         append("Requires Rootfs to be installed and ready.")
@@ -292,11 +284,7 @@ private fun createShellTool(
                     put("type", "string")
                     put(
                         "description",
-                        if (!defaultCwd.isNullOrBlank()) {
-                            "Working directory relative to the workspace files root. Defaults to '$defaultCwd'."
-                        } else {
-                            "Working directory relative to the workspace files root. Defaults to root."
-                        }
+                        "Working directory relative to the workspace files root. Defaults to the conversation's current working directory."
                     )
                 })
                 put("timeout", buildJsonObject {
@@ -479,12 +467,12 @@ private fun createSendFileTool(
         Deliver a file from the workspace directly to the user in chat so they can open, preview, save, or share it.
         Always call this tool whenever you create, generate, or export a file for the user (such as documents, spreadsheets, PDFs, images, archives, or scripts);
         the user cannot access workspace paths directly.
-        Paths should be absolute inside the workspace (use ${layout.workspaceDir} for the workspace files area).
+        Paths should be absolute inside the workspace (use the workspace directory shown in <workspace> for the workspace files area).
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
-                putPathProperty(layout, required = true)
+                putPathProperty(required = true)
                 put("filename", buildJsonObject {
                     put("type", "string")
                     put(
@@ -584,15 +572,15 @@ internal fun kotlinx.serialization.json.JsonElement.pathOutsideWritableRoots(
         !layout.isWritable(jsonObject.absolutePath(name))
     }.getOrDefault(true)
 
-private fun JsonObjectBuilder.putPathProperty(layout: WorkspaceLayout, required: Boolean) {
+private fun JsonObjectBuilder.putPathProperty(required: Boolean) {
     put("path", buildJsonObject {
         put("type", "string")
         put(
             "description",
             if (required) {
-                "Absolute path inside Rootfs. Use ${layout.workspaceDir} for the workspace files area."
+                "Absolute path inside Rootfs. Use the workspace directory shown in <workspace> for the workspace files area."
             } else {
-                "Optional absolute path inside Rootfs. Use ${layout.workspaceDir} for the workspace files area."
+                "Optional absolute path inside Rootfs. Use the workspace directory shown in <workspace> for the workspace files area."
             }
         )
     })

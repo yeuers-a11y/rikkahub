@@ -18,7 +18,8 @@ fun createSkillTools(
     enabledSkills: Set<String>,
     allSkills: List<SkillMetadata>,
 ): List<Tool> {
-    val available = allSkills.filter { it.name in enabledSkills }
+    // 按名称升序输出，保证 <available_skills> 字节级稳定，不因文件系统目录顺序破坏 Prompt Cache
+    val available = allSkills.filter { it.name in enabledSkills }.sortedBy { it.name }
     if (available.isEmpty()) return emptyList()
 
     return listOf(

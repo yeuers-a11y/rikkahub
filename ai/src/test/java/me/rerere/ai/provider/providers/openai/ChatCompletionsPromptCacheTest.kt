@@ -55,4 +55,31 @@ class ChatCompletionsPromptCacheTest {
         assertTrue(isClaudeModelId("anthropic/claude-sonnet-4.5"))
         assertFalse(isClaudeModelId("openai/gpt-5"))
     }
+
+    @Test
+    fun `layered system blocks mark both static prefix and dynamic tail within 4 breakpoints`() {
+        val result = messages(
+            """
+            [
+              {"role":"system","content":[{"type":"text","text":"static"},{"type":"text","text":"dynamic"}]},
+              {"role":"user","content":"q1"},
+              {"role":"assistant","content":"a1"},
+              {"role":"user","content":"q2"}
+            ]
+            """
+        ).withAnthropicCacheBreakpoints()
+
+        val sysBlocks = result[0].jsonObject["content"]!!.jsonArray
+        assertEquals(2, sysBlocks.size)
+        assertTrue(sysBlocks[0].jsonObject.containsKey("cache_control"))
+        assertTrue(sysBlocks[1].jsonObject.containsKey("cache_control"))
+        assertTrue(result.hasBreakpoint(1))
+        assertTrue(result.hasBreakpoint(3))
+
+        val totalBreakpoints = result.sumOf { msg ->
+            val content = msg.jsonObject["content"] as? JsonArray ?: return@sumOf 0
+            content.count { it.jsonObject.containsKey("cache_control") }
+        }
+        assertEquals(4, totalBreakpoints)
+    }
 }

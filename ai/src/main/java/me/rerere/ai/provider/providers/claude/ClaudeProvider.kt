@@ -69,6 +69,7 @@ import me.rerere.ai.util.json
 import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
+import me.rerere.ai.util.shouldMarkKeyFailed
 import me.rerere.ai.util.stringSafe
 import me.rerere.common.http.await
 import me.rerere.common.http.awaitAndUse
@@ -297,11 +298,13 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
         params: TextGenerationParams,
     ): TextGenerationResult {
         val requestBody = buildMessageRequest(providerSetting, messages, params)
+        val providerId = providerSetting.id.toString()
+        val apiKey = keyRoulette.next(providerSetting.apiKey, providerId, stickyKey = params.sessionId)
         val request = Request.Builder()
             .url("${providerSetting.baseUrl}/messages")
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
             .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
-            .addHeader("x-api-key", keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString()))
+            .addHeader("x-api-key", apiKey)
             .addHeader("anthropic-version", ANTHROPIC_VERSION)
             .configureReferHeaders(providerSetting.baseUrl)
             .configureSessionHeaders(providerSetting.baseUrl, params.sessionId)
@@ -311,6 +314,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
 
         return client.newCall(request).awaitAndUse { response ->
             if (!response.isSuccessful) {
+                if (shouldMarkKeyFailed(response.code)) keyRoulette.markFailed(providerId, apiKey)
                 throw buildHttpFailureException(response, response.body.stringSafe())
             }
 
@@ -348,11 +352,13 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
         params: TextGenerationParams,
     ): Flow<StreamChunk> = callbackFlow {
         val requestBody = buildMessageRequest(providerSetting, messages, params, stream = true)
+        val providerId = providerSetting.id.toString()
+        val apiKey = keyRoulette.next(providerSetting.apiKey, providerId, stickyKey = params.sessionId)
         val request = Request.Builder()
             .url("${providerSetting.baseUrl}/messages")
             .headers(providerSetting.mergeCustomHeaders(params.customHeaders))
             .post(json.encodeToString(requestBody).toRequestBody("application/json".toMediaType()))
-            .addHeader("x-api-key", keyRoulette.next(providerSetting.apiKey, providerSetting.id.toString()))
+            .addHeader("x-api-key", apiKey)
             .addHeader("anthropic-version", ANTHROPIC_VERSION)
             .addHeader("Content-Type", "application/json")
             .configureReferHeaders(providerSetting.baseUrl)
@@ -396,6 +402,9 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
                 t?.printStackTrace()
                 Log.e(TAG, "onFailure: ${t?.javaClass?.name} ${t?.message} / $response")
+                if (response != null && shouldMarkKeyFailed(response.code)) {
+                    keyRoulette.markFailed(providerId, apiKey)
+                }
 
                 val exception = try {
                     val bodyRaw = response?.body?.stringSafe()
@@ -456,15 +465,21 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
             put("stream", stream)
 
             // system prompt
+            // 当 system 分成静态段 + 动态段（>= 2 块）时，在静态段末尾和完整 system 末尾各打一个断点
+            // （静态段同时覆盖前面的 tools，保证跨会话和记忆更新时命中前缀缓存），并省去单独的 tools 断点，
+            // 使总断点数始终不超过 Anthropic 4 个的上限（system[0] + system[last] + 历史 user + 顶层自动缓存）。
             val systemMessage = messages.firstOrNull { it.role == MessageRole.SYSTEM }
             val systemTextParts = systemMessage?.parts?.filterIsInstance<UIMessagePart.Text>().orEmpty()
+            val hasLayeredSystem = systemTextParts.size >= 2
             if (systemTextParts.isNotEmpty()) {
                 put("system", buildJsonArray {
                     systemTextParts.forEachIndexed { index, part ->
                         add(buildJsonObject {
                             put("type", "text")
                             put("text", part.text)
-                            if (providerSetting.promptCaching && index == systemTextParts.lastIndex) {
+                            val markBreakpoint = providerSetting.promptCaching &&
+                                (index == systemTextParts.lastIndex || (hasLayeredSystem && index == 0))
+                            if (markBreakpoint) {
                                 put("cache_control", cacheControlEphemeral(providerSetting.promptCacheTtl))
                             }
                         })
@@ -528,7 +543,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
             if (toolDefinitions.isNotEmpty()) {
                 putJsonArray("tools") {
                     toolDefinitions.forEachIndexed { index, definition ->
-                        if (providerSetting.promptCaching && index == toolDefinitions.lastIndex) {
+                        if (providerSetting.promptCaching && !hasLayeredSystem && index == toolDefinitions.lastIndex) {
                             add(JsonObject(
                                 definition + mapOf(
                                     "cache_control" to cacheControlEphemeral(providerSetting.promptCacheTtl)

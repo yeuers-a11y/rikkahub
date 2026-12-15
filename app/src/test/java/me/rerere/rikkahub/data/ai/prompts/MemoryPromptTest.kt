@@ -22,7 +22,9 @@ class MemoryPromptTest {
         updatedAt = 0,
     )
 
-    private fun String.block(tag: String) = substringAfter("<$tag").substringAfter(">").substringBefore("</$tag>").trim()
+    private fun String.block(tag: String) = substringAfter(
+        "<$tag"
+    ).substringAfter(">").substringBefore("</$tag>").trim()
 
     @Test
     fun `profile is injected in full with its version and other files only appear in the listing`() {
@@ -32,7 +34,9 @@ class MemoryPromptTest {
         assertEquals("- [stated] Name is Lin", prompt.block("profile"))
 
         val listing = prompt.block("memory_listing")
-        assertTrue(listing.startsWith("/topics/food.md | What the user eats and avoids | aliases: diet, 饮食 | updated: "))
+        assertTrue(
+            listing.startsWith("/topics/food.md | What the user eats and avoids | aliases: diet, 饮食 | updated: ")
+        )
         assertFalse(listing.contains(MemoryFile.PROFILE_PATH))
         assertFalse(prompt.contains("Allergic to peanuts"))
     }
@@ -80,5 +84,22 @@ class MemoryPromptTest {
     fun `whole-store tidying is only asked for in a full review`() {
         assertFalse(buildMemoryConsolidationPrompt(fullReview = false).contains("## Full review"))
         assertTrue(buildMemoryConsolidationPrompt(fullReview = true).contains("## Full review"))
+    }
+
+    @Test
+    fun `static rules are separated from and placed before dynamic memory state`() {
+        val staticPart = buildMemoryStaticPrompt()
+        val dynamicPart = buildMemoryStatePrompt(listOf(profile, food))
+        assertFalse(staticPart.contains("</current_memory>"))
+        assertFalse(staticPart.contains("<profile version="))
+        assertFalse(staticPart.contains("Name is Lin"))
+        assertTrue(dynamicPart.startsWith("<current_memory>"))
+        assertTrue(dynamicPart.contains("<profile version=\"${profile.version}\">"))
+
+        val combined = buildMemoryPrompt(listOf(profile, food))
+        val rulesIdx = combined.indexOf("<memory_system>")
+        val formatIdx = combined.indexOf("<memory_format>")
+        val stateIdx = combined.lastIndexOf("<current_memory>\n")
+        assertTrue(rulesIdx in 0 until formatIdx && formatIdx < stateIdx)
     }
 }

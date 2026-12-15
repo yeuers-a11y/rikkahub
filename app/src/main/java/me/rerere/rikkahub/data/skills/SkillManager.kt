@@ -103,9 +103,9 @@ class SkillManager(
         dir.deleteRecursively()
     }
 
-    // 跳过隐藏目录，如原子写入残留的 .<name>.staging.N.tmp
+    // 跳过隐藏目录，如原子写入残留的 .<name>.staging.N.tmp；按目录名升序保证列表顺序确定
     private fun skillDirsIn(root: File): List<File> =
-        root.listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") }.orEmpty()
+        root.listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") }?.sortedBy { it.name }.orEmpty()
 
     fun saveSkill(name: String, content: String): SkillMetadata? {
         // 通过原子写入(staging + rename)落盘，避免直接 mkdirs 失败时

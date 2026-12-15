@@ -59,6 +59,8 @@ internal fun createCodeModeTool(
     sessionManager: CodeModeSessionManager? = null,
     filesManager: FilesManager? = null,
     approvalCoordinator: CodeModeApprovalCoordinator? = CodeModeApprovalCoordinator.global,
+    writeLargePayload: (suspend (rawText: String) -> String?)? = null,
+    compactOutputField: (suspend (fieldName: String, rawText: String) -> String)? = null,
 ): Tool {
     val builtinCallableNames = callableTools.keys
         .filterNot { it.startsWith("mcp__") }
@@ -70,23 +72,27 @@ internal fun createCodeModeTool(
         CodeModeLanguage.PYTHON
     }
 
-    val prompt = buildCodeModeSystemPrompt(
-        workspaceDir = layout.workspaceDir,
+    val staticPrompt = buildCodeModeStaticSystemPrompt(
         builtinCallableNames = builtinCallableNames,
         hasMcpTools = hasMcpTools,
-        runtimeCapabilities = runtimeCapabilities,
         statefulEnabled = sessionManager != null,
         liveApprovalEnabled = approvalCoordinator != null,
         emitEnabled = filesManager != null,
     )
+    val environmentPrompt = buildCodeModeEnvironmentPrompt(
+        workspaceDir = layout.workspaceDir,
+        runtimeCapabilities = runtimeCapabilities,
+    )
 
     return Tool(
         name = CODE_EXECUTE_TOOL_NAME,
+        // 工具定义不嵌入 workspaceDir / defaultLanguage / defaultCwd，保证跨工作区和切换目录时顶层 tools 缓存不失效
         description = """
             Execute Python 3 or Node.js code in the workspace (persistent stateful REPL by default) with programmatic access to enabled MCP and built-in tools, in-code tool introspection, live progress, native image/file delivery, and staged batch approvals.
-            Ideal for multi-step tool orchestration, loops, parallel batch calls, exploratory data analysis, filtering/aggregating large responses without polluting chat context, and combining tool outputs with workspace files (${layout.workspaceDir}).
+            Ideal for multi-step tool orchestration, loops, batch/parallel calls, exploratory data analysis, filtering/aggregating large responses without polluting chat context, and combining tool outputs with workspace files.
         """.trimIndent().replace("\n", " "),
-        systemPrompt = { _, _ -> prompt },
+        systemPrompt = { _, _ -> staticPrompt },
+        dynamicSystemPrompt = { _, _ -> environmentPrompt },
         parameters = {
             InputSchema.Obj(
                 properties = buildJsonObject {
@@ -102,7 +108,7 @@ internal fun createCodeModeTool(
                         })
                         put(
                             "description",
-                            "Script runtime language: 'python' (uses python3) or 'javascript' (uses node). Defaults to '${defaultLanguage.id}'."
+                            "Script runtime language: 'python' (uses python3) or 'javascript' (uses node). Omit to use the workspace default runtime."
                         )
                     })
                     put("description", buildJsonObject {
@@ -116,11 +122,7 @@ internal fun createCodeModeTool(
                         put("type", "string")
                         put(
                             "description",
-                            if (!defaultCwd.isNullOrBlank()) {
-                                "Working directory relative to the workspace files root. Defaults to '$defaultCwd'."
-                            } else {
-                                "Working directory relative to the workspace files root. Defaults to root."
-                            }
+                            "Working directory relative to the workspace files root. Defaults to the conversation's current working directory."
                         )
                     })
                     put("timeout", buildJsonObject {
@@ -242,6 +244,7 @@ internal fun createCodeModeTool(
                         onLiveState = { live -> CodeModeLiveStateRegistry.update(live) },
                         onEmit = emitHandler,
                         requestApproval = approvalHandler,
+                        writeLargePayload = writeLargePayload,
                         startProcess = { command, processCwd ->
                             workspaceRepository.startProcess(workspaceId, command, processCwd)
                         },
@@ -259,6 +262,7 @@ internal fun createCodeModeTool(
                         onLiveState = { live -> CodeModeLiveStateRegistry.update(live) },
                         onEmit = emitHandler,
                         requestApproval = approvalHandler,
+                        writeLargePayload = writeLargePayload,
                         startProcess = { command, processCwd ->
                             workspaceRepository.startProcess(workspaceId, command, processCwd)
                         },
@@ -267,7 +271,12 @@ internal fun createCodeModeTool(
                 if (result.ok && "pip_install" in code) {
                     workspaceRepository.invalidateRuntimeCapabilities(workspaceId)
                 }
-                result.toMessageParts()
+                val finalResult = if (compactOutputField != null) {
+                    result.compactOversizedFields(compactTextField = compactOutputField)
+                } else {
+                    result
+                }
+                finalResult.toMessageParts()
             } finally {
                 CodeModeLiveStateRegistry.clear(conversationId)
             }
@@ -275,45 +284,20 @@ internal fun createCodeModeTool(
     )
 }
 
-internal fun buildCodeModeSystemPrompt(
-    workspaceDir: String,
+/**
+ * 代码模式的跨会话静态提示词（不含 workspaceDir、运行时版本或已装包），放在系统提示词静态区。
+ */
+internal fun buildCodeModeStaticSystemPrompt(
     builtinCallableNames: List<String>,
     hasMcpTools: Boolean,
-    runtimeCapabilities: WorkspaceRuntimeCapabilities? = null,
     statefulEnabled: Boolean = true,
     liveApprovalEnabled: Boolean = true,
     emitEnabled: Boolean = true,
 ): String = buildString {
-    val defaultLangText = if (runtimeCapabilities?.hasPython3 == false && runtimeCapabilities.hasNode) {
-        "Node.js (default in this workspace)"
-    } else {
-        "Python 3 (default) or Node.js"
-    }
     appendLine("**Code Mode (`$CODE_EXECUTE_TOOL_NAME`)**")
     appendLine(
-        "You can run $defaultLangText scripts inside the workspace (`$workspaceDir`) to orchestrate tools in code instead of making many sequential tool calls."
+        "You can run Python 3 or Node.js scripts inside the workspace to orchestrate tools in code instead of making many sequential tool calls."
     )
-    if (runtimeCapabilities != null) {
-        val runtimeLine = buildList {
-            if (runtimeCapabilities.hasPython3) {
-                val pyLabel = runtimeCapabilities.pythonVersion?.let { "Python $it" } ?: "Python 3"
-                val pkgs = runtimeCapabilities.installedPyPackages.sorted()
-                if (pkgs.isNotEmpty()) {
-                    add("$pyLabel (pre-installed: ${pkgs.joinToString(", ")})")
-                } else {
-                    add(pyLabel)
-                }
-            } else {
-                add("Python 3: unavailable")
-            }
-            if (runtimeCapabilities.hasNode) {
-                add(runtimeCapabilities.nodeVersion?.let { "Node $it" } ?: "Node.js")
-            } else {
-                add("Node.js: unavailable")
-            }
-        }.joinToString("; ")
-        appendLine("Detected workspace runtimes: $runtimeLine.")
-    }
     appendLine(
         "Use `$CODE_EXECUTE_TOOL_NAME` when a task needs loops, branching, batch/parallel calls, filtering large outputs, data analysis/charting, or reading/writing workspace files alongside tool calls."
     )
@@ -380,4 +364,64 @@ internal fun buildCodeModeSystemPrompt(
             "- Non-interactive built-in tools pre-bound directly as top-level functions: ${builtinCallableNames.joinToString(", ")}."
         )
     }
+}.trimEnd()
+
+/**
+ * 代码模式的工作区环境片段（工作区目录、默认运行时和探测到的 Python/Node 版本与已装包），
+ * 放在系统提示词动态区，环境变化或换工作区时不影响静态前缀缓存。
+ */
+internal fun buildCodeModeEnvironmentPrompt(
+    workspaceDir: String,
+    runtimeCapabilities: WorkspaceRuntimeCapabilities? = null,
+): String = buildString {
+    val defaultLangText = if (runtimeCapabilities?.hasPython3 == false && runtimeCapabilities.hasNode) {
+        "Node.js"
+    } else {
+        "Python 3"
+    }
+    appendLine("**Code Mode Environment**")
+    appendLine("Workspace directory: `$workspaceDir`; default runtime when `language` is omitted: $defaultLangText.")
+    if (runtimeCapabilities != null) {
+        val runtimeLine = buildList {
+            if (runtimeCapabilities.hasPython3) {
+                val pyLabel = runtimeCapabilities.pythonVersion?.let { "Python $it" } ?: "Python 3"
+                val pkgs = runtimeCapabilities.installedPyPackages.sorted()
+                if (pkgs.isNotEmpty()) {
+                    add("$pyLabel (pre-installed: ${pkgs.joinToString(", ")})")
+                } else {
+                    add(pyLabel)
+                }
+            } else {
+                add("Python 3: unavailable")
+            }
+            if (runtimeCapabilities.hasNode) {
+                add(runtimeCapabilities.nodeVersion?.let { "Node $it" } ?: "Node.js")
+            } else {
+                add("Node.js: unavailable")
+            }
+        }.joinToString("; ")
+        append("Detected workspace runtimes: $runtimeLine.")
+    }
+}.trimEnd()
+
+internal fun buildCodeModeSystemPrompt(
+    workspaceDir: String,
+    builtinCallableNames: List<String>,
+    hasMcpTools: Boolean,
+    runtimeCapabilities: WorkspaceRuntimeCapabilities? = null,
+    statefulEnabled: Boolean = true,
+    liveApprovalEnabled: Boolean = true,
+    emitEnabled: Boolean = true,
+): String = buildString {
+    appendLine(
+        buildCodeModeStaticSystemPrompt(
+            builtinCallableNames = builtinCallableNames,
+            hasMcpTools = hasMcpTools,
+            statefulEnabled = statefulEnabled,
+            liveApprovalEnabled = liveApprovalEnabled,
+            emitEnabled = emitEnabled,
+        )
+    )
+    appendLine()
+    appendLine(buildCodeModeEnvironmentPrompt(workspaceDir = workspaceDir, runtimeCapabilities = runtimeCapabilities))
 }

@@ -14,6 +14,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
@@ -68,9 +70,10 @@ import kotlin.uuid.Uuid
 internal object CodeModeBridge {
     internal const val RPC_FRAME_PREFIX = "__RIKKAHUB_RPC__:"
     internal const val MAX_TOOL_CALLS_PER_RUN = 50
+    internal const val MAX_CONCURRENT_RPC_CALLS = 16
     internal const val MAX_STDOUT_CHARS = 64 * 1024
     internal const val MAX_STDERR_CHARS = 16 * 1024
-    private const val MAX_SINGLE_TOOL_TEXT_CHARS = 512 * 1024
+    internal const val MAX_SINGLE_TOOL_TEXT_CHARS = 512 * 1024
     private const val MAX_RPC_ERROR_MESSAGE_CHARS = 16 * 1024
     private const val MAX_RPC_ERROR_DATA_CHARS = 64 * 1024
     private const val DEFAULT_SINGLE_CALL_TIMEOUT_MS = 30_000L
@@ -96,6 +99,7 @@ internal object CodeModeBridge {
         onLiveState: ((CodeModeLiveState) -> Unit)? = null,
         onEmit: (suspend (kind: String, resolvedPath: String, caption: String?) -> CodeModeEmitOutcome)? = null,
         requestApproval: (suspend (toolName: String, args: JsonObject) -> CodeModeApprovalDecision)? = null,
+        writeLargePayload: (suspend (rawText: String) -> String?)? = null,
         startProcess: suspend (command: String, cwd: String) -> WorkspaceProcess,
     ): CodeModeExecutionResult {
         val launchCommand = buildLaunchCommand(language, workspaceDir = workspaceDir)
@@ -185,6 +189,7 @@ internal object CodeModeBridge {
                 onLiveState = onLiveState,
                 onEmit = onEmit,
                 requestApproval = requestApproval,
+                writeLargePayload = writeLargePayload,
                 reader = reader,
                 sendLine = ::sendLine,
                 onAbort = ::forceClose,
@@ -225,6 +230,7 @@ internal object CodeModeBridge {
         onLiveState: ((CodeModeLiveState) -> Unit)?,
         onEmit: (suspend (kind: String, resolvedPath: String, caption: String?) -> CodeModeEmitOutcome)?,
         requestApproval: (suspend (toolName: String, args: JsonObject) -> CodeModeApprovalDecision)?,
+        writeLargePayload: (suspend (rawText: String) -> String?)? = null,
         reader: BufferedReader,
         sendLine: (JsonObject) -> Unit,
         onAbort: () -> Unit,
@@ -239,11 +245,12 @@ internal object CodeModeBridge {
         val stagedActions = Collections.synchronizedList(mutableListOf<StagedToolAction>())
         val emittedFiles = Collections.synchronizedList(mutableListOf<EmittedWorkspaceArtifact>())
         val scriptApprovedTools = ConcurrentHashMap.newKeySet<String>()
+        val rpcCallSemaphore = Semaphore(MAX_CONCURRENT_RPC_CALLS)
         val rawStdoutFallback = StringBuilder()
 
         // 实时状态推送（150ms 节流合并，重要事件立即推送）
         val liveLock = Any()
-        var currentTool: String? = null
+        val activeTools = mutableListOf<Pair<Int, String>>()
         var currentToolStartedAtMs: Long? = null
         var progressMessage: String? = null
         var progressCurrent: Int? = null
@@ -260,8 +267,9 @@ internal object CodeModeBridge {
             val snapshot = synchronized(liveLock) {
                 CodeModeLiveState(
                     conversationId = liveConvId,
-                    currentTool = currentTool,
+                    currentTool = activeTools.lastOrNull()?.second,
                     currentToolStartedAtMs = currentToolStartedAtMs,
+                    activeToolCount = activeTools.size,
                     progressMessage = progressMessage,
                     progressCurrent = progressCurrent,
                     progressTotal = progressTotal,
@@ -402,49 +410,57 @@ internal object CodeModeBridge {
                                         .coerceIn(0, MAX_READ_ONLY_RETRIES)
 
                                     rpcDispatchScope.launch {
-                                        synchronized(liveLock) {
-                                            currentTool = toolName
-                                            currentToolStartedAtMs = System.currentTimeMillis()
-                                        }
-                                        emitLiveState(force = false)
+                                        val response = rpcCallSemaphore.withPermit {
+                                            val enteredParallel = synchronized(liveLock) {
+                                                activeTools.add(reqId to toolName)
+                                                if (activeTools.size == 1) {
+                                                    currentToolStartedAtMs = System.currentTimeMillis()
+                                                }
+                                                activeTools.size == 2
+                                            }
+                                            emitLiveState(force = enteredParallel)
 
-                                        val response = handleToolCall(
-                                            reqId = reqId,
-                                            toolName = toolName,
-                                            args = rawArgs,
-                                            requestedTimeoutMs = reqTimeoutMs,
-                                            requestedRetries = reqRetries,
-                                            deadline = deadline,
-                                            allowedTools = allowedTools,
-                                            catalogState = catalogState,
-                                            toolCallCount = toolCallCount,
-                                            maxToolCalls = maxToolCalls,
-                                            traces = traces,
-                                            extraParts = extraParts,
-                                            scriptApprovedTools = scriptApprovedTools,
-                                            requestApproval = if (requestApproval != null) {
-                                                { targetName, targetArgs ->
-                                                    synchronized(liveLock) { awaitingApprovalTool = targetName }
-                                                    emitLiveState(force = true)
-                                                    try {
-                                                        requestApproval(targetName, targetArgs)
-                                                    } finally {
-                                                        synchronized(liveLock) { awaitingApprovalTool = null }
-                                                        emitLiveState(force = true)
+                                            try {
+                                                handleToolCall(
+                                                    reqId = reqId,
+                                                    toolName = toolName,
+                                                    args = rawArgs,
+                                                    requestedTimeoutMs = reqTimeoutMs,
+                                                    requestedRetries = reqRetries,
+                                                    deadline = deadline,
+                                                    allowedTools = allowedTools,
+                                                    catalogState = catalogState,
+                                                    toolCallCount = toolCallCount,
+                                                    maxToolCalls = maxToolCalls,
+                                                    traces = traces,
+                                                    extraParts = extraParts,
+                                                    scriptApprovedTools = scriptApprovedTools,
+                                                    writeLargePayload = writeLargePayload,
+                                                    requestApproval = if (requestApproval != null) {
+                                                        { targetName, targetArgs ->
+                                                            synchronized(liveLock) { awaitingApprovalTool = targetName }
+                                                            emitLiveState(force = true)
+                                                            try {
+                                                                requestApproval(targetName, targetArgs)
+                                                            } finally {
+                                                                synchronized(liveLock) { awaitingApprovalTool = null }
+                                                                emitLiveState(force = true)
+                                                            }
+                                                        }
+                                                    } else {
+                                                        null
+                                                    },
+                                                )
+                                            } finally {
+                                                synchronized(liveLock) {
+                                                    activeTools.removeAll { it.first == reqId }
+                                                    if (activeTools.isEmpty()) {
+                                                        currentToolStartedAtMs = null
                                                     }
                                                 }
-                                            } else {
-                                                null
-                                            },
-                                        )
-
-                                        synchronized(liveLock) {
-                                            if (currentTool == toolName) {
-                                                currentTool = null
-                                                currentToolStartedAtMs = null
+                                                emitLiveState(force = false)
                                             }
                                         }
-                                        emitLiveState(force = false)
 
                                         withContext(Dispatchers.IO) { sendLine(response) }
                                     }
@@ -751,6 +767,7 @@ internal object CodeModeBridge {
         traces: MutableList<CodeModeToolTrace>,
         extraParts: MutableList<UIMessagePart>,
         scriptApprovedTools: MutableSet<String>,
+        writeLargePayload: (suspend (rawText: String) -> String?)? = null,
         requestApproval: (suspend (toolName: String, args: JsonObject) -> CodeModeApprovalDecision)?,
     ): JsonObject {
         val count = toolCallCount.incrementAndGet()
@@ -883,7 +900,14 @@ internal object CodeModeBridge {
                     extraParts.addAll(nonTextParts)
                 }
                 val parsedJson = rawParsedJson?.let { enrichArtifactJson(it, codeModeEnabled = true) }
-                val truncatedText = if (rawText.length > MAX_SINGLE_TOOL_TEXT_CHARS) {
+                // 超大工具返回（>512KB）不直接硬截断成半截非法 JSON，优先通过工作区临时文件透传给脚本无损读取
+                val spilledPath = if (parsedJson == null && rawText.length > MAX_SINGLE_TOOL_TEXT_CHARS &&
+                    writeLargePayload != null) {
+                    runCatching { writeLargePayload(rawText) }.getOrNull()?.takeIf { it.isNotBlank() }
+                } else {
+                    null
+                }
+                val truncatedText = if (spilledPath == null && rawText.length > MAX_SINGLE_TOOL_TEXT_CHARS) {
                     rawText.take(MAX_SINGLE_TOOL_TEXT_CHARS) + "\n[Truncated at $MAX_SINGLE_TOOL_TEXT_CHARS chars]"
                 } else {
                     rawText
@@ -895,6 +919,11 @@ internal object CodeModeBridge {
                     put("ok", true)
                     if (parsedJson != null) {
                         put("json", parsedJson)
+                    } else if (spilledPath != null) {
+                        put("filePath", spilledPath)
+                        if (looksLikeJsonContainer(rawText)) {
+                            put("parseJson", true)
+                        }
                     } else {
                         put("text", truncatedText)
                     }
@@ -1084,11 +1113,15 @@ internal object CodeModeBridge {
         return if (sep > 0) rest.substring(sep + 2) else toolName
     }
 
+    private fun looksLikeJsonContainer(raw: String): Boolean {
+        val trimmed = raw.trim()
+        return (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+            (trimmed.startsWith("[") && trimmed.endsWith("]"))
+    }
+
     private fun tryParseStructuredJson(raw: String): JsonElement? {
         val trimmed = raw.trim()
-        if (!(trimmed.startsWith("{") && trimmed.endsWith("}")) &&
-            !(trimmed.startsWith("[") && trimmed.endsWith("]"))
-        ) {
+        if (!looksLikeJsonContainer(trimmed)) {
             return null
         }
         val parsed = runCatching { JsonInstant.parseToJsonElement(trimmed) }.getOrNull()
@@ -1164,7 +1197,7 @@ internal object CodeModeBridge {
             _out=${'$'}(mktemp "${'$'}{_tmp%/}/rikkahub-code.XXXXXX") || exit 1
             trap 'rm -f "${'$'}_out"' EXIT
             exec 3>&1 4<&0
-            RIKKAHUB_CODE_OUT="${'$'}_out" node -e ${nodeBootstrap.shellSingleQuote()} 0</dev/null 1>"${'$'}_out"
+            RIKKAHUB_CODE_OUT="${'$'}_out" node -e ${nodeBootstrap.shellSingleQuote()} 0</dev/null 1>>"${'$'}_out"
         """.trimIndent()
     }
 
