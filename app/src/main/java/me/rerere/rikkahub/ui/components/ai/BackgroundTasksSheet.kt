@@ -41,6 +41,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.rerere.hugeicons.HugeIcons
@@ -76,6 +77,8 @@ fun BackgroundTasksSheet(
     var selectedId by remember { mutableStateOf<String?>(null) }
     // 终止要等宽限期，等待期间按钮显示进行中
     var stopping by remember { mutableStateOf(emptySet<String>()) }
+    // 连不上远程服务器时终止会失败，命令还在运行
+    var stopErrors by remember { mutableStateOf(emptyMap<String, String>()) }
     val now by produceState(System.currentTimeMillis()) {
         while (true) {
             delay(1_000)
@@ -84,9 +87,18 @@ fun BackgroundTasksSheet(
     }
     val stop: (String) -> Unit = { id ->
         stopping = stopping + id
+        stopErrors = stopErrors - id
         scope.launch {
-            onStop(id)
-            stopping = stopping - id
+            try {
+                onStop(id)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "stop failed: $id", e)
+                stopErrors = stopErrors + (id to (e.message ?: e.javaClass.simpleName))
+            } finally {
+                stopping = stopping - id
+            }
         }
     }
     val selected = tasks.find { it.id == selectedId }
@@ -109,6 +121,7 @@ fun BackgroundTasksSheet(
                     task = selected,
                     now = now,
                     stopping = selected.id in stopping,
+                    stopError = stopErrors[selected.id],
                     onBack = { selectedId = null },
                     onStop = { stop(selected.id) },
                 )
@@ -117,6 +130,7 @@ fun BackgroundTasksSheet(
                     tasks = tasks,
                     now = now,
                     stopping = stopping,
+                    stopErrors = stopErrors,
                     onSelect = { selectedId = it },
                     onStop = stop,
                 )
@@ -130,6 +144,7 @@ private fun TaskList(
     tasks: List<BackgroundShellTask>,
     now: Long,
     stopping: Set<String>,
+    stopErrors: Map<String, String>,
     onSelect: (String) -> Unit,
     onStop: (String) -> Unit,
 ) {
@@ -153,7 +168,12 @@ private fun TaskList(
                 item(
                     onClick = { onSelect(task.id) },
                     leadingContent = { TaskStatusIcon(task) },
-                    supportingContent = { Text(task.statusText(now)) },
+                    supportingContent = {
+                        Column {
+                            Text(task.statusText(now))
+                            StopErrorText(stopErrors[task.id])
+                        }
+                    },
                     trailingContent = if (task.status == BackgroundShellStatus.RUNNING) {
                         { StopButton(stopping = task.id in stopping, onClick = { onStop(task.id) }) }
                     } else {
@@ -178,6 +198,7 @@ private fun ColumnScope.TaskDetail(
     task: BackgroundShellTask,
     now: Long,
     stopping: Boolean,
+    stopError: String?,
     onBack: () -> Unit,
     onStop: () -> Unit,
 ) {
@@ -195,6 +216,7 @@ private fun ColumnScope.TaskDetail(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            StopErrorText(stopError)
         }
         if (task.status == BackgroundShellStatus.RUNNING) {
             FilledTonalButton(onClick = onStop, enabled = !stopping) {
@@ -237,6 +259,9 @@ private fun ColumnScope.TaskDetail(
 private fun TaskStatusIcon(task: BackgroundShellTask) {
     val colors = MaterialTheme.colorScheme
     val (icon, container, content) = when {
+        task.unreachable ->
+            Triple(HugeIcons.ComputerTerminal01, colors.surfaceContainerHighest, colors.onSurfaceVariant)
+
         task.status == BackgroundShellStatus.RUNNING ->
             Triple(HugeIcons.ComputerTerminal01, colors.primaryContainer, colors.onPrimaryContainer)
 
@@ -249,6 +274,16 @@ private fun TaskStatusIcon(task: BackgroundShellTask) {
         else -> Triple(HugeIcons.Alert01, colors.errorContainer, colors.onErrorContainer)
     }
     CardGroupIcon(icon = icon, containerColor = container, contentColor = content)
+}
+
+@Composable
+private fun StopErrorText(error: String?) {
+    if (error == null) return
+    Text(
+        text = stringResource(R.string.background_tasks_stop_failed, error),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.error,
+    )
 }
 
 @Composable
@@ -276,7 +311,7 @@ fun BackgroundTaskLog(
             try {
                 manager.readLogTail(task.id)?.let { log = it }
             } catch (e: IOException) {
-                // 日志可能正好被截断或删除，保留上一次的内容
+                // 日志可能正好被截断或删除，远程服务器也可能暂时连不上，保留上一次的内容
                 Log.w(TAG, "read log failed: ${task.id}", e)
             }
             if (!running) break
@@ -328,9 +363,16 @@ fun BackgroundTaskLog(
 private fun BackgroundShellTask.statusText(now: Long): String {
     val duration = formatDuration((endedAt ?: now) - startedAt)
     return when (status) {
-        BackgroundShellStatus.RUNNING -> stringResource(R.string.background_tasks_status_running, duration)
-        BackgroundShellStatus.EXITED ->
-            stringResource(R.string.background_tasks_status_exited, exitCode ?: -1, duration)
+        BackgroundShellStatus.RUNNING -> stringResource(
+            if (unreachable) R.string.background_tasks_status_unreachable else R.string.background_tasks_status_running,
+            duration,
+        )
+
+        BackgroundShellStatus.EXITED -> if (exitCode != null) {
+            stringResource(R.string.background_tasks_status_exited, exitCode, duration)
+        } else {
+            stringResource(R.string.background_tasks_status_lost)
+        }
 
         BackgroundShellStatus.KILLED -> stringResource(R.string.background_tasks_status_stopped, duration)
     }

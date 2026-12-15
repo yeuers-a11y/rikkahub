@@ -764,4 +764,13 @@
   <string name="setting_display_page_chat_scroll_mode_desc">ให้ข้อความของคุณอยู่ด้านบน หรือเลื่อนตามการตอบกลับ</string>
   <string name="setting_display_page_chat_scroll_mode_pin">ปักหมุดข้อความของฉัน</string>
   <string name="setting_display_page_chat_scroll_mode_follow">ติดตามการตอบกลับ</string>
+  <string name="background_shell_notice_lost">คำสั่งเบื้องหลังไม่ได้ทำงานแล้ว: %1$s</string>
+  <string name="background_tasks_status_lost">ไม่ได้ทำงานแล้ว ไม่มีรหัสออก</string>
+  <string name="background_tasks_status_unreachable">เชื่อมต่อเซิร์ฟเวอร์ไม่ได้ กำลังลองใหม่ · %1$s</string>
+  <string name="background_tasks_stop_failed">หยุดคำสั่งไม่สำเร็จ: %1$s</string>
+  <string name="chat_generation_waiting_for_network">ไม่มีการเชื่อมต่อเครือข่าย จะทำต่ออัตโนมัติเมื่อกลับมาออนไลน์</string>
+  <string name="chat_generation_feedback_interrupted">แอปถูกปิดระหว่างสร้างคำตอบนี้ คำตอบจึงยังไม่สมบูรณ์</string>
+  <string name="notification_channel_user_request">ต้องการให้คุณดำเนินการ</string>
+  <string name="notification_request_approval">รอการอนุมัติจากคุณ</string>
+  <string name="notification_request_answer">รอคำตอบจากคุณ</string>
 </resources>

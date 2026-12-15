@@ -7,6 +7,7 @@ import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.workspace.HostShellRunner
+import me.rerere.workspace.WorkspaceProcess
 import me.rerere.workspace.WorkspaceShellContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -17,6 +18,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.FilterInputStream
+import java.io.FilterOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.uuid.Uuid
@@ -285,6 +288,49 @@ class CodeModeSessionManagerTest {
     }
 
     @Test
+    fun `idle worker whose connection broke is replaced before any code is sent to it`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+        val clock = AtomicLong(1_000L)
+        val manager = CodeModeSessionManager(clockMs = { clock.get() }, probeTimeoutMs = 1_000L)
+        val key = CodeModeSessionKey(
+            conversationId = Uuid.random(),
+            workspaceId = "ws-ssh",
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+        )
+        val log = File(tempFolder.root, "runs.txt")
+        val processes = mutableListOf<BreakableProcess>()
+        suspend fun run() = manager.execute(
+            key = key,
+            code = """open("${log.path}", "a").write("x")""",
+            timeoutMillis = 10_000L,
+            allowedTools = emptyMap(),
+            startProcess = { command, cwd -> BreakableProcess(startHostProcess(command, cwd)).also { processes += it } },
+        )
+
+        try {
+            assertTrue(run().ok)
+            // 闲置之后还有回应，照常复用
+            clock.addAndGet(60_000L)
+            assertTrue(run().reusedSession)
+            assertEquals(1, processes.size)
+
+            for (state in listOf(BreakableProcess.State.DISCONNECTED, BreakableProcess.State.UNREACHABLE)) {
+                processes.last().state = state
+                clock.addAndGet(60_000L)
+                val result = run()
+                assertTrue("$state: ${result.error}", result.ok)
+                assertFalse(result.reusedSession)
+                assertEquals("worker_exited", result.resetReason)
+            }
+            assertEquals(3, processes.size)
+            assertEquals("xxxx", log.readText())
+        } finally {
+            manager.closeAll()
+        }
+    }
+
+    @Test
     fun `PausableDeadline freezes budget while paused and expires accurately after resume`() = runBlocking {
         val deadline = PausableDeadline(budgetMillis = 250L)
         val expired = AtomicBoolean(false)
@@ -304,5 +350,34 @@ class CodeModeSessionManagerTest {
         delay(300L)
         assertTrue("Deadline should expire after resuming and exhausting remaining budget", expired.get())
         watcher.cancel()
+    }
+
+    /** 挂在远程连接上的进程。连接断了之后写入不报错，代码不会执行；读到的是结尾，或者一直等不到数据 */
+    private class BreakableProcess(private val process: WorkspaceProcess) : WorkspaceProcess by process {
+        enum class State { CONNECTED, DISCONNECTED, UNREACHABLE }
+
+        @Volatile
+        var state = State.CONNECTED
+
+        @Volatile
+        private var terminated = false
+
+        override val stdin = object : FilterOutputStream(process.stdin) {
+            override fun write(b: ByteArray, off: Int, len: Int) {
+                if (state == State.CONNECTED) out.write(b, off, len)
+            }
+        }
+
+        override val stdout = object : FilterInputStream(process.stdout) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                while (state == State.UNREACHABLE && !terminated) Thread.sleep(10)
+                return if (state == State.CONNECTED) super.read(b, off, len) else -1
+            }
+        }
+
+        override fun terminate() {
+            terminated = true
+            process.terminate()
+        }
     }
 }

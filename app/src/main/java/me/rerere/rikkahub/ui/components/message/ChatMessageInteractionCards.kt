@@ -52,10 +52,6 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -70,6 +66,7 @@ import me.rerere.hugeicons.stroke.BubbleChatQuestion
 import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkahub.R
+import me.rerere.rikkahub.data.ai.tools.previewToolArguments
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.ui.components.message.tools.ToolUIContext
 import me.rerere.rikkahub.ui.components.message.tools.ToolUIRegistry
@@ -172,7 +169,7 @@ internal fun ToolApprovalCard(
             conversationId = conversationId,
         )
     }
-    val previewEntries = remember(arguments) { buildArgumentPreview(arguments) }
+    val previewEntries = remember(arguments) { previewToolArguments(arguments) }
     val haptic = LocalHapticFeedback.current
     var showDetail by remember { mutableStateOf(false) }
     var showDenyDialog by remember { mutableStateOf(false) }
@@ -299,23 +296,6 @@ internal fun ToolApprovalCard(
         ) {
             renderer.Preview(context = context, onDismissRequest = { showDetail = false })
         }
-    }
-}
-
-private fun buildArgumentPreview(arguments: JsonElement): List<Pair<String, String>> {
-    val obj = arguments as? JsonObject ?: return emptyList()
-    return obj.entries.take(4).map { (key, value) ->
-        val text = when (value) {
-            is JsonPrimitive -> value.contentOrNull ?: "null"
-            JsonNull -> "null"
-            is JsonArray -> if (value.all { it is JsonPrimitive }) {
-                value.joinToString(", ") { (it as JsonPrimitive).contentOrNull ?: "null" }
-            } else {
-                value.toString()
-            }
-            is JsonObject -> value.toString()
-        }
-        key to text.take(240)
     }
 }
 

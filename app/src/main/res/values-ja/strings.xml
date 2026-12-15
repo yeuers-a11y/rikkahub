@@ -764,4 +764,13 @@
   <string name="setting_display_page_chat_scroll_mode_desc">自分のメッセージを上部に固定するか、返信に合わせてスクロールします</string>
   <string name="setting_display_page_chat_scroll_mode_pin">自分のメッセージをピン留め</string>
   <string name="setting_display_page_chat_scroll_mode_follow">返信に追従</string>
+  <string name="background_shell_notice_lost">バックグラウンドコマンドはすでに実行されていません: %1$s</string>
+  <string name="background_tasks_status_lost">実行されていません（終了コードなし）</string>
+  <string name="background_tasks_status_unreachable">サーバーに接続できません。再試行中 · %1$s</string>
+  <string name="background_tasks_stop_failed">コマンドを停止できませんでした: %1$s</string>
+  <string name="chat_generation_waiting_for_network">ネットワークに接続されていません。復帰後に自動で続行します</string>
+  <string name="chat_generation_feedback_interrupted">生成中にアプリが終了したため、この返信は完了していません。</string>
+  <string name="notification_channel_user_request">対応が必要</string>
+  <string name="notification_request_approval">承認が必要です</string>
+  <string name="notification_request_answer">回答が必要です</string>
 </resources>

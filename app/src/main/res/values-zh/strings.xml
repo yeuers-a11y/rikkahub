@@ -805,4 +805,13 @@
   <string name="mcp_elicitation_error_above_maximum">不能大于 %1$s</string>
   <string name="mcp_elicitation_error_min_items">至少选择 %1$d 项</string>
   <string name="mcp_elicitation_error_max_items">最多选择 %1$d 项</string>
+  <string name="background_shell_notice_lost">后台命令已不在运行：%1$s</string>
+  <string name="background_tasks_status_lost">已不在运行，没有留下退出码</string>
+  <string name="background_tasks_status_unreachable">连不上服务器，正在重试 · %1$s</string>
+  <string name="background_tasks_stop_failed">停止失败：%1$s</string>
+  <string name="chat_generation_waiting_for_network">网络已断开，恢复后自动继续</string>
+  <string name="chat_generation_feedback_interrupted">生成过程中应用被关闭，这条回复没有完成。</string>
+  <string name="notification_channel_user_request">需要你处理</string>
+  <string name="notification_request_approval">需要你的批准</string>
+  <string name="notification_request_answer">需要你的回答</string>
 </resources>

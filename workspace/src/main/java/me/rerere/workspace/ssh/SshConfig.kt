@@ -92,5 +92,8 @@ class SshHostKeyChangedException(val expected: SshHostKey, val actual: SshHostKe
         "SSH ${jumpHost.hostLabel} key changed: expected ${expected.fingerprint}, got ${actual.type} ${actual.fingerprint}"
     )
 
+/** 服务器拒绝了登录凭据: 配置改掉之前重试没有用, 反复尝试还可能让服务器封掉这台设备的 IP */
+class SshAuthException(message: String, cause: Throwable) : IOException(message, cause)
+
 private val Boolean.hostLabel: String
     get() = if (this) "jump host" else "host"

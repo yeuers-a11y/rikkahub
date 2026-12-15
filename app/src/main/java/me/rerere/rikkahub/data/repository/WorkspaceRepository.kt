@@ -508,6 +508,15 @@ class WorkspaceRepository(
         taskId: String,
     ): WorkspaceBackgroundCommand = withBackend(id) { it.startBackgroundCommand(command, cwd, taskId) }
 
+    /**
+     * 用工作区当前的连接配置接上 [taskId] 对应的后台命令, 不访问网络。
+     * 工作区已经不存在, 或者后台命令随应用进程一起结束时返回 null
+     */
+    suspend fun attachBackgroundCommand(id: String, taskId: String): WorkspaceBackgroundCommand? {
+        val workspace = dao.getById(id) ?: return null
+        return withContext(Dispatchers.IO) { backendOf(workspace).attachBackgroundCommand(taskId) }
+    }
+
     suspend fun delete(id: String): Boolean {
         val workspace = dao.getById(id) ?: return false
         dao.deleteById(id)

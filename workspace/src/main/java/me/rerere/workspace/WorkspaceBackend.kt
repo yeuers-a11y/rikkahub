@@ -69,6 +69,12 @@ interface WorkspaceBackend {
     /** 在后台启动命令并立即返回, [cwd] 为相对文件区的路径; 只在支持 [WorkspaceCapabilities.backgroundShell] 的环境可用 */
     fun startBackgroundCommand(command: String, cwd: String, id: String): WorkspaceBackgroundCommand =
         throw UnsupportedOperationException("Background commands are not supported in this workspace")
+
+    /**
+     * 重新接上之前用同一个 [id] 启动的后台命令, 这里不访问执行环境, 命令还在不在由 [WorkspaceBackgroundCommand.waitFor] 得知。
+     * 后台命令随应用进程一起结束的环境返回 null。
+     */
+    fun attachBackgroundCommand(id: String): WorkspaceBackgroundCommand? = null
 }
 
 /** 工作区在执行环境内的目录约定 */

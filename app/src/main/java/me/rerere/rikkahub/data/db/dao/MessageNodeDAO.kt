@@ -6,6 +6,7 @@ import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
 import me.rerere.rikkahub.data.db.entity.MessageNodeEntity
+import me.rerere.rikkahub.data.db.entity.MessageNodePosition
 
 @Dao
 interface MessageNodeDAO {
@@ -26,6 +27,12 @@ interface MessageNodeDAO {
         offset: Int
     ): List<MessageNodeEntity>
 
+    @Query(
+        "SELECT id, node_index AS nodeIndex FROM message_node " +
+            "WHERE conversation_id = :conversationId ORDER BY node_index ASC"
+    )
+    suspend fun getNodePositions(conversationId: String): List<MessageNodePosition>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(nodes: List<MessageNodeEntity>)
 
@@ -35,11 +42,23 @@ interface MessageNodeDAO {
     @Update
     suspend fun update(node: MessageNodeEntity)
 
+    @Query("UPDATE message_node SET node_index = :nodeIndex, select_index = :selectIndex WHERE id = :nodeId")
+    suspend fun updatePosition(nodeId: String, nodeIndex: Int, selectIndex: Int)
+
+    @Query("UPDATE message_node SET node_index = :nodeIndex WHERE id = :nodeId")
+    suspend fun updateNodeIndex(nodeId: String, nodeIndex: Int)
+
+    @Query("UPDATE message_node SET messages = :messages WHERE id = :nodeId")
+    suspend fun updateMessages(nodeId: String, messages: String)
+
     @Query("DELETE FROM message_node WHERE conversation_id = :conversationId")
     suspend fun deleteByConversation(conversationId: String)
 
     @Query("DELETE FROM message_node WHERE id = :nodeId")
     suspend fun deleteById(nodeId: String)
+
+    @Query("DELETE FROM message_node WHERE id IN (:nodeIds)")
+    suspend fun deleteByIds(nodeIds: List<String>)
 
     // 消息节点数（重新生成的分支不另算）
     @Query("SELECT COUNT(*) FROM message_node")

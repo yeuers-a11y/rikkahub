@@ -114,6 +114,11 @@ class WorkspaceReminderTransformerTest {
         assertTrue(promptWith.contains("READ-ONLY"))
         assertTrue(promptWith.contains("/srv/rikkahub/892355/uploads/"))
         assertTrue(promptWith.contains("workspace_send_file"))
+        // 写文件、编辑和后台命令的工具都已经提供, 提示词不能再说没有
+        assertTrue(promptWith.contains("workspace_write_file"))
+        assertTrue(promptWith.contains("workspace_edit_file"))
+        assertTrue(promptWith.contains("run_in_background"))
+        assertFalse(promptWith.contains("no file write"))
 
         val withoutSkills = withSkills.copy(
             sshConfig = JsonInstant.encodeToString(

@@ -78,6 +78,7 @@ private const val LONG_RETRY_WAIT_SECONDS = 5L
 
 /** 自动重试等待期间显示在聊天页的状态文字 */
 internal fun chatRetryStatus(context: Context, attempt: RetryAttempt): String {
+    if (attempt.waitingForNetwork) return context.getString(R.string.chat_generation_waiting_for_network)
     val reason = when (val cause = attempt.cause) {
         is UnknownHostException -> context.getString(R.string.chat_generation_network_unknown_host)
         is StreamTimeoutException -> streamTimeoutReason(context, cause.phase)

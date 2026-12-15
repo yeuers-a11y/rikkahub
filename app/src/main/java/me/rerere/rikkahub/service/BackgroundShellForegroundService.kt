@@ -18,8 +18,11 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "BackgroundShellFgs"
 
+// 命令可能是开发服务器这类一直跑着的，从最近一次启动命令算起，超过这么久就允许手机休眠
+private const val KEEP_AWAKE_MS = 60 * 60_000L
+
 /**
- * 有后台命令在运行时把进程留在前台; 应用进程被回收时 PRoot 子进程会一起被杀掉。
+ * 有后台命令在运行时把进程留在前台: 本地命令会随应用进程一起被杀掉，远程命令结束时也要有人去通知模型。
  *
  * 命令本身由 [BackgroundShellManager] 持有，这里只提供前台服务的生命周期。
  */
@@ -61,6 +64,7 @@ class BackgroundShellForegroundService : Service() {
 
     // 任务 ID -> 会话 ID
     private val activeTasks = linkedMapOf<String, String>()
+    private val keepAwake by lazy { KeepAwake(this, TAG, KEEP_AWAKE_MS) }
     private var isForeground = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -76,6 +80,7 @@ class BackgroundShellForegroundService : Service() {
 
     override fun onDestroy() {
         activeTasks.clear()
+        keepAwake.release()
         if (isForeground) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             isForeground = false
@@ -98,6 +103,7 @@ class BackgroundShellForegroundService : Service() {
         val taskId = intent.getStringExtra(EXTRA_TASK_ID) ?: return stopSelf(startId)
         val conversationId = intent.getStringExtra(EXTRA_CONVERSATION_ID) ?: return stopSelf(startId)
         activeTasks[taskId] = conversationId
+        keepAwake.acquire()
         updateForegroundNotification()
     }
 

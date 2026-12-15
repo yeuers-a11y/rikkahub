@@ -72,6 +72,7 @@ import me.rerere.rikkahub.data.ai.tools.CodeModeStagedActionExecutor
 import me.rerere.rikkahub.data.ai.tools.PendingCodeModeApproval
 import me.rerere.rikkahub.data.ai.tools.StagedActionExecutionItemState
 import me.rerere.rikkahub.data.ai.tools.StagedToolAction
+import me.rerere.rikkahub.data.ai.tools.formatDisplayToolName
 import me.rerere.rikkahub.ui.components.message.DeliveredWorkspaceFile
 import me.rerere.rikkahub.ui.components.message.DeliveredWorkspaceFileCard
 import me.rerere.rikkahub.ui.components.message.resolveMimeType

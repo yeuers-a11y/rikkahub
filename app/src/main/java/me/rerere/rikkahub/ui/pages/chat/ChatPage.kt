@@ -60,6 +60,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
@@ -84,6 +85,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.service.BackgroundShellStatus
 import me.rerere.rikkahub.service.ChatError
+import me.rerere.rikkahub.service.ChatPresence
 import me.rerere.rikkahub.service.SessionActivity
 import me.rerere.rikkahub.ui.components.ai.BackgroundTasksSheet
 import me.rerere.rikkahub.ui.components.ai.ChatAttachmentPickerActions
@@ -94,6 +96,7 @@ import me.rerere.rikkahub.ui.components.ai.SearchMode
 import me.rerere.rikkahub.ui.components.ai.completion.WorkspaceCompletionProvider
 import me.rerere.rikkahub.ui.components.ai.rememberChatAttachmentPickerActions
 import me.rerere.rikkahub.ui.components.message.tools.CodeModeLiveApprovalDialog
+import me.rerere.rikkahub.ui.components.ui.permission.rememberNotificationPermissionPrompt
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.context.Navigator
@@ -129,6 +132,13 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
 
     // 设置从占位值换成真实值后聊天页才算画完，启动 benchmark 的 TTFD 以此为准
     ReportDrawnWhen { !setting.init }
+
+    // 会话就在屏幕上时，需要用户处理的事直接看得到，不用发通知
+    val presence: ChatPresence = koinInject()
+    LifecycleStartEffect(id) {
+        presence.enter(id)
+        onStopOrDispose { presence.leave(id) }
+    }
 
     // 新会话发出第一条消息前，跟随抽屉当前选中的文件夹（#2133）
     val drawerVm: ChatDrawerVM = koinViewModel(viewModelStoreOwner = LocalContext.current as ComponentActivity)
@@ -281,6 +291,8 @@ private fun ChatPageContent(
     val toaster = LocalToaster.current
     val workspaceRepository: WorkspaceRepository = koinInject()
     val sessionActivity by vm.sessionActivity.collectAsStateWithLifecycle()
+    // 处理过一次审批或提问，说明之后还会碰到：有通知权限的话，不在应用里时也能提醒到
+    val askNotificationPermission = rememberNotificationPermissionPrompt()
 
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val selectionState = rememberChatSelectionState()
@@ -475,9 +487,11 @@ private fun ChatPageContent(
                 },
                 onToolApproval = { toolCallId, approved, reason ->
                     vm.handleToolApproval(toolCallId, approved, reason)
+                    askNotificationPermission()
                 },
                 onToolAnswer = { toolCallId, answer ->
                     vm.handleToolAnswer(toolCallId, answer)
+                    askNotificationPermission()
                 },
                 onToggleFavorite = { node ->
                     vm.toggleMessageFavorite(node)
@@ -497,6 +511,7 @@ private fun ChatPageContent(
                 approval = approval,
                 onDecision = { decision ->
                     CodeModeApprovalCoordinator.global.respond(approval.id, decision)
+                    askNotificationPermission()
                 },
             )
         }

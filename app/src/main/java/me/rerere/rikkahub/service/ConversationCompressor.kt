@@ -70,6 +70,7 @@ internal class ConversationCompressor(
                 locale = Locale.getDefault().displayName,
                 midTurn = midTurn,
             ),
+            onRetry = { session.processingStatus.value = chatRetryStatus(context, it) },
         )
 
         // 压缩后原来的工具结果不在上下文里了，把仍可检索的大输出列在摘要后面，模型才知道还能取回

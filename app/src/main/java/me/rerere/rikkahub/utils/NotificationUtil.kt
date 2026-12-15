@@ -34,6 +34,14 @@ class NotificationConfig {
 
     // 默认通知效果
     var useDefaults: Boolean = false
+
+    // 只出现在通知栏里，不响铃、不振动、不弹出
+    var silent: Boolean = false
+
+    // 过了这么久自动收回，0 表示一直留着
+    var timeoutAfterMillis: Long = 0
+
+    var actions: List<NotificationCompat.Action> = emptyList()
 }
 
 object NotificationUtil {
@@ -54,6 +62,7 @@ object NotificationUtil {
      * @param context 上下文
      * @param channelId 通知渠道 ID
      * @param notificationId 通知 ID
+     * @param tag 同一个 ID 下区分多条通知，比如每个会话一条
      * @param config 通知配置 lambda
      * @return 是否成功发送
      */
@@ -62,6 +71,7 @@ object NotificationUtil {
         context: Context,
         channelId: String,
         notificationId: Int,
+        tag: String? = null,
         config: NotificationConfig.() -> Unit
     ): Boolean {
         if (!hasNotificationPermission(context)) {
@@ -71,7 +81,7 @@ object NotificationUtil {
         val notificationConfig = NotificationConfig().apply(config)
         val notification = buildNotification(context, channelId, notificationConfig)
 
-        NotificationManagerCompat.from(context).notify(notificationId, notification.build())
+        NotificationManagerCompat.from(context).notify(tag, notificationId, notification.build())
         return true
     }
 
@@ -103,6 +113,9 @@ object NotificationUtil {
             if (config.useDefaults) {
                 setDefaults(NotificationCompat.DEFAULT_ALL)
             }
+            if (config.silent) setSilent(true)
+            if (config.timeoutAfterMillis > 0) setTimeoutAfter(config.timeoutAfterMillis)
+            config.actions.forEach(::addAction)
 
             // Android 15+ Live Update 支持
             if (config.requestPromotedOngoing && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
@@ -119,8 +132,8 @@ object NotificationUtil {
     /**
      * 取消通知
      */
-    fun cancel(context: Context, notificationId: Int) {
-        NotificationManagerCompat.from(context).cancel(notificationId)
+    fun cancel(context: Context, notificationId: Int, tag: String? = null) {
+        NotificationManagerCompat.from(context).cancel(tag, notificationId)
     }
 
     /**
@@ -137,12 +150,13 @@ object NotificationUtil {
 fun Context.sendNotification(
     channelId: String,
     notificationId: Int,
+    tag: String? = null,
     config: NotificationConfig.() -> Unit
-): Boolean = NotificationUtil.notify(this, channelId, notificationId, config)
+): Boolean = NotificationUtil.notify(this, channelId, notificationId, tag, config)
 
 /**
  * Context 扩展函数，取消通知
  */
-fun Context.cancelNotification(notificationId: Int) {
-    NotificationUtil.cancel(this, notificationId)
+fun Context.cancelNotification(notificationId: Int, tag: String? = null) {
+    NotificationUtil.cancel(this, notificationId, tag)
 }

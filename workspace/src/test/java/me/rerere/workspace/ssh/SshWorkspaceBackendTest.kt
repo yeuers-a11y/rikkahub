@@ -231,7 +231,7 @@ class SshWorkspaceBackendTest {
     @Test
     fun wrongPasswordFailsWithoutLeakingCredentials() {
         val config = trustedConfig().copy(password = "wrong")
-        val error = assertThrows(java.io.IOException::class.java) { pool.probe(config) }
+        val error = assertThrows(SshAuthException::class.java) { pool.probe(config) }
         assertFalse(error.message.orEmpty().contains("wrong"))
         assertFalse(config.toString().contains("wrong"))
     }

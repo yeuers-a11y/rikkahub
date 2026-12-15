@@ -764,4 +764,13 @@
   <string name="setting_display_page_chat_scroll_mode_desc">Оставляйте сообщение вверху или прокручивайте вместе с ответом</string>
   <string name="setting_display_page_chat_scroll_mode_pin">Закрепить моё сообщение</string>
   <string name="setting_display_page_chat_scroll_mode_follow">Следовать за ответом</string>
+  <string name="background_shell_notice_lost">Фоновая команда больше не выполняется: %1$s</string>
+  <string name="background_tasks_status_lost">Больше не выполняется, кода завершения нет</string>
+  <string name="background_tasks_status_unreachable">Нет связи с сервером, повтор · %1$s</string>
+  <string name="background_tasks_stop_failed">Не удалось остановить команду: %1$s</string>
+  <string name="chat_generation_waiting_for_network">Нет сети. Продолжим автоматически, когда связь восстановится</string>
+  <string name="chat_generation_feedback_interrupted">Приложение было закрыто во время генерации, поэтому ответ не завершён.</string>
+  <string name="notification_channel_user_request">Требуется ваше участие</string>
+  <string name="notification_request_approval">Нужно ваше одобрение</string>
+  <string name="notification_request_answer">Нужен ваш ответ</string>
 </resources>

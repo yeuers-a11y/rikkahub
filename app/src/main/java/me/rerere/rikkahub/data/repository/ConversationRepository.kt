@@ -27,8 +27,13 @@ import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.utils.JsonInstant
+import me.rerere.rikkahub.utils.decodeStoredJson
+import me.rerere.rikkahub.utils.replaceLoneSurrogates
 import java.time.Instant
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.uuid.Uuid
+
+private const val TAG = "ConversationRepository"
 
 class ConversationRepository(
     private val conversationDAO: ConversationDAO,
@@ -42,7 +47,14 @@ class ConversationRepository(
     companion object {
         private const val PAGE_SIZE = 20
         private const val INITIAL_LOAD_SIZE = 40
+        private const val NODE_PAGE_SIZE = 64
+
+        // 低于 SQLite 单条语句的参数个数上限
+        private const val MAX_SQL_VARIABLES = 500
     }
+
+    // 各会话最近一次加载时没读出来的节点。它们不在内存里，落库时要靠这份记录认出来，不能当成被删掉的节点
+    private val unreadableNodeIds = ConcurrentHashMap<String, Set<String>>()
 
     suspend fun hasFileReference(fileUrl: String): Boolean =
         messageNodeDAO.hasFileReference(JsonInstant.encodeToString(fileUrl))
@@ -294,6 +306,9 @@ class ConversationRepository(
             }
         }
 
+    /** 只取标题，不加载消息 */
+    suspend fun getConversationTitle(id: Uuid): String? = conversationDAO.getConversationById(id.toString())?.title
+
     suspend fun getConversationById(uuid: Uuid): Conversation? {
         val entity = conversationDAO.getConversationById(uuid.toString())
         return if (entity != null) {
@@ -323,49 +338,68 @@ class ConversationRepository(
             conversationDAO.insert(
                 conversationToConversationEntity(conversation)
             )
-            saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
+            writeMessageNodes(conversation.id.toString(), conversation.messageNodes.withIndex())
         }
-        messageFtsManager.indexConversation(conversation)
+        updateMessageIndex(conversation)
     }
 
-    suspend fun updateConversation(conversation: Conversation) {
+    /**
+     * 保存会话。[previous] 是数据库里现在的内容（上次落库或加载时的状态），给了就只写有变化的消息节点；
+     * 不给时不知道数据库里是什么，整份重写。
+     */
+    suspend fun updateConversation(conversation: Conversation, previous: Conversation? = null) {
+        val conversationId = conversation.id.toString()
         database.withTransaction {
             conversationDAO.update(
                 conversationToConversationEntity(conversation)
             )
-            // 删除旧的节点，插入新的节点
-            messageNodeDAO.deleteByConversation(conversation.id.toString())
-            saveMessageNodes(conversation.id.toString(), conversation.messageNodes)
+            if (previous == null) {
+                messageNodeDAO.deleteByConversation(conversationId)
+                writeMessageNodes(conversationId, conversation.messageNodes.withIndex())
+            } else {
+                writeNodeChanges(
+                    conversationId = conversationId,
+                    changes = diffMessageNodes(
+                        stored = messageNodeDAO.getNodePositions(conversationId),
+                        previous = previous.messageNodes,
+                        current = conversation.messageNodes,
+                        unreadable = unreadableNodeIds[conversationId].orEmpty(),
+                    ),
+                )
+            }
         }
-        messageFtsManager.indexConversation(conversation)
+        updateMessageIndex(conversation)
     }
 
-    suspend fun deleteConversation(conversation: Conversation) {
-        // 获取完整的 Conversation（包含 messageNodes）以正确清理文件
-        val fullConversation = if (conversation.messageNodes.isEmpty()) {
-            getConversationById(conversation.id) ?: conversation
-        } else {
-            conversation
-        }
-        val conversationId = conversation.id.toString()
-        messageFtsManager.deleteConversation(conversationId)
-        // 会话里被索引的大工具输出一起删掉；索引库出问题不影响删除会话
-        try {
-            toolOutputStore.deleteConversation(conversationId)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.w("ConversationRepository", "delete tool output index failed", e)
-        }
+    /** 删除会话和它引用的附件。消息读不出来时也要删得掉，只是找不到附件、没法一起清理 */
+    suspend fun deleteConversation(conversationId: Uuid) {
+        val id = conversationId.toString()
+        val files = ignoreFailure("read files of $id") { getConversationById(conversationId)?.files }.orEmpty()
+        // 会话的搜索索引、里面被索引的大工具输出一起删掉；索引出问题不影响删除会话
+        ignoreFailure("delete message index of $id") { messageFtsManager.deleteConversation(id) }
+        ignoreFailure("delete tool output index of $id") { toolOutputStore.deleteConversation(id) }
         database.withTransaction {
             // 收藏表和会话没有外键，要单独删
-            favoriteDAO.deleteNodeFavoritesOfConversation(conversationId)
+            favoriteDAO.deleteNodeFavoritesOfConversation(id)
             // message_node 会通过 CASCADE 自动删除
-            conversationDAO.delete(
-                conversationToConversationEntity(conversation)
-            )
+            conversationDAO.deleteById(id)
         }
-        filesManager.deleteChatFiles(fullConversation.files)
+        unreadableNodeIds.remove(id)
+        filesManager.deleteChatFiles(files)
+    }
+
+    // 搜索索引可以重建，更新失败不能算成会话没保存上
+    private suspend fun updateMessageIndex(conversation: Conversation) {
+        ignoreFailure("index conversation ${conversation.id}") { messageFtsManager.indexConversation(conversation) }
+    }
+
+    private suspend fun <T> ignoreFailure(action: String, block: suspend () -> T): T? = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        Log.w(TAG, "$action failed", e)
+        null
     }
 
     /** 删除这些节点的收藏，节点从会话里移除后调用 */
@@ -408,14 +442,14 @@ class ConversationRepository(
             createAt = conversation.createAt.toEpochMilli(),
             updateAt = conversation.updateAt.toEpochMilli(),
             assistantId = conversation.assistantId.toString(),
-            chatSuggestions = JsonInstant.encodeToString(conversation.chatSuggestions),
+            chatSuggestions = JsonInstant.encodeToString(conversation.chatSuggestions).replaceLoneSurrogates(),
             isPinned = conversation.isPinned,
             customSystemPrompt = conversation.customSystemPrompt ?: "",
             modeInjectionIds = JsonInstant.encodeToString(conversation.modeInjectionIds),
             lorebookIds = JsonInstant.encodeToString(conversation.lorebookIds),
             workspaceCwd = conversation.workspaceCwd ?: "",
             folderId = conversation.folderId?.toString() ?: "",
-            config = conversation.config?.let { JsonInstant.encodeToString(it) } ?: "",
+            config = conversation.config?.let { JsonInstant.encodeToString(it).replaceLoneSurrogates() } ?: "",
         )
     }
 
@@ -430,15 +464,27 @@ class ConversationRepository(
             createAt = Instant.ofEpochMilli(conversationEntity.createAt),
             updateAt = Instant.ofEpochMilli(conversationEntity.updateAt),
             assistantId = Uuid.parse(conversationEntity.assistantId),
-            chatSuggestions = JsonInstant.decodeFromString(conversationEntity.chatSuggestions),
+            chatSuggestions = conversationEntity.decodeColumn("suggestions", conversationEntity.chatSuggestions)
+                ?: emptyList(),
             isPinned = conversationEntity.isPinned,
             customSystemPrompt = conversationEntity.customSystemPrompt.ifEmpty { null },
-            modeInjectionIds = JsonInstant.decodeFromString(conversationEntity.modeInjectionIds),
-            lorebookIds = JsonInstant.decodeFromString(conversationEntity.lorebookIds),
+            modeInjectionIds =
+            conversationEntity.decodeColumn("mode_injection_ids", conversationEntity.modeInjectionIds)
+                ?: emptySet(),
+            lorebookIds = conversationEntity.decodeColumn("lorebook_ids", conversationEntity.lorebookIds)
+                ?: emptySet(),
             workspaceCwd = conversationEntity.workspaceCwd.ifEmpty { null },
             folderId = conversationEntity.folderId.ifEmpty { null }?.let { Uuid.parse(it) },
-            config = conversationEntity.config.ifEmpty { null }?.let { JsonInstant.decodeFromString(it) },
+            // 解析不了时当作还没固定配置，加载会话时会按助手当前的配置补上
+            config = conversationEntity.config.ifEmpty { null }?.let { conversationEntity.decodeColumn("config", it) },
         )
+    }
+
+    // 会话列表也会解析这些列，一条坏数据不能让整个列表打不开
+    private inline fun <reified T : Any> ConversationEntity.decodeColumn(column: String, json: String): T? {
+        val decoded = decodeStoredJson<T>(json)
+        if (decoded == null) Log.e(TAG, "conversation $id has broken $column, using default")
+        return decoded?.value
     }
 
     fun getPinnedConversations(): Flow<List<Conversation>> {
@@ -468,7 +514,7 @@ class ConversationRepository(
     suspend fun updateConversationConfig(conversation: Conversation) {
         conversationDAO.updateConfig(
             id = conversation.id.toString(),
-            config = conversation.config?.let { JsonInstant.encodeToString(it) } ?: "",
+            config = conversation.config?.let { JsonInstant.encodeToString(it).replaceLoneSurrogates() } ?: "",
             modeInjectionIds = JsonInstant.encodeToString(conversation.modeInjectionIds),
             lorebookIds = JsonInstant.encodeToString(conversation.lorebookIds),
             workspaceCwd = conversation.workspaceCwd ?: "",
@@ -486,7 +532,7 @@ class ConversationRepository(
     suspend fun updateChatSuggestions(conversationId: Uuid, chatSuggestions: List<String>) {
         conversationDAO.updateChatSuggestions(
             id = conversationId.toString(),
-            chatSuggestions = JsonInstant.encodeToString(chatSuggestions),
+            chatSuggestions = JsonInstant.encodeToString(chatSuggestions).replaceLoneSurrogates(),
         )
     }
 
@@ -520,50 +566,78 @@ class ConversationRepository(
             .toSet()
 
         return database.withTransaction {
-            val nodes = mutableListOf<MessageNode>()
-            var offset = 0
-            val pageSize = 64
-            while (true) {
-                val page = try {
-                    messageNodeDAO.getNodesOfConversationPaged(conversationId, pageSize, offset)
-                } catch (e: SQLiteBlobTooBigException) {
-                    e.printStackTrace()
-                    offset += pageSize
-                    continue
-                } catch (e: CancellationException) {
-                    // CancellationException 是 IllegalStateException 的子类，必须先重新抛出，否则取消后会在事务内无限循环
-                    throw e
-                } catch (e: IllegalStateException) {
-                    e.printStackTrace()
-                    offset += pageSize
-                    continue
-                }
-                if (page.isEmpty()) break
-                page.forEach { entity ->
-                    val messages = JsonInstant.decodeFromString<List<UIMessage>>(entity.messages)
+            val ids = messageNodeDAO.getNodePositions(conversationId).map { it.id }
+            val nodes = ids.indices.step(NODE_PAGE_SIZE)
+                .flatMap { offset -> readNodePage(conversationId, offset, minOf(NODE_PAGE_SIZE, ids.size - offset)) }
+                .mapNotNull { entity ->
+                    val messages = readNodeMessages(entity) ?: return@mapNotNull null
                     val nodeId = Uuid.parse(entity.id)
-                    nodes.add(
-                        MessageNode(
-                            id = nodeId,
-                            messages = messages,
-                            selectIndex = entity.selectIndex,
-                            isFavorite = favoriteNodeIds.contains(nodeId)
-                        )
+                    MessageNode(
+                        id = nodeId,
+                        messages = messages,
+                        selectIndex = entity.selectIndex.coerceIn(0, messages.lastIndex.coerceAtLeast(0)),
+                        isFavorite = favoriteNodeIds.contains(nodeId)
                     )
                 }
-                offset += page.size
-            }
+            rememberUnreadableNodes(conversationId, ids - nodes.mapTo(HashSet()) { it.id.toString() })
             nodes
         }
     }
 
-    private suspend fun saveMessageNodes(conversationId: String, nodes: List<MessageNode>) {
-        val entities = nodes.mapIndexed { index, node ->
+    /** 单行大到放不进 CursorWindow 时整页都读不出来，改成逐行读，只跳过放不下的那一行 */
+    private suspend fun readNodePage(conversationId: String, offset: Int, size: Int): List<MessageNodeEntity> =
+        readNodes(conversationId, limit = size, offset = offset)
+            ?: (offset until offset + size).flatMap { readNodes(conversationId, limit = 1, offset = it).orEmpty() }
+
+    private suspend fun readNodes(conversationId: String, limit: Int, offset: Int): List<MessageNodeEntity>? = try {
+        messageNodeDAO.getNodesOfConversationPaged(conversationId, limit, offset)
+    } catch (e: CancellationException) {
+        // CancellationException 是 IllegalStateException 的子类，必须先重新抛出
+        throw e
+    } catch (e: SQLiteBlobTooBigException) {
+        Log.w(TAG, "readNodes: $conversationId limit=$limit offset=$offset", e)
+        null
+    } catch (e: IllegalStateException) {
+        Log.w(TAG, "readNodes: $conversationId limit=$limit offset=$offset", e)
+        null
+    }
+
+    /** 解析节点的消息。能还原的顺手写回数据库，以后读取不用再还原；还原不了返回 null */
+    private suspend fun readNodeMessages(entity: MessageNodeEntity): List<UIMessage>? {
+        val decoded = decodeStoredJson<List<UIMessage>>(entity.messages)
+        decoded?.repaired?.let { repaired ->
+            Log.w(TAG, "readNodeMessages: repaired node ${entity.id}")
+            messageNodeDAO.updateMessages(entity.id, repaired)
+        }
+        return decoded?.value
+    }
+
+    private fun rememberUnreadableNodes(conversationId: String, nodeIds: List<String>) {
+        if (nodeIds.isEmpty()) {
+            unreadableNodeIds.remove(conversationId)
+        } else {
+            // 内容留在数据库里，保存会话时不会删掉它们
+            Log.e(TAG, "loadMessageNodes: $conversationId has unreadable nodes $nodeIds")
+            unreadableNodeIds[conversationId] = nodeIds.toSet()
+        }
+    }
+
+    private suspend fun writeNodeChanges(conversationId: String, changes: MessageNodeChanges) {
+        changes.deletedIds.chunked(MAX_SQL_VARIABLES).forEach { messageNodeDAO.deleteByIds(it) }
+        changes.repositioned.forEach { (index, node) ->
+            messageNodeDAO.updatePosition(node.id.toString(), index, node.selectIndex)
+        }
+        changes.movedUnreadable.forEach { messageNodeDAO.updateNodeIndex(it.id, it.nodeIndex) }
+        writeMessageNodes(conversationId, changes.written)
+    }
+
+    private suspend fun writeMessageNodes(conversationId: String, nodes: Iterable<IndexedValue<MessageNode>>) {
+        val entities = nodes.map { (index, node) ->
             MessageNodeEntity(
                 id = node.id.toString(),
                 conversationId = conversationId,
                 nodeIndex = index,
-                messages = JsonInstant.encodeToString(node.messages),
+                messages = JsonInstant.encodeToString(node.messages).replaceLoneSurrogates(),
                 selectIndex = node.selectIndex
             )
         }

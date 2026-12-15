@@ -68,7 +68,9 @@ suspend fun createWorkspaceTools(
     // 后台命令按会话归属, 没有会话时不提供
     val background = backgroundShellManager
         ?.takeIf { workspace.capabilities().backgroundShell }
-        ?.let { manager -> conversationId?.let { BackgroundShell(manager, it) } }
+        ?.let { manager ->
+            conversationId?.let { BackgroundShell(manager, it, remote = !workspace.capabilities().localFiles) }
+        }
 
     return buildList {
         add(createReadFileTool(workspaceId, layout, ::needsApproval, workspaceRepository))
@@ -240,7 +242,7 @@ private fun createEditFileTool(
     },
 )
 
-private class BackgroundShell(val manager: BackgroundShellManager, val conversationId: Uuid)
+private class BackgroundShell(val manager: BackgroundShellManager, val conversationId: Uuid, val remote: Boolean)
 
 private fun createShellTool(
     workspaceId: String,
@@ -262,7 +264,11 @@ private fun createShellTool(
         if (background != null) {
             append(
                 "Set run_in_background for long-running commands such as dev servers, watchers or long builds; " +
-                    "processes left running with `&` are killed when the command returns. "
+                    if (background.remote) {
+                        "processes left running with `&` are not tracked and can keep this call waiting until it times out. "
+                    } else {
+                        "processes left running with `&` are killed when the command returns. "
+                    }
             )
         }
         append("Requires Rootfs to be installed and ready.")

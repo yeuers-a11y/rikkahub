@@ -12,7 +12,7 @@ sealed class AppEvent {
     ) : AppEvent()
 
     /**
-     * 聊天生成结束（完成、失败或取消）。
+     * 聊天生成结束（完成、失败、取消，或者停下来等用户批准工具）。
      * [contentPreview] 为 null 时仅取消 Live Update 通知，不发送完成通知。
      */
     data class ChatGenerationEnded(

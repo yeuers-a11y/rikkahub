@@ -805,4 +805,13 @@
   <string name="mcp_elicitation_error_above_maximum">Must be at most %1$s</string>
   <string name="mcp_elicitation_error_min_items">Select at least %1$d</string>
   <string name="mcp_elicitation_error_max_items">Select at most %1$d</string>
+  <string name="background_shell_notice_lost">Background command is no longer running: %1$s</string>
+  <string name="background_tasks_status_lost">No longer running, no exit code</string>
+  <string name="background_tasks_status_unreachable">Can\'t reach the server, retrying · %1$s</string>
+  <string name="background_tasks_stop_failed">Couldn\'t stop the command: %1$s</string>
+  <string name="chat_generation_waiting_for_network">No network connection. Will continue once you\'re back online</string>
+  <string name="chat_generation_feedback_interrupted">The app was closed while this reply was being generated, so it\'s incomplete.</string>
+  <string name="notification_channel_user_request">Needs Your Input</string>
+  <string name="notification_request_approval">Waiting for your approval</string>
+  <string name="notification_request_answer">Waiting for your answer</string>
 </resources>

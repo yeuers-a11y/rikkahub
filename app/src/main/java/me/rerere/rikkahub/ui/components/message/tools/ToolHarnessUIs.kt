@@ -42,6 +42,7 @@ import me.rerere.rikkahub.data.ai.tools.ANNOTATE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.CALL_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.SEARCH_TOOLS_NAME
 import me.rerere.rikkahub.data.ai.tools.StagedToolAction
+import me.rerere.rikkahub.data.ai.tools.formatDisplayToolName
 import me.rerere.rikkahub.ui.components.richtext.HighlightCodeBlock
 import me.rerere.rikkahub.ui.components.richtext.ZoomableAsyncImage
 import me.rerere.rikkahub.utils.JsonInstant
@@ -67,17 +68,6 @@ internal fun parseDisplayArguments(raw: JsonElement?): JsonElement {
         }
     }
     return raw
-}
-
-internal fun formatDisplayToolName(rawName: String): String {
-    if (!rawName.startsWith("mcp__")) return rawName
-    val rest = rawName.removePrefix("mcp__")
-    val sep = rest.indexOf("__")
-    return if (sep > 0) {
-        "${rest.substring(0, sep)} / ${rest.substring(sep + 2)}"
-    } else {
-        rawName
-    }
 }
 
 internal fun parseStagedActionsFromJson(content: JsonElement?): List<StagedToolAction> {

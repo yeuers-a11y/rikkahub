@@ -15,12 +15,15 @@ import me.rerere.rikkahub.data.repository.TranslationHistoryRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.data.skills.SkillManager
 import me.rerere.rikkahub.data.sync.importer.DeepSeekMigrator
+import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.service.NetworkChangeWatcher
+import me.rerere.rikkahub.service.NetworkState
 import me.rerere.workspace.ProotShellRunner
 import me.rerere.workspace.RootfsInstaller
 import me.rerere.workspace.WorkspaceBindMount
 import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.ssh.SshConnectionPool
+import okhttp3.OkHttpClient
 import org.koin.dsl.module
 import org.koin.dsl.onClose
 import java.io.File
@@ -88,6 +91,8 @@ val repositoryModule = module {
         SshConnectionPool()
     } onClose { it?.close() }
 
+    single { NetworkState() }
+
     single {
         val koinScope = this
         NetworkChangeWatcher(
@@ -97,6 +102,8 @@ val repositoryModule = module {
             // 启动时就注册网络回调，MCP 和远程配置等真正需要时再取，不提前构造
             mcpManager = lazy { koinScope.get<McpManager>() },
             remoteConfigSync = lazy { koinScope.get<RemoteConfigSync>() },
+            httpClient = lazy { koinScope.get<OkHttpClient>() },
+            networkState = get(),
             scope = get(),
         )
     }
@@ -110,6 +117,7 @@ val repositoryModule = module {
             sshPool = get(),
             onWorkspaceReset = { id ->
                 get<me.rerere.rikkahub.data.ai.tools.CodeModeSessionManager>().releaseWorkspace(id)
+                get<BackgroundShellManager>().onWorkspaceChanged(id)
             },
         )
     }

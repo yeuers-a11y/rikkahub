@@ -9,6 +9,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.time.Instant
 import kotlin.uuid.Uuid
 
 class ConversationMessagesTest {
@@ -312,6 +313,57 @@ class ConversationMessagesTest {
         assertTrue(failed.hasErrorFeedback())
         assertNull(failed.resumedAfterError())
         assertNull(UIMessage.assistant("正常回复").resumedAfterError())
+    }
+
+    @Test
+    fun `interrupted reply can be continued and tells the model which tool was running`() {
+        fun tool(id: String, output: String? = null, startedAt: Instant? = null) = UIMessagePart.Tool(
+            toolCallId = id,
+            toolName = "workspace_shell",
+            input = "{}",
+            output = listOfNotNull(output?.let { UIMessagePart.Text(it) }),
+            startedAt = startedAt,
+        )
+        val reply = UIMessage(
+            role = MessageRole.ASSISTANT,
+            parts = listOf(
+                tool("done", output = "ok", startedAt = Instant.fromEpochSeconds(1)),
+                tool("running", startedAt = Instant.fromEpochSeconds(2)),
+                tool("waiting"),
+            ),
+        )
+        val node = reply.toMessageNode()
+        val conversation = conversationOf(UIMessage.user("部署").toMessageNode(), node)
+
+        val marked = conversation.markReplyInterrupted(node.id, reply.id, "应用被关闭")!!.currentMessages.last()
+        assertTrue(marked.hasErrorFeedback())
+        assertTrue(marked.getTools().all { it.isExecuted })
+
+        // 执行到一半的留给模型判断，还没开始的直接去掉，由模型重新发起
+        val resumed = checkNotNull(marked.resumedAfterError())
+        assertEquals(listOf("done", "running"), resumed.getTools().map { it.toolCallId })
+        assertTrue("interrupted" in (resumed.getTools().last().output.single() as UIMessagePart.Text).text)
+    }
+
+    @Test
+    fun `interrupted reply without saved content gets a reply of its own`() {
+        val conversation = conversationOf(UIMessage.user("hi").toMessageNode())
+
+        val marked = conversation.markReplyInterrupted(Uuid.random(), replyMessageId = null, feedback = "应用被关闭")!!
+
+        assertEquals(2, marked.messageNodes.size)
+        assertEquals("应用被关闭", marked.currentMessages.last().toText())
+        assertTrue(marked.currentMessages.last().hasErrorFeedback())
+    }
+
+    @Test
+    fun `interruption is ignored when the conversation has moved on`() {
+        val conversation = conversationOf(
+            UIMessage.user("hi").toMessageNode(),
+            UIMessage.assistant("后来的回复").toMessageNode(),
+        )
+
+        assertNull(conversation.markReplyInterrupted(Uuid.random(), replyMessageId = null, feedback = "应用被关闭"))
     }
 
     private fun conversationOf(vararg nodes: MessageNode) =

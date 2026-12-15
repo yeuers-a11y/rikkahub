@@ -3,6 +3,8 @@ package me.rerere.rikkahub.service
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.Build
 import android.util.Log
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -14,6 +16,7 @@ import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.tools.CodeModeSessionManager
 import me.rerere.rikkahub.data.remote.config.RemoteConfigSync
 import me.rerere.workspace.ssh.SshConnectionPool
+import okhttp3.OkHttpClient
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "NetworkChangeWatcher"
@@ -28,7 +31,10 @@ internal const val CODE_MODE_RESET_NETWORK_CHANGED = "network_changed"
  *   那个网络不通时要等 keepalive 连续超时 (约 90 秒) 才会发现断开, 期间工具调用和代码模式都会卡住。
  *   这里作废连接池里的连接, 并回收挂在这些连接上的空闲代码模式 Worker。正在使用的终端和执行中的命令不会被打断。
  * - 网络切换或断网后恢复: 把没连上的 MCP 服务器重连一遍, 远程配置上次没拉成功的话补拉一次。
+ *   闲置的 HTTP 连接也一起丢掉, 否则下一个请求可能发到旧网络的连接上, 干等到超时才发现。
  * - 应用回到前台: 同样把没连上的 MCP 服务器重连一遍 (有节流)。
+ *
+ * 同时更新 [NetworkState], 失败后在等重试的任务据此等到网络恢复。
  */
 class NetworkChangeWatcher(
     private val context: Context,
@@ -36,6 +42,8 @@ class NetworkChangeWatcher(
     private val codeModeSessionManager: CodeModeSessionManager,
     private val mcpManager: Lazy<McpManager>,
     private val remoteConfigSync: Lazy<RemoteConfigSync>,
+    private val httpClient: Lazy<OkHttpClient>,
+    private val networkState: NetworkState,
     private val scope: AppScope,
 ) {
     private val started = AtomicBoolean(false)
@@ -47,11 +55,22 @@ class NetworkChangeWatcher(
         val connectivityManager = context.getSystemService(ConnectivityManager::class.java) ?: return
         runCatching {
             // 离线启动时没有初始回调，第一次连上网就算恢复
-            if (connectivityManager.activeNetwork == null) tracker.onDefaultNetworkLost()
+            if (connectivityManager.activeNetwork == null) {
+                tracker.onDefaultNetworkLost()
+                networkState.setOnline(false)
+            }
             connectivityManager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                // 当前网络上的限制, 换了网络系统会重新回调; 所有回调都在同一个线程上
+                private var blocked = false
+                private var suspended = false
+
                 override fun onAvailable(network: Network) {
+                    blocked = false
+                    suspended = false
+                    networkState.setOnline(true)
                     when (tracker.onDefaultNetworkAvailable(network)) {
                         NetworkEvent.CHANGED -> {
+                            networkState.onReconnected()
                             onDefaultNetworkChanged()
                             onConnectivityRegained()
                         }
@@ -61,12 +80,27 @@ class NetworkChangeWatcher(
                     }
                 }
 
+                // 息屏省电、流量限制等原因下, 系统会禁止应用使用仍然连着的网络
+                override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+                    this.blocked = blocked
+                    networkState.setOnline(!blocked && !suspended)
+                }
+
+                // 进电梯、隧道没了信号时, 流量网络只是挂起, 系统不会报断开
+                override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                    suspended = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                        !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_SUSPENDED)
+                    networkState.setOnline(!blocked && !suspended)
+                }
+
                 override fun onLost(network: Network) {
                     tracker.onDefaultNetworkLost()
+                    networkState.setOnline(false)
                 }
             })
         }.onFailure {
             started.set(false)
+            networkState.setOnline(true)
             Log.w(TAG, "registerDefaultNetworkCallback failed", it)
         }
         runCatching {
@@ -96,6 +130,10 @@ class NetworkChangeWatcher(
     }
 
     private fun onConnectivityRegained() {
+        scope.launch(Dispatchers.IO) {
+            runCatching { httpClient.value.connectionPool.evictAll() }
+                .onFailure { Log.w(TAG, "Dropping idle HTTP connections failed", it) }
+        }
         scope.launch {
             runCatching { mcpManager.value.retryDisconnected() }
                 .onFailure { Log.w(TAG, "MCP recovery failed", it) }

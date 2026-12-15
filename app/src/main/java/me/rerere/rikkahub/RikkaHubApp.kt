@@ -60,6 +60,7 @@ private const val TAG = "RikkaHubApp"
 const val CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID = "chat_completed"
 const val CHAT_LIVE_UPDATE_NOTIFICATION_CHANNEL_ID = "chat_live_update"
 const val MEMORY_DREAM_NOTIFICATION_CHANNEL_ID = "memory_dream"
+const val USER_REQUEST_NOTIFICATION_CHANNEL_ID = "user_request"
 
 class RikkaHubApp : Application() {
     override fun onCreate() {
@@ -274,6 +275,13 @@ class RikkaHubApp : Application() {
             .setVibrationEnabled(true)
             .build()
         notificationManager.createNotificationChannel(chatCompletedChannel)
+
+        val userRequestChannel = NotificationChannelCompat
+            .Builder(USER_REQUEST_NOTIFICATION_CHANNEL_ID, NotificationManagerCompat.IMPORTANCE_HIGH)
+            .setName(getString(R.string.notification_channel_user_request))
+            .setVibrationEnabled(true)
+            .build()
+        notificationManager.createNotificationChannel(userRequestChannel)
 
         val chatLiveUpdateChannel = NotificationChannelCompat
             .Builder(

@@ -4,6 +4,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runTest
@@ -15,8 +16,14 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 
 class RetryTest {
@@ -213,7 +220,11 @@ class RetryTest {
         runCatching {
             withRetry(RetryPolicy.CHAT) {
                 calls++
-                throw HttpException("You exceeded your current quota", statusCode = 429, errorCode = "insufficient_quota")
+                throw HttpException(
+                    "You exceeded your current quota",
+                    statusCode = 429,
+                    errorCode = "insufficient_quota"
+                )
             }
         }
 
@@ -227,12 +238,170 @@ class RetryTest {
     }
 
     @Test
+    fun `failures to connect get more retries than interrupted responses`() = runTest {
+        suspend fun callsWhenFailingWith(error: () -> Exception): Int {
+            var calls = 0
+            runCatching {
+                withRetry(RetryPolicy.CHAT) {
+                    calls++
+                    throw error()
+                }
+            }
+            return calls
+        }
+
+        assertEquals(6, callsWhenFailingWith { UnknownHostException("api.example.com") })
+        assertEquals(6, callsWhenFailingWith { ConnectException("Failed to connect to /1.2.3.4:443") })
+        assertEquals(6, callsWhenFailingWith { SocketTimeoutException("failed to connect to /1.2.3.4 (port 443)") })
+        // 响应到一半断开或超时的，每重来一次都要重新计费
+        assertEquals(3, callsWhenFailingWith { IOException("Connection reset") })
+        assertEquals(3, callsWhenFailingWith { SocketTimeoutException("timeout") })
+        assertEquals(3, callsWhenFailingWith { StreamTimeoutException(StreamTimeoutPhase.FIRST_CHUNK, 90.seconds) })
+    }
+
+    @Test
+    fun `failures to connect do not use up the retries of other failures`() = runTest {
+        var calls = 0
+        val result = withRetry(RetryPolicy.CHAT) {
+            when (++calls) {
+                1, 4 -> throw IOException("Connection reset")
+                2, 3, 5 -> throw UnknownHostException("api.example.com")
+                else -> "ok"
+            }
+        }
+        assertEquals("ok", result)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `waits for the network as long as it takes without using up retries`() = runTest {
+        val network = FakeNetwork()
+        val attempts = mutableListOf<RetryAttempt>()
+        val restoredAfter = 3.hours + 20.seconds
+        launch {
+            delay(restoredAfter)
+            network.online.value = true
+        }
+        var succeededAt = 0L
+
+        withRetry(RetryPolicy.CHAT.copy(network = network), onRetry = { attempts += it }) {
+            if (currentTime < restoredAfter.inWholeMilliseconds) {
+                network.online.value = false
+                throw UnknownHostException("api.example.com")
+            }
+            succeededAt = currentTime
+        }
+
+        assertTrue(attempts.dropLast(1).all { it.waitingForNetwork && it.retry == 0 })
+        // 恢复后按第一次重试处理，缓一下再连
+        assertEquals(1, attempts.last().retry)
+        assertEquals(false, attempts.last().waitingForNetwork)
+        assertTrue((succeededAt - restoredAfter.inWholeMilliseconds) in 0..1_000)
+    }
+
+    @Test
+    fun `starts counting retries over after switching networks`() = runTest {
+        val network = FakeNetwork()
+        var calls = 0
+        val switches = 4
+        val error = runCatching {
+            withRetry(RetryPolicy.CHAT.copy(network = network)) {
+                // 一路上换了几次网，每次都断开正在进行的请求，之后网络稳定下来
+                if (++calls <= switches) network.generation.value++
+                throw SocketException("Software caused connection abort")
+            }
+        }.exceptionOrNull()
+        assertTrue(error is SocketException)
+        // 最后一次换网断开的请求，加上之后的 2 次重试
+        assertEquals(switches + 2, calls)
+    }
+
+    @Test
+    fun `notices a switch that is reported after the connection broke`() = runTest {
+        val network = FakeNetwork()
+        var calls = 0
+        val retries = mutableListOf<Int>()
+        withRetry(
+            RetryPolicy.CHAT.copy(network = network),
+            onRetry = {
+                retries += it.retry
+                // 连接先断开，系统随后才报告换到了另一个网络
+                network.generation.value++
+            },
+        ) {
+            if (++calls <= 5) throw SocketException("Software caused connection abort")
+        }
+        assertEquals(listOf(1, 1, 1, 1, 1), retries)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `keeps probing in case the device is wrongly reported offline`() = runTest {
+        var calls = 0
+        val result = withRetry(RetryPolicy.CHAT.copy(network = FakeNetwork(online = false))) {
+            if (++calls < 4) throw IOException("Connection reset")
+            "ok"
+        }
+        assertEquals("ok", result)
+        assertEquals(3.minutes.inWholeMilliseconds, currentTime)
+    }
+
+    @Test
+    fun `refused connection is not blamed on the network`() = runTest {
+        var calls = 0
+        val error = runCatching {
+            // 断网时连接本机上没启动的模型服务
+            withRetry(RetryPolicy.CHAT.copy(network = FakeNetwork(online = false))) {
+                calls++
+                throw ConnectException("Failed to connect to /127.0.0.1:11434")
+                    .apply { initCause(ConnectException("ECONNREFUSED (Connection refused)")) }
+            }
+        }.exceptionOrNull()
+        assertTrue(error is ConnectException)
+        assertEquals(6, calls)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun `does not wait for the network when retrying is turned off or the error is permanent`() = runTest {
+        val offline = FakeNetwork(online = false)
+        val disabled = runCatching {
+            withRetry(RetryPolicy.NONE.copy(network = offline)) { throw UnknownHostException("api.example.com") }
+        }.exceptionOrNull()
+        val permanent = runCatching {
+            withRetry(RetryPolicy.CHAT.copy(network = offline)) { throw HttpException("bad key", statusCode = 401) }
+        }.exceptionOrNull()
+        assertTrue(disabled is UnknownHostException)
+        assertTrue(permanent is HttpException)
+        assertEquals(0L, currentTime)
+    }
+
+    @Test
+    fun `can be cancelled while waiting for the network`() = runTest {
+        val job = launch {
+            withRetry(RetryPolicy.CHAT.copy(network = FakeNetwork(online = false))) {
+                throw UnknownHostException("api.example.com")
+            }
+        }
+        delay(10.seconds)
+        assertTrue(job.isActive)
+        job.cancel()
+        job.join()
+        assertTrue(job.isCancelled)
+    }
+
+    @Test
     fun `jitter shortens backoff by at most the configured ratio`() {
         val policy = RetryPolicy(maxRetries = 3, initialDelay = 1.seconds, maxDelay = 8.seconds, jitter = 0.25)
 
         assertEquals(750.milliseconds, retryBackoff(policy, retry = 1, random = FixedRandom(1.0)))
         assertEquals(2.seconds, retryBackoff(policy, retry = 2, random = FixedRandom(0.0)))
         assertEquals(7.seconds, retryBackoff(policy, retry = 5, random = FixedRandom(0.5)))
+    }
+
+    private class FakeNetwork(online: Boolean = true) : DeviceNetwork {
+        override val online = MutableStateFlow(online)
+        override val generation = MutableStateFlow(0)
     }
 
     private class FixedRandom(private val value: Double) : kotlin.random.Random() {

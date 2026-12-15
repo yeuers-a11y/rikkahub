@@ -11,6 +11,7 @@ import androidx.core.net.toUri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.analytics.FirebaseAnalytics
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
@@ -104,7 +105,16 @@ class ChatVM(
 
     @OptIn(FlowPreview::class)
     private fun launchDraftSync() = viewModelScope.launch {
-        chatService.initializeConversation(_conversationId)
+        try {
+            chatService.initializeConversation(_conversationId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // 数据库读取失败时留在空白会话并报错；这个会话会记成上次打开的会话，在这里崩掉的话每次启动都会崩
+            Log.e(TAG, "Failed to load conversation $_conversationId", e)
+            chatService.addError(e, _conversationId, title = context.getString(R.string.error_title_operation))
+            return@launch
+        }
         draftRestored.complete(restoreDraft())
         launch {
             chatService.conversationDeletedFlow.collect { id ->

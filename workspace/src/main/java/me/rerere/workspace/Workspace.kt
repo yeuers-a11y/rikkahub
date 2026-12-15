@@ -28,8 +28,8 @@ enum class WorkspaceType(val capabilities: WorkspaceCapabilities) {
             rootfs = false,
             terminal = true,
             localFiles = false,
-            fileWriteTools = false,
-            backgroundShell = false,
+            fileWriteTools = true,
+            backgroundShell = true,
         )
     ),
 }
@@ -44,8 +44,7 @@ data class WorkspaceCapabilities(
     val localFiles: Boolean,
     /**
      * AI 可以用写文件、编辑文件工具直接写入; 否则只能经 shell 修改文件。
-     * SFTP 覆盖写入时服务器打开文件就会清空原内容, 写到一半被取消或断线会留下残缺的文件;
-     * shell 命令连同要写的内容一起发到远程, 在那边本地写入, 写入过程不经过网络。
+     * 写到一半被取消或断线时不能留下残缺的文件, 做不到这一点的环境不要打开。
      */
     val fileWriteTools: Boolean,
     /** shell 命令可以在后台运行, 由 AI 之后读取输出或终止 */

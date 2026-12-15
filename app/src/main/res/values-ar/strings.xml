@@ -764,4 +764,13 @@
   <string name="setting_display_page_chat_scroll_mode_desc">أبقِ رسالتك في الأعلى، أو تابع الرد بالتمرير</string>
   <string name="setting_display_page_chat_scroll_mode_pin">تثبيت رسالتي</string>
   <string name="setting_display_page_chat_scroll_mode_follow">متابعة الرد</string>
+  <string name="background_shell_notice_lost">لم يعد أمر الخلفية قيد التشغيل: %1$s</string>
+  <string name="background_tasks_status_lost">لم يعد قيد التشغيل، ولا يوجد رمز خروج</string>
+  <string name="background_tasks_status_unreachable">تعذر الوصول إلى الخادم، جارٍ إعادة المحاولة · %1$s</string>
+  <string name="background_tasks_stop_failed">تعذر إيقاف الأمر: %1$s</string>
+  <string name="chat_generation_waiting_for_network">لا يوجد اتصال بالشبكة. ستتم المتابعة تلقائيًا عند عودته</string>
+  <string name="chat_generation_feedback_interrupted">أُغلق التطبيق أثناء إنشاء هذا الرد، لذا فهو غير مكتمل.</string>
+  <string name="notification_channel_user_request">بحاجة إلى تدخلك</string>
+  <string name="notification_request_approval">بانتظار موافقتك</string>
+  <string name="notification_request_answer">بانتظار إجابتك</string>
 </resources>

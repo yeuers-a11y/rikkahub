@@ -31,14 +31,9 @@ import me.rerere.rikkahub.data.event.AppEventBus
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.appendAssistantErrorFeedback
 import me.rerere.rikkahub.data.model.withoutUnresumableToolCalls
-import kotlin.time.Duration.Companion.seconds
-import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatTurnRunner"
-
-// 一轮回复里连续调用工具可以跑很久，每隔这么久把已经执行完的步骤落一次库
-private val TurnCheckpointInterval = 30.seconds
 
 /**
  * 跑一轮回复：请求模型、执行工具、中途压缩、失败时写错误反馈。
@@ -51,6 +46,7 @@ internal class ChatTurnRunner(
     private val requestFactory: ChatRequestFactory,
     private val mcpManager: McpManager,
     private val compressor: ConversationCompressor,
+    private val activeTurns: ActiveTurns,
     private val reportError: (error: Throwable, conversationId: Uuid, title: String) -> Unit,
     /** 一轮正常结束（不是等审批）后调用：生成标题、建议，整理记忆 */
     private val onTurnCompleted: (session: ConversationSession, turn: ChatTurnContext) -> Unit,
@@ -124,6 +120,7 @@ internal class ChatTurnRunner(
             // 接着上一条助手消息写时就是它，否则等第一次输出。要在 createContext 之前换掉，
             // 它会挂起也可能失败，期间或失败后不能还指着上一轮的回复
             session.replyMessageId.value = target.continuedMessageId
+            activeTurns.begin(conversation, target.nodeId, target.continuedMessageId)
             // 中途压缩把检查点插在回复之后；重新生成较早的消息时后面还有别的节点，不压缩
             val canCompress = regenerateNodeId == null || conversation.messageNodes.lastOrNull()?.id == regenerateNodeId
 
@@ -140,7 +137,6 @@ internal class ChatTurnRunner(
             // 上一段是压缩后新开的；摘要加系统提示词本身就超过阈值时再压也没用，这一轮不再压缩
             var afterCompression = false
             var compressionUseless = false
-            var lastCheckpoint = TimeSource.Monotonic.markNow()
             loopEntered = true
             while (true) {
                 val replyNodeId = target.nodeId
@@ -164,7 +160,8 @@ internal class ChatTurnRunner(
                     },
                 )
                 finishReason = null
-                runAgent(request, hooks).flowOn(Dispatchers.IO).collect { event ->
+                val events = runAgent(request, hooks).flowOn(Dispatchers.IO)
+                events.withCheckpoints { saveTurnCheckpoint(session) }.collect { event ->
                     when (event) {
                         is AgentEvent.MessageUpdated -> {
                             // 生成过程中只有网络重试的提示会留着，收到新内容说明重试已经成功
@@ -176,15 +173,7 @@ internal class ChatTurnRunner(
                             appEventBus.tryEmit(
                                 AppEvent.ChatGenerationUpdate(conversationId, event.message, senderName)
                             )
-                            if (event.message.endsWithExecutedTool()) {
-                                stepRetries = 0
-                                // 平时等这一轮结束才落库，中途进程崩溃或被杀时整轮的操作都没了 (#2377)。
-                                // 工具执行完是完整的一步，只在这里存，不会把生成到一半的内容写进库
-                                if (lastCheckpoint.elapsedNow() >= TurnCheckpointInterval) {
-                                    lastCheckpoint = TimeSource.Monotonic.markNow()
-                                    saveTurnCheckpoint(session)
-                                }
-                            }
+                            if (event.message.endsWithExecutedTool()) stepRetries = 0
                         }
 
                         is AgentEvent.Retrying -> {
@@ -207,18 +196,24 @@ internal class ChatTurnRunner(
                 target = replyTargetOf(session.state.value, regenerateNodeId = null)
                 currentReplyNodeId = target.nodeId
                 session.replyMessageId.value = target.continuedMessageId
+                activeTurns.begin(session.state.value, target.nodeId, target.continuedMessageId)
             }
 
             withContext(NonCancellable) {
                 session.processingStatus.value = null
                 val finished = session.finishGeneration()
-                // 生成结束：取消 Live Update 通知，后台时发送完成通知
+                // 生成结束：取消 Live Update 通知，后台时发送完成通知。
+                // 停下来等用户批准工具时还没完成，另由 UserRequestNotifier 提醒
+                val awaitingUser = finishReason is AgentFinishReason.AwaitingApproval
                 appEventBus.emit(
                     AppEvent.ChatGenerationEnded(
                         conversationId = conversationId,
                         senderName = senderName,
-                        contentPreview = finished.currentMessages.lastOrNull()
-                            ?.toText()?.take(50)?.trim() ?: "",
+                        contentPreview = if (awaitingUser) {
+                            null
+                        } else {
+                            finished.currentMessages.lastOrNull()?.toText()?.take(50)?.trim() ?: ""
+                        },
                     )
                 )
             }
@@ -296,6 +291,8 @@ internal class ChatTurnRunner(
                 retryCount = stepRetries,
             )
             return TurnResult.ErrorReported
+        } finally {
+            activeTurns.end(conversationId)
         }
     }
 
@@ -378,11 +375,12 @@ internal class ChatTurnRunner(
     }
 
     private fun logRetry(attempt: RetryAttempt) {
-        Log.w(
-            TAG,
-            "Provider request failed, retrying in ${attempt.delay} (${attempt.retry}/${attempt.maxRetries})",
-            attempt.cause,
-        )
+        val next = if (attempt.waitingForNetwork) {
+            "waiting for the network"
+        } else {
+            "retrying in ${attempt.delay} (${attempt.retry}/${attempt.maxRetries})"
+        }
+        Log.w(TAG, "Provider request failed, $next", attempt.cause)
     }
 
     fun reachesAutoCompressThreshold(model: Model, contextTokens: Int?): Boolean {

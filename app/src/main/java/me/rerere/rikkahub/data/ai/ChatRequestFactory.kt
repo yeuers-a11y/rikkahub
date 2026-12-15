@@ -10,6 +10,8 @@ import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.agent.AgentHooks
 import me.rerere.ai.agent.AgentRequest
 import me.rerere.ai.agent.AgentTimeouts
+import me.rerere.ai.agent.DeviceNetwork
+import me.rerere.ai.agent.RetryAttempt
 import me.rerere.ai.agent.RetryPolicy
 import me.rerere.ai.agent.StepRequest
 import me.rerere.ai.agent.StreamTimeoutException
@@ -60,6 +62,7 @@ import me.rerere.rikkahub.data.model.withoutErrorFeedback
 import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.data.repository.memoryId
+import me.rerere.rikkahub.service.NetworkState
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
@@ -92,6 +95,7 @@ class ChatRequestFactory(
     private val usageRecorder: UsageRecorder,
     private val chatToolFactory: ChatToolFactory,
     private val memoryRepository: MemoryRepository,
+    private val networkState: NetworkState,
     templateTransformer: TemplateTransformer,
     workspaceRepository: WorkspaceRepository,
 ) {
@@ -198,7 +202,7 @@ class ChatRequestFactory(
             messages = messages,
             tools = turn.tools,
             stream = turn.assistant.streamOutput,
-            retry = turn.settings.retryPolicy(),
+            retry = turn.settings.retryPolicy(networkState),
         )
         val hooks = object : AgentHooks {
             override suspend fun prepareStep(messages: List<UIMessage>): StepRequest {
@@ -231,16 +235,21 @@ class ChatRequestFactory(
      * 请求按正常对话组装（系统提示词、工具定义、参数和 sessionId 都相同），只在末尾追加压缩指令，
      * 前缀与上一轮对话一致，可以命中提示词缓存，模型也能看到工具调用和结果。
      * 工具定义必须保留：它属于请求前缀，去掉或改动 tool_choice 都会让缓存失效。
+     *
+     * [onRetry] 在失败后等着重试时调用，断网时会等很久，用来告诉用户在等什么。
      */
     suspend fun generateCompressionSummary(
         turn: ChatTurnContext,
         messages: List<UIMessage>,
         compressPrompt: String,
+        onRetry: (RetryAttempt) -> Unit,
     ): String {
         // 组装请求要把全部历史过一遍输入转换器，长对话要算好几秒：不能放在调用方的主线程上，
         // 这段纯计算里也检查不到取消。放进独立的协程，调用方取消时 await 立刻返回、不用等它算完；
         // 没算完的那份同时被取消，在下一个挂起点停下，最迟在发出请求之前
-        val work = CoroutineScope(Dispatchers.IO).async { requestCompressionSummary(turn, messages, compressPrompt) }
+        val work = CoroutineScope(Dispatchers.IO).async {
+            requestCompressionSummary(turn, messages, compressPrompt, onRetry)
+        }
         return try {
             work.await()
         } finally {
@@ -252,13 +261,17 @@ class ChatRequestFactory(
         turn: ChatTurnContext,
         messages: List<UIMessage>,
         compressPrompt: String,
+        onRetry: (RetryAttempt) -> Unit,
     ): String {
         val (requestMessages, params) = buildStep(turn, messages)
         val timeout = AgentTimeouts().nonStreaming
         // 压缩指令不经过输入转换器，模板转换器会把其中的花括号当成模板语法
         val result = withRetry(
-            policy = turn.settings.retryPolicy(),
-            onRetry = { Log.w(TAG, "Compression request failed, retrying in ${it.delay}", it.cause) },
+            policy = turn.settings.retryPolicy(networkState),
+            onRetry = {
+                Log.w(TAG, "Compression request failed, retrying in ${it.delay}", it.cause)
+                onRetry(it)
+            },
         ) {
             withTimeoutOrNull(timeout) {
                 usageRecorder.wrap(
@@ -417,5 +430,6 @@ internal fun backgroundTextGenerationParams(
     sessionId = sessionId.toString(),
 )
 
-internal fun Settings.retryPolicy() =
-    if (networkSetting.enableAutoRetry) RetryPolicy.CHAT else RetryPolicy.NONE
+/** 传了 [network] 就在断网时一直等到恢复；没有人等着结果的后台任务不传，失败了下次再做 */
+internal fun Settings.retryPolicy(network: DeviceNetwork? = null) =
+    if (networkSetting.enableAutoRetry) RetryPolicy.CHAT.copy(network = network) else RetryPolicy.NONE

@@ -4,6 +4,7 @@ import com.jcraft.jsch.ChannelSftp
 import com.jcraft.jsch.SftpATTRS
 import com.jcraft.jsch.SftpException
 import me.rerere.workspace.WorkspaceBackend
+import me.rerere.workspace.WorkspaceBackgroundCommand
 import me.rerere.workspace.WorkspaceCommandResult
 import me.rerere.workspace.WorkspaceConfig
 import me.rerere.workspace.WorkspaceFileEntry
@@ -11,7 +12,6 @@ import me.rerere.workspace.WorkspaceLayout
 import me.rerere.workspace.WorkspaceProcess
 import me.rerere.workspace.WorkspaceStorageArea
 import me.rerere.workspace.shellQuote
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -71,10 +71,7 @@ class SshWorkspaceBackend(
             "Content is too large to write: ${bytes.size} bytes"
         }
         val file = resolve(WorkspaceStorageArea.FILES, path)
-        return withSftp(WorkspaceStorageArea.FILES, retry = false) { sftp ->
-            sftp.writeBytes(file, bytes, overwrite, path)
-                .toEntry(relativePath(WorkspaceStorageArea.FILES, file), file.fileName())
-        }
+        return writeFile(file, bytes, overwrite, path).copy(path = relativePath(WorkspaceStorageArea.FILES, file))
     }
 
     override fun importFile(
@@ -168,14 +165,23 @@ class SshWorkspaceBackend(
         }
     }
 
-    override fun writeAbsoluteText(path: String, text: String, overwrite: Boolean): WorkspaceFileEntry {
-        val file = normalizeAbsolute(path)
-        return pool.use(id, config, retry = false) { connection ->
-            connection.sftp { sftp ->
-                sftp.writeBytes(file, text.toByteArray(Charsets.UTF_8), overwrite, path)
-                    .toEntry(file, file.fileName())
-            }
-        }
+    override fun writeAbsoluteText(path: String, text: String, overwrite: Boolean): WorkspaceFileEntry =
+        writeFile(normalizeAbsolute(path), text.toByteArray(Charsets.UTF_8), overwrite, path)
+
+    private fun writeFile(
+        file: String,
+        bytes: ByteArray,
+        overwrite: Boolean,
+        displayPath: String,
+    ): WorkspaceFileEntry {
+        val updatedAt = pool.use(id, config, retry = false) { it.writeFile(file, bytes, overwrite, displayPath) }
+        return WorkspaceFileEntry(
+            path = file,
+            name = file.fileName(),
+            isDirectory = false,
+            sizeBytes = bytes.size.toLong(),
+            updatedAt = updatedAt,
+        )
     }
 
     override fun localFile(area: WorkspaceStorageArea, path: String): File? = null
@@ -211,6 +217,20 @@ class SshWorkspaceBackend(
             )
         }
     }
+
+    override fun startBackgroundCommand(command: String, cwd: String, id: String): WorkspaceBackgroundCommand {
+        val workingDir = resolve(WorkspaceStorageArea.FILES, cwd)
+        return backgroundCommand(id).also { background ->
+            background.start { connection ->
+                connection.ensureDir(workspaceDir)
+                buildRemoteExecCommand(connection.shell, workingDir, command)
+            }
+        }
+    }
+
+    override fun attachBackgroundCommand(id: String): WorkspaceBackgroundCommand = backgroundCommand(id)
+
+    private fun backgroundCommand(taskId: String) = SshBackgroundCommand(pool, id, config, taskId)
 
     // 远程登录 shell 不一定是 POSIX shell, 统一交给探测到的 shell 执行;
     // 命令通过位置参数传入, eval "$2" 对命令文本只求值一次;
@@ -350,20 +370,6 @@ class SshWorkspaceBackend(
     private fun ChannelSftp.export(path: String, displayPath: String, outputStream: OutputStream) {
         requireFile(path, displayPath)
         outputStream.use { get(path.sftpQuote(), it) }
-    }
-
-    private fun ChannelSftp.writeBytes(
-        path: String,
-        bytes: ByteArray,
-        overwrite: Boolean,
-        displayPath: String,
-    ): SftpATTRS {
-        val existing = statOrNull(path)
-        require(existing == null || overwrite) { "File already exists: $displayPath" }
-        require(existing == null || !existing.isDir) { "Path is not a file: $displayPath" }
-        mkdirs(path.parentPath())
-        put(ByteArrayInputStream(bytes), path.sftpQuote(), ChannelSftp.OVERWRITE)
-        return requireStat(path, displayPath)
     }
 
     private fun ChannelSftp.resolveConflict(path: String): String {

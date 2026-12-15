@@ -32,7 +32,7 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.uuid.Uuid
 
 /** 用户迟迟不处理时自动取消，避免工具调用无限挂起。 */
-private val ELICITATION_TIMEOUT = 10.minutes
+internal val ELICITATION_TIMEOUT = 10.minutes
 
 /**
  * MCP Server 在工具调用中途请求用户补充信息（elicitation）。

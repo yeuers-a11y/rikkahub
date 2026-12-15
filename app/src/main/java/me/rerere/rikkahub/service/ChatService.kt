@@ -8,6 +8,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,7 +17,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -56,6 +59,7 @@ import me.rerere.rikkahub.data.model.getStoredAssistantOf
 import me.rerere.rikkahub.data.model.isAwaitingToolApproval
 import me.rerere.rikkahub.data.model.lastContextTokens
 import me.rerere.rikkahub.data.model.localFileUrls
+import me.rerere.rikkahub.data.model.markReplyInterrupted
 import me.rerere.rikkahub.data.model.replaceUserRegexes
 import me.rerere.rikkahub.data.model.resumedAfterError
 import me.rerere.rikkahub.data.model.selectBranch
@@ -70,6 +74,7 @@ import me.rerere.rikkahub.data.repository.FolderRepository
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.time.Duration.Companion.minutes
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatService"
@@ -91,7 +96,11 @@ class ChatService(
     private val draftStore: ChatDraftStore,
     private val codeModeSessionManager: CodeModeSessionManager,
     private val toolOutputStore: ToolOutputStore,
+    private val userRequestNotifier: UserRequestNotifier,
 ) {
+    // 只对这次安装有意义，不跟着系统备份迁移到别的手机上
+    private val activeTurns = ActiveTurns(context.noBackupFilesDir.resolve("active_turns"))
+
     private val compressor = ConversationCompressor(
         context = context,
         settingsStore = settingsStore,
@@ -106,6 +115,7 @@ class ChatService(
         requestFactory = requestFactory,
         mcpManager = mcpManager,
         compressor = compressor,
+        activeTurns = activeTurns,
         reportError = { error, conversationId, title -> addError(error, conversationId, title = title) },
         onTurnCompleted = { session, turn ->
             sessionManager.launchWithSession(session.id) { generateTitle(session.id) }
@@ -125,13 +135,21 @@ class ChatService(
             if (previous == null && !conversationRepo.existsConversationById(current.id)) {
                 conversationRepo.insertConversation(current)
             } else {
-                conversationRepo.updateConversation(current)
+                conversationRepo.updateConversation(current, previous)
             }
-            if (previous != null && previous.messageNodes !== current.messageNodes) {
+            backgroundShellManager.onConversationSaved(current)
+            userRequestNotifier.onConversationChanged(current)
+            if (previous == null || previous.messageNodes === current.messageNodes) return
+            // 会话已经保存好了，清理失败只会留下用不到的文件和收藏，不能当成没保存上
+            try {
                 withContext(Dispatchers.IO) { deleteUnreferencedFiles(previous, current) }
                 val currentNodeIds = current.messageNodes.mapTo(HashSet()) { it.id }
                 val removedNodeIds = previous.messageNodes.map { it.id }.filterNot { it in currentNodeIds }
                 if (removedNodeIds.isNotEmpty()) conversationRepo.deleteNodeFavorites(current.id, removedNodeIds)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to clean up after saving ${current.id}", e)
             }
         }
     }
@@ -202,6 +220,7 @@ class ChatService(
                 }
             }
         }
+        appScope.launch { markInterruptedReplies() }
         appScope.launch {
             settingsStore.settingsFlow.collect { settings ->
                 if (settings.init || settings.assistants.isEmpty()) return@collect
@@ -219,6 +238,34 @@ class ChatService(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /** 上次运行时没生成完、应用就被杀了的回复：在末尾说明情况，用户可以从断点继续 */
+    private suspend fun markInterruptedReplies() {
+        activeTurns.takeInterrupted().forEach { turn ->
+            Log.i(TAG, "markInterruptedReplies: ${turn.conversationId}")
+            try {
+                withLoadedSession(turn.conversationId, createIfMissing = false) { session ->
+                    val marked = synchronized(session) {
+                        // 应用刚打开用户就接着聊了，这条回复不再是最新的
+                        if (session.getJob() != null) return@synchronized null
+                        session.tryUpdate { conversation ->
+                            conversation.markReplyInterrupted(
+                                replyNodeId = turn.replyNodeId,
+                                replyMessageId = turn.replyMessageIdIn(conversation),
+                                feedback = context.getString(R.string.chat_generation_feedback_interrupted),
+                            )
+                        }
+                    }
+                    if (marked != null) session.flush()
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // 会话已经删除，或者读不出来
+                Log.w(TAG, "Failed to mark interrupted reply in ${turn.conversationId}", e)
             }
         }
     }
@@ -284,13 +331,29 @@ class ChatService(
                 conversationId = conversationId,
                 activity = activity,
             )
+            val keepAwake = launch { keepAwakeWhileProgressing(sessionManager.getOrCreate(conversationId)) }
             try {
                 block()
             } finally {
+                keepAwake.cancel()
                 if (foregroundStarted) {
                     ChatGenerationForegroundService.release(context, generationId)
                 }
             }
+        }
+    }
+
+    /** 生成期间让 CPU 在息屏后继续运行；太久没有任何进展（多半在等用户确认）就放开，有进展了再接着保持 */
+    private suspend fun keepAwakeWhileProgressing(session: ConversationSession) {
+        val keepAwake = KeepAwake(context, "generation", timeoutMillis = 30.minutes.inWholeMilliseconds)
+        try {
+            merge(session.state, session.processingStatus).conflate().collect {
+                keepAwake.acquire()
+                // 流式输出时每秒变化很多次，不用每次都续
+                delay(1.minutes)
+            }
+        } finally {
+            keepAwake.release()
         }
     }
 
@@ -302,6 +365,7 @@ class ChatService(
 
     suspend fun initializeConversation(conversationId: Uuid) {
         withLoadedSession(conversationId) { session ->
+            userRequestNotifier.onConversationChanged(session.state.value)
             settingsStore.selectAssistant(session.state.value.assistantId)
         }
     }
@@ -379,8 +443,11 @@ class ChatService(
 
     /** 删除收件箱里的一项：用户输入连同只被它引用的附件一起删，通知直接丢弃 */
     fun removeInboxItem(conversationId: Uuid, itemId: Uuid) {
-        (sessionManager.get(conversationId)?.inbox?.remove(itemId) as? QueuedMessage)
-            ?.let(::cleanupQueuedAttachments)
+        when (val removed = sessionManager.get(conversationId)?.inbox?.remove(itemId)) {
+            is QueuedMessage -> cleanupQueuedAttachments(removed)
+            is QueuedNotice -> backgroundShellManager.onNoticeDiscarded(removed.key)
+            null -> Unit
+        }
         dispatchInbox(conversationId)
     }
 
@@ -1060,11 +1127,12 @@ class ChatService(
         val session = sessionManager.getOrCreate(conversationId)
         discardQueuedMessages(session)
         session.replace(newConversation(conversationId), existsInDatabase = false) { previous ->
-            conversationRepo.getConversationById(conversationId)?.let { conversationRepo.deleteConversation(it) }
+            conversationRepo.deleteConversation(conversationId)
             // 数据库那份不知道只在内存里出现过的附件
             previous?.let { filesManager.deleteChatFiles(it.files) }
         }
         sessionManager.removeIfIdle(session)
+        userRequestNotifier.onConversationDeleted(conversationId)
         draftStore.discard(conversationId)
         _conversationDeletedFlow.emit(conversationId)
         // 后台命令与常驻代码模式 Worker 随会话一起终止, 撤销删除也不会恢复; 终止不阻塞删除

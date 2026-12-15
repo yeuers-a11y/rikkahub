@@ -122,9 +122,13 @@ class ConversationSession(
                 return@withLock latest
             }
             val current = update(store.prepareWrite())
-            store.write(previous = lastWritten.takeIf { existsInDatabase }, current = current)
-            lastWritten = current
-            existsInDatabase = true
+            // 落库只写和 lastWritten 不同的部分，所以写完必须记下来，中途取消也一样：
+            // 漏记的话，之后改回原样的内容会被当成没变化，数据库里就留着中间那个版本
+            withContext(NonCancellable) {
+                store.write(previous = lastWritten.takeIf { existsInDatabase }, current = current)
+                lastWritten = current
+                existsInDatabase = true
+            }
             current
         }
     }

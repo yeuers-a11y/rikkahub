@@ -443,7 +443,7 @@ object ShellToolUI : ToolUIRenderer {
     }
 }
 
-/** 后台命令的实时状态; 任务只存在内存里, 应用重启后查不到时只显示任务 ID */
+/** 后台命令的实时状态; 应用重启前就已经结束的查不到了, 只显示任务 ID */
 @Composable
 private fun BackgroundTaskStatus(taskId: String, style: androidx.compose.ui.text.TextStyle) {
     val manager = koinInject<BackgroundShellManager>()
@@ -453,7 +453,12 @@ private fun BackgroundTaskStatus(taskId: String, style: androidx.compose.ui.text
     Text(
         text = when (task?.status) {
             BackgroundShellStatus.RUNNING -> stringResource(R.string.tool_ui_shell_background_running, taskId)
-            BackgroundShellStatus.EXITED -> stringResource(R.string.tool_ui_shell_exit, "${task.exitCode}") + " · $taskId"
+            BackgroundShellStatus.EXITED -> if (task.exitCode != null) {
+                stringResource(R.string.tool_ui_shell_exit, "${task.exitCode}") + " · $taskId"
+            } else {
+                stringResource(R.string.background_tasks_status_lost) + " · $taskId"
+            }
+
             BackgroundShellStatus.KILLED -> stringResource(R.string.tool_ui_shell_background_stopped, taskId)
             null -> stringResource(R.string.tool_ui_shell_background, taskId)
         },

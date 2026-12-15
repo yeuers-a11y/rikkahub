@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
+import me.rerere.ai.agent.RetryAttempt
 import me.rerere.ai.agent.withRetry
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Modality
@@ -24,6 +25,8 @@ import me.rerere.rikkahub.data.ai.retryPolicy
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
+import me.rerere.rikkahub.service.NetworkState
+import me.rerere.rikkahub.service.chatRetryStatus
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.get
 import java.io.File
@@ -71,7 +74,11 @@ object OcrTransformer : MessageLocalTransformer, KoinComponent {
                         parts = message.parts.map { part ->
                             when {
                                 part is UIMessagePart.Image && part.url.startsWith("file:") -> {
-                                    UIMessagePart.Text(performOcr(part))
+                                    UIMessagePart.Text(
+                                        performOcr(part) {
+                                            ctx.processingStatus.value = chatRetryStatus(ctx.context, it)
+                                        }
+                                    )
                                 }
 
                                 else -> part
@@ -85,7 +92,10 @@ object OcrTransformer : MessageLocalTransformer, KoinComponent {
         }
     }
 
-    suspend fun performOcr(part: UIMessagePart.Image): String = runCatching {
+    private suspend fun performOcr(
+        part: UIMessagePart.Image,
+        onRetry: (RetryAttempt) -> Unit,
+    ): String = runCatching {
         // Check cache first
         cache.get(part.url)?.let { cachedResult ->
             Log.i(TAG, "performOcr: Using cached result for ${part.url}")
@@ -99,10 +109,13 @@ object OcrTransformer : MessageLocalTransformer, KoinComponent {
             get<ProviderManager>().getProviderByType(providerSetting),
             UsageTag(UsageSource.OCR),
         )
-        // 识别失败时模型只能看到一句错误占位，图片的信息就丢了；和对话请求一样按设置自动重试
+        // 识别失败时模型只能看到一句错误占位，图片的信息就丢了；和对话请求一样按设置自动重试，断网时等恢复
         val result = withRetry(
-            policy = settings.retryPolicy(),
-            onRetry = { Log.w(TAG, "performOcr failed, retrying in ${it.delay}", it.cause) },
+            policy = settings.retryPolicy(get<NetworkState>()),
+            onRetry = {
+                Log.w(TAG, "performOcr failed, retrying in ${it.delay}", it.cause)
+                onRetry(it)
+            },
         ) {
             provider.generateText(
                 providerSetting = providerSetting,

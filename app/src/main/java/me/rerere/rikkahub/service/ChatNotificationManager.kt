@@ -5,11 +5,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.ProcessLifecycleOwner
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.AppScope
@@ -31,32 +27,23 @@ import kotlin.uuid.Uuid
 // notify() 是 binder IPC 且系统本身会对高频更新限流，必须在应用侧节流
 private const val LIVE_UPDATE_NOTIFICATION_THROTTLE_MS = 1000L
 
+// 完成通知每个会话一条，用会话 id 作标签区分
+private const val COMPLETED_NOTIFICATION_ID = 1
+
 /**
  * 订阅 [AppEventBus] 上的聊天生成事件，负责后台生成相关的系统通知
- * （Live Update 进度通知和生成完成通知）。
+ * （Live Update 进度通知和生成完成通知）。停下来等用户处理时的提醒见 [UserRequestNotifier]。
  */
 class ChatNotificationManager(
     private val context: Application,
     appScope: AppScope,
     eventBus: AppEventBus,
     private val settingsStore: SettingsStore,
+    private val presence: ChatPresence,
 ) {
-    private val isForeground = MutableStateFlow(false)
     private val liveUpdateLastSentAt = ConcurrentHashMap<Uuid, Long>()
 
     init {
-        // ProcessLifecycleOwner 要求在主线程注册观察者
-        appScope.launch {
-            ProcessLifecycleOwner.get().lifecycle.addObserver(
-                LifecycleEventObserver { _, event ->
-                    when (event) {
-                        Lifecycle.Event.ON_START -> isForeground.value = true
-                        Lifecycle.Event.ON_STOP -> isForeground.value = false
-                        else -> {}
-                    }
-                }
-            )
-        }
         appScope.launch(Dispatchers.Default) {
             eventBus.events.collect { event ->
                 when (event) {
@@ -66,10 +53,16 @@ class ChatNotificationManager(
                 }
             }
         }
+        appScope.launch(Dispatchers.Default) {
+            // 已经打开会话看到回复了，不管是不是从通知点进来的
+            presence.openedConversations.collect { opened ->
+                opened.forEach { context.cancelNotification(COMPLETED_NOTIFICATION_ID, tag = it.toString()) }
+            }
+        }
     }
 
     private fun handleGenerationUpdate(event: AppEvent.ChatGenerationUpdate) {
-        if (isForeground.value) return
+        if (presence.isForeground.value) return
         val displaySetting = settingsStore.settingsFlow.value.displaySetting
         if (!displaySetting.enableNotificationOnMessageGeneration) return
         if (!displaySetting.enableLiveUpdateNotification) return
@@ -86,7 +79,7 @@ class ChatNotificationManager(
         cancelLiveUpdateNotification(event.conversationId)
 
         val contentPreview = event.contentPreview ?: return
-        if (isForeground.value) return
+        if (presence.isForeground.value) return
         if (!settingsStore.settingsFlow.value.displaySetting.enableNotificationOnMessageGeneration) return
         sendGenerationDoneNotification(event.conversationId, event.senderName, contentPreview)
     }
@@ -98,7 +91,8 @@ class ChatNotificationManager(
     ) {
         context.sendNotification(
             channelId = CHAT_COMPLETED_NOTIFICATION_CHANNEL_ID,
-            notificationId = 1
+            notificationId = COMPLETED_NOTIFICATION_ID,
+            tag = conversationId.toString(),
         ) {
             title = senderName
             content = contentPreview

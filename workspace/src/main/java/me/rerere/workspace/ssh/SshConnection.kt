@@ -35,6 +35,7 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 
@@ -47,6 +48,7 @@ import java.util.concurrent.locks.ReentrantLock
 internal class SshConnection private constructor(
     val config: SshConnectionConfig,
     private val session: Session,
+    private val transport: Socket,
     val hostKey: SshHostKey,
     private val channelTimeoutMillis: Int,
     maxConcurrentChannels: Int,
@@ -164,11 +166,13 @@ internal class SshConnection private constructor(
                 }
                 val finished = channel.isClosed
                 if (!finished) {
-                    channel.kill()
+                    abandon(channel)
                 }
                 stdinWriter?.join(1_000)
                 stdout.join(1_000)
                 stderr.join(1_000)
+                // 读完输出再断开, 没结束的已经由 abandon 断开
+                if (finished) channel.disconnect()
                 return WorkspaceCommandResult(
                     exitCode = if (finished) channel.exitStatus else -1,
                     stdout = stdout.text(),
@@ -178,13 +182,8 @@ internal class SshConnection private constructor(
                 )
             } catch (e: InterruptedException) {
                 // 协程取消时 runInterruptible 会中断这里的等待, 关掉 channel 避免命令继续执行
-                channel.kill()
-                stdinWriter?.join(1_000)
-                stdout.join(1_000)
-                stderr.join(1_000)
+                abandon(channel)
                 throw e
-            } finally {
-                channel.disconnect()
             }
         } finally {
             if (!bypassSlotLimit) channelSlots.release()
@@ -307,8 +306,10 @@ internal class SshConnection private constructor(
         }
     }
 
-    // 不等 SFTP 锁: 断开 session 会关闭所有 channel, 卡住的 SFTP 操作随之失败并释放锁
+    // 不等 SFTP 锁: 断开 session 会关闭所有 channel, 卡住的 SFTP 操作随之失败并释放锁。
+    // 先关 socket: 网络不通时写 socket 的线程会占着 JSch 的锁一直卡住, 断开 session 也要等这把锁
     override fun close() {
+        runCatching { transport.close() }
         session.disconnect()
     }
 
@@ -401,6 +402,27 @@ internal class SshConnection private constructor(
         )
     }
 
+    /**
+     * 关掉命令还没结束的 channel, 最多等 [ABANDON_WAIT_MS]: JSch 会等服务器回应 signal 请求,
+     * 网络不通时要等到超时, 这些留在后台等, 不让取消跟着卡住。
+     */
+    private fun abandon(channel: ChannelExec) {
+        val closing = CompletableFuture.runAsync({ channel.kill() }, blockingSteps)
+        try {
+            closing.get(ABANDON_WAIT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: TimeoutException) {
+            blockingSteps.execute {
+                try {
+                    closing.get(channelTimeoutMillis * 2L, TimeUnit.MILLISECONDS)
+                } catch (_: TimeoutException) {
+                    // 等回应的时间也过了还没关掉, 是写 socket 的线程卡住了: 它占着 JSch 的锁,
+                    // 这条连接上的其他操作和 keepalive 都发不出去, 不断开就会一直卡下去
+                    close()
+                }
+            }
+        }
+    }
+
     // 不少 sshd 不处理 signal 请求, 断开 channel 后远程进程会在下次读写管道时退出
     private fun ChannelExec.kill() {
         runCatching { sendSignal("KILL") }
@@ -430,6 +452,7 @@ internal class SshConnection private constructor(
         private const val CHANNEL_OPEN_RETRY_BASE_DELAY_MS = 200L
         private const val RETRY_JITTER_MAX_MS = 150L
         private const val EXEC_POLL_INTERVAL_MS = 20L
+        private const val ABANDON_WAIT_MS = 1_000L
         private const val SHELL_DETECT_TIMEOUT_MS = 15_000L
         private const val TERMINAL_TYPE = "xterm-256color"
 
@@ -481,12 +504,13 @@ internal class SshConnection private constructor(
                 try {
                     // 隧道的读超时同时充当握手超时 (直连时是 CONNECT_TIMEOUT_MS) 和 keepalive 间隔, 两者一致
                     proxy = jumpJsch?.let { (endpoint, jsch) ->
-                        JumpHostProxy(connectSession(endpoint, jsch, proxy = null).session, KEEPALIVE_INTERVAL_MS.toLong())
+                        JumpHostProxy(connectSession(endpoint, jsch, proxy = null), KEEPALIVE_INTERVAL_MS.toLong())
                     }
                     val connected = connectSession(target, targetJsch, proxy)
                     return SshConnection(
                         config = config,
                         session = connected.session,
+                        transport = connected.transport,
                         hostKey = connected.hostKey,
                         channelTimeoutMillis = channelTimeoutMillis,
                         maxConcurrentChannels = maxConcurrentChannels,
@@ -535,8 +559,9 @@ internal class SshConnection private constructor(
         }
 
         /** 建立 SSH 会话并完成主机密钥校验和认证; [proxy] 不为空时经它连接 */
-        private fun connectSession(endpoint: SshEndpoint, jsch: JSch, proxy: Proxy?): ConnectedSession {
+        private fun connectSession(endpoint: SshEndpoint, jsch: JSch, proxy: JumpHostProxy?): ConnectedSession {
             val hostKeys = TrustedHostKeyRepository(endpoint.hostKey, endpoint.jumpHost)
+            val socketFactory = KeepAliveSocketFactory(CONNECT_TIMEOUT_MS)
             val session = jsch.getSession(endpoint.username, endpoint.host, endpoint.port).apply {
                 setHostKeyRepository(hostKeys)
                 setConfig("StrictHostKeyChecking", "yes")
@@ -554,20 +579,21 @@ internal class SshConnection private constructor(
                 if (proxy != null) {
                     setProxy(proxy)
                 } else {
-                    setSocketFactory(KeepAliveSocketFactory(CONNECT_TIMEOUT_MS))
+                    setSocketFactory(socketFactory)
                 }
             }
             try {
                 session.connect(CONNECT_TIMEOUT_MS)
             } catch (e: JSchException) {
                 hostKeys.rejection?.let { throw it }
-                throw IOException("SSH connection to ${endpoint.label} failed: ${e.message}", e)
+                val message = "SSH connection to ${endpoint.label} failed: ${e.message}"
+                throw if (e.isAuthFailure()) SshAuthException(message, e) else IOException(message, e)
             }
             val hostKey = hostKeys.presented ?: run {
                 session.disconnect()
                 throw IOException("SSH server ${endpoint.label} did not present a host key")
             }
-            return ConnectedSession(session, hostKey)
+            return ConnectedSession(session, hostKey, proxy?.transport ?: socketFactory.socket)
         }
 
         /** 用一条临时连接验证配置, 并取回远程环境的基本信息 */
@@ -605,7 +631,8 @@ private class SshEndpoint(
         get() = if (jumpHost) "jump host $username@$host:$port" else "$username@$host:$port"
 }
 
-private class ConnectedSession(val session: Session, val hostKey: SshHostKey)
+/** [transport] 是本机连出去的那条 TCP 连接, 经跳板机时是到跳板机的 */
+private class ConnectedSession(val session: Session, val hostKey: SshHostKey, val transport: Socket)
 
 /**
  * 经跳板机的 direct-tcpip channel 连接目标主机, 目标会话断开时连同跳板机的会话一起断开;
@@ -615,7 +642,9 @@ private class ConnectedSession(val session: Session, val hostKey: SshHostKey)
  * 跳板机还在而目标主机失联时发现不了。所以接收数据的管道自带 [readTimeoutMillis] 读超时,
  * 抛出的 [SocketTimeoutException] 在 JSch 看来和 socket 读超时一样: 握手时连接失败, 连上之后发送 keepalive。
  */
-private class JumpHostProxy(private val jumpSession: Session, readTimeoutMillis: Long) : Proxy {
+private class JumpHostProxy(jump: ConnectedSession, readTimeoutMillis: Long) : Proxy {
+    private val jumpSession = jump.session
+    val transport = jump.transport
     private val input = TunnelInputStream(readTimeoutMillis)
 
     @Volatile
@@ -741,8 +770,12 @@ internal class SshChannelOpenException(
 
 /** 为直连 TCP socket 开启 SO_KEEPALIVE, 同时保留明确的 TCP 建连超时 */
 private class KeepAliveSocketFactory(private val connectTimeoutMillis: Int) : SocketFactory {
+    /** 创建出来的 socket, 连接成功之后才能访问 */
+    lateinit var socket: Socket
+        private set
+
     override fun createSocket(host: String, port: Int): Socket {
-        val socket = Socket()
+        socket = Socket()
         try {
             socket.keepAlive = true
             socket.connect(InetSocketAddress(host, port), connectTimeoutMillis)
@@ -763,16 +796,13 @@ private class KeepAliveSocketFactory(private val connectTimeoutMillis: Int) : So
  * 排除主机密钥拒绝、认证失败、用户取消以及跳板机明确拒绝转发等确定性错误。
  */
 private fun Throwable.isRetryableConnectFailure(): Boolean {
-    if (this is SshUnknownHostKeyException || this is SshHostKeyChangedException) return false
+    if (this is SshUnknownHostKeyException || this is SshHostKeyChangedException || this is SshAuthException) return false
     if (isInterruption()) return false
     val messages = generateSequence(this) { it.cause }
         .mapNotNull { it.message?.lowercase() }
         .toList()
     if (messages.any { msg ->
-            "auth fail" in msg ||
-                "auth cancel" in msg ||
-                "userauth fail" in msg ||
-                "administratively prohibited" in msg ||
+            "administratively prohibited" in msg ||
                 "open failed" in msg ||
                 "unknownhost" in msg ||
                 "nodename nor servname" in msg
@@ -782,6 +812,11 @@ private fun Throwable.isRetryableConnectFailure(): Boolean {
     }
     return true
 }
+
+// JSch 没有给认证失败单独的公开异常类型, 只能看消息
+private fun JSchException.isAuthFailure(): Boolean = message?.lowercase()?.let { msg ->
+    listOf("auth fail", "auth cancel", "userauth fail", "too many authentication failures").any { it in msg }
+} == true
 
 // JSch 等服务器回应时会吞掉线程中断, 这类步骤放到这里的线程上执行, 见 awaitInterruptibly
 private val blockingSteps: ExecutorService = Executors.newCachedThreadPool { runnable ->

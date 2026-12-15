@@ -158,6 +158,48 @@ internal fun Conversation.appendAssistantErrorFeedback(
     return upsertMessage(replyNodeId, updatedMessage) to updatedMessage
 }
 
+/**
+ * 生成到一半应用被杀：在那条回复末尾说明没有完成，之后和生成失败一样可以「继续」或重新生成。
+ *
+ * [replyMessageId] 为 null 表示这条回复还没有内容存下来，这时新建一条只有说明的回复。
+ * 回复该在的位置已经接着别的内容时返回 null。
+ */
+internal fun Conversation.markReplyInterrupted(
+    replyNodeId: Uuid,
+    replyMessageId: Uuid?,
+    feedback: String,
+): Conversation? {
+    val node = messageNodes.find { it.id == replyNodeId }
+    if (node == null && messageNodes.lastOrNull()?.role != MessageRole.USER) return null
+    val reply = node?.messages?.find { it.id == replyMessageId }
+    val conversation = if (reply == null) {
+        this
+    } else {
+        upsertMessage(replyNodeId, reply.finishPendingTools(::interruptRunningTool))
+    }
+    return conversation.appendAssistantErrorFeedback(
+        replyNodeId = replyNodeId,
+        targetMessageId = replyMessageId,
+        modelId = null,
+        errorFeedback = feedback,
+        toolFailureReason = "the app was closed",
+    ).first
+}
+
+// 已经开始执行的工具不知道做到了哪一步，「继续」时保留它，让模型先确认再决定要不要重做
+private fun interruptRunningTool(tool: UIMessagePart.Tool): UIMessagePart.Tool {
+    val startedAt = tool.startedAt ?: return tool
+    return tool.copy(
+        output = listOf(
+            UIMessagePart.Text(
+                """{"status":"interrupted","error":"The app was closed while this tool was running, so its result """ +
+                    """is lost. It may have partially or fully taken effect; check before running it again."}"""
+            )
+        ),
+        finishedAt = tool.finishedAt ?: startedAt,
+    )
+}
+
 /** 标记「这段文本是生成失败的错误反馈」的 metadata 键：只给用户看，组装请求时会被剔除 */
 private const val ERROR_FEEDBACK_METADATA_KEY = "rikkahub_error_feedback"
 

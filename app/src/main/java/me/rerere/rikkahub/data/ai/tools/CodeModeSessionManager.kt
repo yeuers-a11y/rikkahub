@@ -41,6 +41,7 @@ internal data class CodeModeSessionKey(
  * - 按 `(conversationId, workspaceId, language, cwd)` 复用常驻 Python 3 / Node.js 进程，跨轮保留变量、import 与内存数据；
  * - 每个会话键持有专属 [Mutex]，保证同一 Worker 上的 `exec` 严格串行，防止管道串帧；
  * - 超时、取消或进程异常退出时自动强杀并清理坏进程，下一次调用透明重建并在返回体标注 `sessionReset=true`；
+ * - 闲置超过 [PROBE_IDLE_MS] 的 Worker 复用前先确认它还有回应，连接已经断了的同样透明重建；
  * - 后台定时回收超过 [idleTimeoutMs]（默认 5 分钟）未活动的 Worker，对话/工作区销毁时立即释放。
  */
 class CodeModeSessionManager(
@@ -48,6 +49,7 @@ class CodeModeSessionManager(
     private val reaperIntervalMs: Long = DEFAULT_REAPER_INTERVAL_MS,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val maxWorkersPerWorkspace: Int = DEFAULT_MAX_WORKERS_PER_WORKSPACE,
+    private val probeTimeoutMs: Long = DEFAULT_PROBE_TIMEOUT_MS,
 ) {
     private val workers = ConcurrentHashMap<CodeModeSessionKey, ManagedWorker>()
     private val keyLocks = ConcurrentHashMap<CodeModeSessionKey, Mutex>()
@@ -320,6 +322,15 @@ class CodeModeSessionManager(
                 if (resetReason == null) resetReason = "worker_restarted"
             }
 
+            // 应用在后台被冻结时系统会断开它的连接，远程的 Worker 随之退出，而恢复后的第一次写入往往不报错。
+            // 代码发出去再发现断了就说不清执行过没有，所以先确认它还有回应
+            if (worker != null && clockMs() - worker.lastUsedAtMs >= PROBE_IDLE_MS && !isResponsive(worker)) {
+                workers.remove(key, worker)
+                worker.forceClose()
+                worker = null
+                if (resetReason == null) resetReason = "worker_exited"
+            }
+
             if (worker == null) {
                 makeRoomForWorker(key)
                 worker = spawnWorker(
@@ -432,6 +443,36 @@ class CodeModeSessionManager(
         }
     }
 
+    /** 让空闲的 [worker] 执行一段空代码。连接断了时读到结尾，网络不通时等到超时，超时会关掉它 */
+    private suspend fun isResponsive(worker: ManagedWorker): Boolean {
+        val execId = "p${execCounter.incrementAndGet()}"
+        val sent = withContext(Dispatchers.IO) {
+            worker.sendLine(buildJsonObject {
+                put("type", "exec")
+                put("execId", execId)
+                put("code", "")
+            })
+        }
+        return sent && CodeModeBridge.runRpcLoop(
+            expectedExecId = execId,
+            language = worker.key.language,
+            cwd = worker.key.cwd,
+            workspaceDir = null,
+            timeoutMillis = probeTimeoutMs,
+            allowedTools = emptyMap(),
+            maxToolCalls = 0,
+            catalogState = null,
+            conversationId = null,
+            onLiveState = null,
+            onEmit = null,
+            requestApproval = null,
+            reader = worker.reader,
+            sendLine = { worker.sendLine(it) },
+            onAbort = { worker.forceClose() },
+            snapshotStderr = { "" },
+        ).ok
+    }
+
     private suspend fun spawnWorker(
         key: CodeModeSessionKey,
         workspaceDir: String?,
@@ -468,6 +509,10 @@ class CodeModeSessionManager(
     companion object {
         const val DEFAULT_IDLE_TIMEOUT_MS = 5 * 60 * 1000L
         const val DEFAULT_REAPER_INTERVAL_MS = 60 * 1000L
+        const val DEFAULT_PROBE_TIMEOUT_MS = 5_000L
+
+        // 应用退到后台十秒左右就可能被冻结；连着执行时不用多一次往返
+        private const val PROBE_IDLE_MS = 10_000L
 
         /** 单个工作区同时保留的常驻 Worker 上限，需小于 SSH 连接的常驻 channel 限额，给终端留出余量 */
         const val DEFAULT_MAX_WORKERS_PER_WORKSPACE = 4

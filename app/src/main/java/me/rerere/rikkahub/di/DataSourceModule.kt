@@ -41,8 +41,10 @@ import me.rerere.rikkahub.data.remote.config.RemoteWorkspaceApplier
 import me.rerere.rikkahub.data.sync.BackupManager
 import me.rerere.rikkahub.data.sync.S3Sync
 import me.rerere.rikkahub.data.sync.webdav.WebDavSync
+import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.service.memoryDreamKeepAlive
 import me.rerere.search.SearchService
+import me.rerere.workspace.ssh.SshConnectionPool
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
 import org.koin.core.qualifier.named
@@ -270,7 +272,10 @@ val dataSourceModule = module {
     single {
         RemoteWorkspaceApplier(
             dao = get(),
-            sshPool = get(),
+            onConnectionInvalidated = { id ->
+                get<SshConnectionPool>().close(id)
+                get<BackgroundShellManager>().onWorkspaceChanged(id)
+            },
         )
     }
 

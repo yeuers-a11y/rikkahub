@@ -31,3 +31,9 @@ data class MessageNodeEntity(
     @ColumnInfo("select_index")
     val selectIndex: Int
 )
+
+/** 节点在会话里的位置，查询时不取消息内容 */
+data class MessageNodePosition(
+    val id: String,
+    val nodeIndex: Int,
+)

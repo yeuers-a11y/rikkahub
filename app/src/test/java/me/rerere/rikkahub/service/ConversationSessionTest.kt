@@ -715,4 +715,32 @@ class ConversationSessionTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun `cancelling a flush midway still records what was written`() = runBlocking {
+        val id = Uuid.random()
+        val store = FakeConversationStore(Conversation.ofId(id).updateCurrentMessages(listOf(UIMessage.user("a"))))
+        val session = ConversationSession(id, Conversation.ofId(id), this, store, {})
+        session.initialize(load = { store.persisted })
+        val original = session.state.value
+        val writing = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        store.beforeWrite = {
+            writing.complete(Unit)
+            release.await()
+        }
+
+        session.update { it.copy(title = "changed") }
+        val job = launch { session.flush() }
+        writing.await()
+        job.cancel()
+        release.complete(Unit)
+        job.join()
+
+        // 下一次落库只写与上一次的差异，上一次写到哪里必须记对
+        store.beforeWrite = {}
+        session.update { it.copy(title = original.title) }
+        session.flush()
+        assertEquals("changed", store.writes.last().first?.title)
+    }
 }

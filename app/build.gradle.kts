@@ -104,6 +104,10 @@ android {
         compose = true
         buildConfig = true
     }
+    testOptions {
+        // 单测里 android.util.Log 这类调用直接返回默认值，不抛 "not mocked"
+        unitTests.isReturnDefaultValues = true
+    }
     sourceSets {
         getByName("androidTest").assets.srcDirs("$projectDir/schemas")
     }

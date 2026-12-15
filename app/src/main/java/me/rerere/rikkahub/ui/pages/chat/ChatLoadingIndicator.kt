@@ -46,8 +46,8 @@ import me.rerere.rikkahub.data.ai.tools.MemoryToolNames
 import me.rerere.rikkahub.data.ai.tools.SEARCH_TOOLS_NAME
 import me.rerere.rikkahub.data.ai.tools.USE_MCP_SKILL_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.WORKSPACE_SEND_FILE_TOOL_NAME
+import me.rerere.rikkahub.data.ai.tools.formatDisplayToolName
 import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
-import me.rerere.rikkahub.ui.components.message.tools.formatDisplayToolName
 import me.rerere.rikkahub.ui.modifier.shimmer
 
 /**
