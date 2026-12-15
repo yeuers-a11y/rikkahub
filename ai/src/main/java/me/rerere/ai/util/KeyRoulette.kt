@@ -17,7 +17,7 @@ interface KeyRoulette {
      */
     fun next(keys: String, providerId: String = "", stickyKey: String? = null): String
 
-    /** 标记某个 Key 在本进程内短暂故障（如 401/403/429/5xx），冷却期内粘性选择会自动切到下一个 Key */
+    /** 标记某个 Key 在本进程内短暂故障（见 [shouldMarkKeyFailed]），冷却期内粘性选择会自动切到下一个 Key */
     fun markFailed(providerId: String, key: String) {}
 
     companion object {
@@ -66,8 +66,23 @@ private fun stableKeyIndex(seed: String, size: Int): Int {
     return value % size
 }
 
-internal fun shouldMarkKeyFailed(httpStatus: Int): Boolean =
-    httpStatus == 401 || httpStatus == 403 || httpStatus == 429 || httpStatus >= 500
+// 有些厂商把 Key 无效、过期或欠费报成 400，只能从错误内容里认：前三个是 Gemini，最后一个是 Anthropic
+private val KEY_FAILURE_MARKERS = listOf(
+    "API_KEY_INVALID",
+    "API key not valid",
+    "API key expired",
+    "credit balance is too low",
+)
+
+/**
+ * 这次 HTTP 失败换一个 Key 是否可能成功。粘性选择每次都会选中同一个 Key，漏判会让会话一直卡在坏 Key 上；
+ * 普通的 400（参数错误）和 Key 无关，不能算，否则会无谓地打碎缓存。
+ */
+internal fun shouldMarkKeyFailed(httpStatus: Int, errorBody: String? = null): Boolean = when (httpStatus) {
+    401, 402, 403, 429 -> true
+    400 -> errorBody != null && KEY_FAILURE_MARKERS.any { errorBody.contains(it, ignoreCase = true) }
+    else -> httpStatus >= 500
+}
 
 private class StickyFailureTracker(
     private val cooldownMs: Long = FAILED_KEY_COOLDOWN_MS,

@@ -1,6 +1,19 @@
 package me.rerere.rikkahub.data.ai.tools
 
 import com.sun.net.httpserver.HttpServer
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.SocketTimeoutException
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.zip.GZIPOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import kotlin.time.TimeSource
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
@@ -24,8 +37,8 @@ import me.rerere.ai.core.toErrorMessageParts
 import me.rerere.ai.ui.CodeModeMetadata
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
-import me.rerere.rikkahub.data.ai.mcp.McpToolAnnotations
 import me.rerere.rikkahub.data.ai.mcp.McpClientUnavailableException
+import me.rerere.rikkahub.data.ai.mcp.McpToolAnnotations
 import me.rerere.rikkahub.data.ai.mcp.buildMcpToolErrorException
 import me.rerere.rikkahub.data.ai.mcp.classifyMcpCallFailure
 import me.rerere.rikkahub.utils.JsonInstant
@@ -39,19 +52,6 @@ import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
-import java.io.ByteArrayOutputStream
-import java.io.File
-import java.io.IOException
-import java.net.InetSocketAddress
-import java.net.SocketTimeoutException
-import java.util.Collections
-import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicInteger
-import java.util.zip.GZIPOutputStream
-import java.util.zip.ZipEntry
-import java.util.zip.ZipOutputStream
-import kotlin.time.TimeSource
-import kotlin.uuid.Uuid
 
 class CodeModeBridgeTest {
     @get:Rule
@@ -1686,5 +1686,58 @@ class CodeModeBridgeTest {
             liveStates.any { it.activeToolCount > 1 },
         )
         assertEquals(0, inFlight.get())
+    }
+
+    @Test
+    fun `compactOversizedFields bounds huge errors and failed call details`() = runBlocking {
+        val raw = CodeModeExecutionResult(
+            ok = false,
+            language = CodeModeLanguage.PYTHON,
+            stdout = "",
+            stderr = "",
+            result = JsonNull,
+            error = "Traceback" + "E".repeat(2_000_000) + "ValueError: tail",
+            toolCalls = List(50) { CodeModeToolTrace("mcp__fin__x", 1, ok = false, error = "x".repeat(16_000)) },
+        )
+
+        val part = raw.compactOversizedFields { _, text -> text }.toMessageParts().single() as UIMessagePart.Text
+
+        assertTrue("len=${part.text.length}", part.text.length <= CODE_MODE_ENVELOPE_BUDGET_CHARS)
+        val json = JsonInstant.parseToJsonElement(part.text).jsonObject
+        val error = json["error"]!!.jsonPrimitive.content
+        assertTrue(error.contains("Traceback"))
+        assertTrue(error.endsWith("ValueError: tail"))
+        assertEquals(10, json["failedToolCalls"]!!.jsonArray.size)
+        assertEquals(40, json["omittedFailedToolCalls"]!!.jsonPrimitive.int)
+        val traces = part.metadataAs<CodeModeMetadata>()!!.toolCalls!!
+        assertEquals(50, traces.size)
+        assertTrue(traces.all { it.error!!.length < 3_000 })
+    }
+
+    @Test
+    fun `stage_action rejects actions beyond the total size limit and keeps earlier ones`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+        val tool = Tool(name = "mcp__fin__post", description = "Post", execute = { emptyList() })
+        val result = CodeModeBridge.execute(
+            code = """
+                stage_action("mcp__fin__post", {"v": "x" * 100000})
+                code = None
+                try:
+                    stage_action("mcp__fin__post", {"v": "x" * 100000})
+                except ToolError as e:
+                    code = e.code
+                stage_action("mcp__fin__post", {"v": "small"})
+                code
+            """.trimIndent(),
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+            timeoutMillis = 15_000L,
+            allowedTools = mapOf(tool.name to tool),
+            startProcess = ::startHostProcess,
+        )
+
+        assertTrue("error=${result.error}", result.ok)
+        assertEquals("limit_exceeded", result.result.jsonPrimitive.content)
+        assertEquals(listOf(0, 1), result.stagedActions.map { it.index })
     }
 }

@@ -79,4 +79,22 @@ class KeyRouletteTest {
         assertFalse(shouldMarkKeyFailed(404))
         assertFalse(shouldMarkKeyFailed(422))
     }
+
+    @Test
+    fun `shouldMarkKeyFailed flags exhausted and invalid keys but not ordinary bad requests`() {
+        assertTrue(shouldMarkKeyFailed(402))
+        assertTrue(
+            shouldMarkKeyFailed(
+                400,
+                """{"error":{"code":400,"message":"API key not valid.","details":[{"reason":"API_KEY_INVALID"}]}}""",
+            )
+        )
+        assertTrue(
+            shouldMarkKeyFailed(
+                400,
+                """{"error":{"message":"Your credit balance is too low to access the Anthropic API."}}""",
+            )
+        )
+        assertFalse(shouldMarkKeyFailed(400, """{"error":{"message":"max_tokens is too large"}}"""))
+    }
 }

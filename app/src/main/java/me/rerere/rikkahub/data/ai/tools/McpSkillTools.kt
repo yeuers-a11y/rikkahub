@@ -32,6 +32,14 @@ internal data class McpSkillSource(
     val skills: List<McpSkill>,
 )
 
+/** 技能清单的组成：服务器、名称和技能 URI，不含会被 skills/get 改写的描述和文件清单 */
+internal fun mcpSkillSetKey(servers: List<McpServerConfig>): String = servers
+    .map { server ->
+        "${server.id}:${server.commonOptions.name}:${server.commonOptions.skills.map { it.uri }.sorted()}"
+    }
+    .sorted()
+    .joinToString(",")
+
 internal fun mcpSkillSources(servers: List<McpServerConfig>): List<McpSkillSource> {
     val byId = servers.associateBy { it.id }
     // 按服务器名、技能名和 URI 升序排列，保证 <available_mcp_skills> 和 enum 顺序确定，不破坏 Prompt Cache

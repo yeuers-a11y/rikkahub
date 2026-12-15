@@ -41,7 +41,7 @@ import kotlin.uuid.Uuid
 private const val TAG = "ChatToolFactory"
 
 // search_web 结果列表 UI 与引用跳转依赖完整 JSON；
-// code_execute 在 JSON 信封内部对超长 stdout/result/stderr 单独做索引/落盘压缩，不走外层文本截断，避免摧毁信封与 stagedActions
+// code_execute 在 JSON 信封内部按字段压缩（见 compactOversizedFields），不走外层文本截断，避免摧毁信封与 stagedActions
 private val TOOLS_WITHOUT_OUTPUT_TRUNCATION = setOf("search_web", CODE_EXECUTE_TOOL_NAME)
 private const val CODE_MODE_COMPACT_FIELD_FALLBACK_CHARS = 12 * 1024
 
@@ -91,13 +91,14 @@ class ChatToolFactory(
         }
 
         val mcpServerKey = assistant.mcpServers.map { it.toString() }.sorted().joinToString(",")
-        // 后台重连 syncTools 或 use_mcp_skill 拉取详情都会写回 settingsStore，缓存还热时冻结资源/技能清单，
-        // 避免中途增删工具或改写 <available_mcp_skills> 打碎 Prompt Cache
-        val resourceServers = promptFreezer.freeze("mcp_resource_servers:$mcpServerKey") {
-            mcpManager.getResourceServers(assistant)
-        }
-        val skillSources = promptFreezer.freeze("mcp_skills:$mcpServerKey") {
-            mcpSkillSources(mcpManager.getSkillServers(assistant))
+        // 资源工具的定义只用到服务器名，重连写回的其他字段不影响提示词，不需要冻结；
+        // 新服务器同步完成、用户停用或改名后要马上反映出来
+        val resourceServers = mcpManager.getResourceServers(assistant)
+        // use_mcp_skill 拉取详情会写回 settingsStore，缓存还热时沿用原来的描述，避免改写 <available_mcp_skills>；
+        // 服务器启停、改名或技能增减时重新计算
+        val skillServers = mcpManager.getSkillServers(assistant)
+        val skillSources = promptFreezer.freeze("mcp_skills:${mcpSkillSetKey(skillServers)}") {
+            mcpSkillSources(skillServers)
         }
         val baseTools = buildList {
             if (assistant.enableMemory) {
@@ -189,10 +190,11 @@ class ChatToolFactory(
             .map { (serverId, _, tool) -> "$serverId:${tool.name}" }
             .sorted()
             .joinToString(",")
-        // 只要启用的工具集合没变，缓存还热时沿用同一份 MCP 工具定义快照，防止后台重连时服务端微调顺序或描述打破缓存
+        // 只要启用的工具集合没变，缓存还热时沿用同一份 MCP 工具定义快照，防止后台重连时服务端微调顺序或描述打破缓存；
+        // 审批开关、服务器名和本地标注由用户或助手主动修改，始终取最新值
         val mcpTools = promptFreezer.freeze("mcp_tools:$mcpServerKey:$enabledMcpToolKey") {
             liveMcpTools
-        }
+        }.withLiveMcpState(liveMcpTools)
         val invalidNames = mcpTools
             .map { it.second }
             .distinct()
@@ -600,6 +602,21 @@ class ChatToolFactory(
         }
         val layout = workspaceRepository.layout(workspaceId) ?: return null
         return ReadyWorkspace(entity = workspace, layout = layout)
+    }
+}
+
+/** 冻结的工具定义（描述、schema、注解、顺序）配上 [live] 里最新的审批开关、服务器名和本地标注 */
+internal fun List<Triple<Uuid, String, McpTool>>.withLiveMcpState(
+    live: List<Triple<Uuid, String, McpTool>>,
+): List<Triple<Uuid, String, McpTool>> {
+    val liveByKey = live.associateBy { (serverId, _, tool) -> serverId to tool.name }
+    return mapNotNull { (serverId, _, frozen) ->
+        val (_, serverName, current) = liveByKey[serverId to frozen.name] ?: return@mapNotNull null
+        Triple(
+            serverId,
+            serverName,
+            frozen.copy(needsApproval = current.needsApproval, localMetadata = current.localMetadata),
+        )
     }
 }
 

@@ -88,7 +88,7 @@ internal class ResponsesEndpoint(
     // 构建请求时调用，负责请求头和鉴权；可挂起，以便先刷新 token
     val configureRequest: suspend Request.Builder.() -> Unit,
     /** HTTP 失败时回调（例如多 Key 粘性轮询标记该 Key 冷却） */
-    val onHttpFailure: (Int) -> Unit = {},
+    val onHttpFailure: (status: Int, errorBody: String?) -> Unit = { _, _ -> },
 )
 
 class ResponseAPI(
@@ -121,9 +121,9 @@ class ResponseAPI(
                 configureReferHeaders(baseUrl)
                 configureSessionHeaders(baseUrl, params.sessionId)
             },
-            onHttpFailure = { status ->
+            onHttpFailure = { status, errorBody ->
                 val key = selectedKey
-                if (key != null && shouldMarkKeyFailed(status)) {
+                if (key != null && shouldMarkKeyFailed(status, errorBody)) {
                     keyRoulette.markFailed(providerId, key)
                 }
             },
@@ -152,8 +152,9 @@ class ResponseAPI(
 
         client.newCall(request).awaitAndUse { response ->
             if (!response.isSuccessful) {
-                endpoint.onHttpFailure(response.code)
-                throw buildHttpFailureException(response, response.body.stringSafe())
+                val bodyRaw = response.body.stringSafe()
+                endpoint.onHttpFailure(response.code, bodyRaw)
+                throw buildHttpFailureException(response, bodyRaw)
             }
 
             val bodyStr = response.body.string()
@@ -212,10 +213,10 @@ class ResponseAPI(
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
                 t?.printStackTrace()
                 println("[onFailure] 发生错误: ${t?.javaClass?.name} ${t?.message} / $response")
-                if (response != null) endpoint.onHttpFailure(response.code)
+                val bodyRaw = response?.body?.stringSafe()
+                if (response != null) endpoint.onHttpFailure(response.code, bodyRaw)
 
                 val exception = try {
-                    val bodyRaw = response?.body?.stringSafe()
                     buildHttpFailureException(response, bodyRaw, t)
                 } catch (e: Throwable) {
                     t ?: e

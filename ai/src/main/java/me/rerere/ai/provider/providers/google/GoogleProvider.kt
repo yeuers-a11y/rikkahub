@@ -95,12 +95,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
     private val interactionsAPI = InteractionsAPI(
         client = client,
         authorize = { setting, request, stickyKey -> transformRequest(setting, request, stickyKey) },
-        onHttpFailure = { setting, request, status ->
-            if (shouldMarkKeyFailed(status)) {
-                val key = request.header("x-goog-api-key") ?: request.url.queryParameter("key")
-                if (!key.isNullOrBlank()) keyRoulette.markFailed(setting.id.toString(), key)
-            }
-        },
+        onHttpFailure = ::markFailedKeyIfNeeded,
     )
 
     override suspend fun getQuota(providerSetting: ProviderSetting.Google): ProviderQuota? =
@@ -149,8 +144,13 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
         }
     }
 
-    private fun markFailedKeyIfNeeded(providerSetting: ProviderSetting.Google, request: Request, status: Int) {
-        if (!shouldMarkKeyFailed(status) || (providerSetting.vertexAI && providerSetting.useServiceAccount)) return
+    private fun markFailedKeyIfNeeded(
+        providerSetting: ProviderSetting.Google,
+        request: Request,
+        status: Int,
+        errorBody: String?,
+    ) {
+        if (!shouldMarkKeyFailed(status, errorBody) || (providerSetting.vertexAI && providerSetting.useServiceAccount)) return
         val key = request.header("x-goog-api-key") ?: request.url.queryParameter("key")
         if (!key.isNullOrBlank()) {
             keyRoulette.markFailed(providerSetting.id.toString(), key)
@@ -236,8 +236,9 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
 
         client.newCall(request).awaitAndUse { response ->
             if (!response.isSuccessful) {
-                markFailedKeyIfNeeded(providerSetting, request, response.code)
-                throw buildHttpFailureException(response, response.body.stringSafe())
+                val bodyRaw = response.body.stringSafe()
+                markFailedKeyIfNeeded(providerSetting, request, response.code, bodyRaw)
+                throw buildHttpFailureException(response, bodyRaw)
             }
 
             val bodyStr = response.body.string()
@@ -334,11 +335,11 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
             ) {
                 t?.printStackTrace()
                 println("[onFailure] 发生错误: ${t?.message}")
-                if (response != null) markFailedKeyIfNeeded(providerSetting, request, response.code)
+                val bodyRaw = response?.body?.stringSafe()
+                if (response != null) markFailedKeyIfNeeded(providerSetting, request, response.code, bodyRaw)
 
                 val exception = try {
-                    val bodyStr = response?.body?.stringSafe()
-                    buildHttpFailureException(response, bodyStr, t)
+                    buildHttpFailureException(response, bodyRaw, t)
                 } catch (e: Throwable) {
                     t ?: e
                 }

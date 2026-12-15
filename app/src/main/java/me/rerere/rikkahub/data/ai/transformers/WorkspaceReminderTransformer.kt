@@ -55,8 +55,9 @@ class WorkspaceReminderTransformer(
                     dynamicPrompt = buildUnreachablePrompt(workspace, layout, err),
                 )
             }
-            // 成功探测到的远程环境在缓存还热时冻结，名称/配置微小变动不会打碎前缀缓存；cwd 留在冻结外，切换立刻生效
-            val baseDynamic = ctx.promptFreezer.freeze("workspace_ssh_env:$workspaceId:${workspace.sshConfig.hashCode()}") {
+            // 成功探测到的远程环境在缓存还热时冻结；名称和连接配置是用户主动改的，放进键里；cwd 留在冻结外，切换立刻生效
+            val envKey = "workspace_ssh_env:$workspaceId:${workspace.name}:${workspace.sshConfig.hashCode()}"
+            val baseDynamic = ctx.promptFreezer.freeze(envKey) {
                 buildSshWorkspaceEnvPrompt(workspace, layout, env.shell, env.distro)
             }
             baseDynamic.withCwdLine(ctx.workspaceCwd)
@@ -64,7 +65,9 @@ class WorkspaceReminderTransformer(
             // 每一步请求都会走到这里；环境元数据、AGENTS.md 和发行版在缓存还热时沿用上次读到的内容，
             // 模型在这一轮里改了 AGENTS.md 也不会让系统提示词中途变化；cwd 留在冻结外，切换立刻生效
             val cwdKey = ctx.workspaceCwd.orEmpty()
-            val baseDynamic = ctx.promptFreezer.freeze("workspace_local_env:$workspaceId") {
+            // 名称和共享存储挂载是用户主动改的，放进键里，改了立刻告诉模型
+            val envKey = "workspace_local_env:$workspaceId:${workspace.name}:${workspace.storageMounts}"
+            val baseDynamic = ctx.promptFreezer.freeze(envKey) {
                 buildLocalWorkspaceEnvPrompt(
                     workspace = workspace,
                     shell = workspaceRepository.shell(workspaceId),

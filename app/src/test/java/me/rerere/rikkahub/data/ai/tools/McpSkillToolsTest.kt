@@ -19,6 +19,8 @@ import me.rerere.rikkahub.data.ai.mcp.McpServerConfig
 import me.rerere.rikkahub.data.ai.mcp.McpSkill
 import me.rerere.rikkahub.data.ai.mcp.McpSkillFile
 import me.rerere.rikkahub.data.ai.mcp.McpSkillFileContent
+import me.rerere.rikkahub.data.ai.mcp.McpTool
+import me.rerere.rikkahub.data.ai.mcp.McpToolLocalMetadata
 import me.rerere.rikkahub.data.ai.mcp.resourceContentsToSavedText
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -189,5 +191,43 @@ class McpSkillToolsTest {
 
         val saveToDesc = schema.properties["save_to"]!!.jsonObject["description"]!!.jsonPrimitive.content
         assertFalse(saveToDesc.contains("/srv/secret-workspace-123"))
+    }
+
+    private fun server(enable: Boolean = true, name: String = "docs", skills: List<McpSkill>) =
+        McpServerConfig.StreamableHTTPServer(
+            id = serverId,
+            commonOptions = McpCommonOptions(enable = enable, name = name, skills = skills),
+        )
+
+    @Test
+    fun skillSetKeyFollowsServersAndSkillsButNotDetails() {
+        val key = mcpSkillSetKey(listOf(server(skills = listOf(skill("a"), skill("b")))))
+        // skills/get 改写描述、服务端调换顺序都不应让冻结的清单失效
+        assertEquals(key, mcpSkillSetKey(listOf(server(skills = listOf(skill("b", description = "new"), skill("a"))))))
+        // 首次同步完成、技能增减、改名要重新计算
+        assertFalse(key == mcpSkillSetKey(emptyList()))
+        assertFalse(key == mcpSkillSetKey(listOf(server(skills = listOf(skill("a"))))))
+        assertFalse(key == mcpSkillSetKey(listOf(server(name = "wiki", skills = listOf(skill("a"), skill("b"))))))
+    }
+
+    @Test
+    fun frozenToolsUseLiveApprovalNameAndMetadata() {
+        val metadata = McpToolLocalMetadata(tags = listOf("finance"))
+        val frozen = listOf(
+            Triple(serverId, "bad name", McpTool(name = "b", description = "old b")),
+            Triple(serverId, "bad name", McpTool(name = "a", description = "old a")),
+        )
+        val live = listOf(
+            Triple(serverId, "docs", McpTool(name = "a", description = "new a", localMetadata = metadata)),
+            Triple(serverId, "docs", McpTool(name = "b", description = "new b", needsApproval = true)),
+        )
+
+        val merged = frozen.withLiveMcpState(live)
+
+        assertEquals(listOf("docs", "docs"), merged.map { it.second })
+        // 顺序和描述保持冻结时的样子，审批和标注取最新
+        assertEquals(listOf("old b", "old a"), merged.map { it.third.description })
+        assertEquals(listOf(true, false), merged.map { it.third.needsApproval })
+        assertEquals(listOf(null, metadata), merged.map { it.third.localMetadata })
     }
 }

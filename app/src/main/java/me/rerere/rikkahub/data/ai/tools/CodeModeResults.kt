@@ -15,6 +15,12 @@ import me.rerere.ai.ui.toMetadata
 internal const val CODE_MODE_ENVELOPE_BUDGET_CHARS = MAX_TOOL_OUTPUT_CHARS
 private const val CODE_MODE_MIN_COMPACT_FIELD_CHARS = 4 * 1024
 
+// Python 回溯的异常信息在末尾，Node 的在开头，头尾都要留
+private const val CODE_MODE_ERROR_HEAD_CHARS = 4 * 1024
+private const val CODE_MODE_ERROR_TAIL_CHARS = 4 * 1024
+private const val CODE_MODE_MAX_TRACE_ERROR_CHARS = 2 * 1024
+private const val CODE_MODE_MAX_FAILED_CALLS = 10
+
 internal enum class CodeModeLanguage(val id: String) {
     PYTHON("python"),
     JAVASCRIPT("javascript"),
@@ -68,7 +74,8 @@ internal data class CodeModeExecutionResult(
     val variables: JsonObject? = null,
 ) {
     /**
-     * 当 JSON 信封总长超过 [maxEnvelopeChars] 时，只对超长的 `stdout` / `result` / `stderr` 字段做索引或落盘压缩，
+     * 当 JSON 信封总长超过 [maxEnvelopeChars] 时，截短超长的 `error`，并对 `stdout` / `result` / `stderr` 做索引或落盘压缩，
+     * 仍超出时去掉 `variables`。`stagedActions` 要原样执行，不能截短，总量在登记时限制（见 CodeModeBridge）。
      * 始终保持外层 JSON 信封完整，避免外层截断摧毁 `stagedActions` / `emittedFiles` / `ok` 等结构化字段。
      */
     suspend fun compactOversizedFields(
@@ -89,7 +96,8 @@ internal data class CodeModeExecutionResult(
         if (resultEncoded.length > fieldLimit) {
             nextResult = JsonPrimitive(compactTextField("result", resultEncoded))
         }
-        var candidate = copy(stdout = nextStdout, result = nextResult, stderr = nextStderr)
+        val nextError = error?.let { truncatePlainText(it, CODE_MODE_ERROR_HEAD_CHARS, CODE_MODE_ERROR_TAIL_CHARS) }
+        var candidate = copy(stdout = nextStdout, result = nextResult, stderr = nextStderr, error = nextError)
         if (candidate.toPayloadJson().toString().length <= maxEnvelopeChars) return candidate
 
         // 单字段都没超一半但合计超预算时，把超过 4KB 的大字段也压一下
@@ -102,8 +110,9 @@ internal data class CodeModeExecutionResult(
         if (nextStderr.length > CODE_MODE_MIN_COMPACT_FIELD_CHARS) {
             nextStderr = compactTextField("stderr", nextStderr)
         }
-        candidate = copy(stdout = nextStdout, result = nextResult, stderr = nextStderr)
-        return candidate
+        candidate = candidate.copy(stdout = nextStdout, result = nextResult, stderr = nextStderr)
+        if (candidate.toPayloadJson().toString().length <= maxEnvelopeChars) return candidate
+        return candidate.copy(variables = null)
     }
 
     internal fun toPayloadJson(): JsonObject = buildJsonObject {
@@ -128,13 +137,16 @@ internal data class CodeModeExecutionResult(
             val failed = toolCalls.filter { !it.ok }
             if (failed.isNotEmpty()) {
                 put("failedToolCalls", buildJsonArray {
-                    failed.forEach { trace ->
+                    failed.take(CODE_MODE_MAX_FAILED_CALLS).forEach { trace ->
                         add(buildJsonObject {
                             put("name", trace.name)
-                            trace.error?.let { put("error", it) }
+                            trace.error?.let { put("error", it.limitTraceError()) }
                         })
                     }
                 })
+                if (failed.size > CODE_MODE_MAX_FAILED_CALLS) {
+                    put("omittedFailedToolCalls", failed.size - CODE_MODE_MAX_FAILED_CALLS)
+                }
             }
         }
         if (emittedFiles.isNotEmpty()) {
@@ -173,7 +185,7 @@ internal data class CodeModeExecutionResult(
                         name = trace.name,
                         durationMs = trace.durationMs,
                         ok = trace.ok,
-                        error = trace.error,
+                        error = trace.error?.limitTraceError(),
                     )
                 }
             ).toMetadata()
@@ -181,3 +193,10 @@ internal data class CodeModeExecutionResult(
         return listOf(UIMessagePart.Text(text = payload.toString(), metadata = metadata)) + extraParts
     }
 }
+
+private fun String.limitTraceError(): String =
+    if (length <= CODE_MODE_MAX_TRACE_ERROR_CHARS) {
+        this
+    } else {
+        take(CODE_MODE_MAX_TRACE_ERROR_CHARS) + "... [$length characters total]"
+    }

@@ -95,7 +95,8 @@ internal fun ProviderSetting.Google.interactionsUrl(): String {
 internal class InteractionsAPI(
     private val client: OkHttpClient,
     private val authorize: suspend (ProviderSetting.Google, Request, String?) -> Request = { _, request, _ -> request },
-    private val onHttpFailure: (ProviderSetting.Google, Request, Int) -> Unit = { _, _, _ -> },
+    private val onHttpFailure: (ProviderSetting.Google, Request, status: Int, errorBody: String?) -> Unit =
+        { _, _, _, _ -> },
 ) {
     suspend fun generateText(
         providerSetting: ProviderSetting.Google,
@@ -107,8 +108,9 @@ internal class InteractionsAPI(
 
         client.newCall(request).awaitAndUse { response ->
             if (!response.isSuccessful) {
-                onHttpFailure(providerSetting, request, response.code)
-                throw buildHttpFailureException(response, response.body.stringSafe())
+                val bodyRaw = response.body.stringSafe()
+                onHttpFailure(providerSetting, request, response.code, bodyRaw)
+                throw buildHttpFailureException(response, bodyRaw)
             }
             val bodyJson = json.parseToJsonElement(response.body.string()).jsonObject
             parseInteraction(bodyJson, fallbackModel = params.model.modelId)
@@ -154,9 +156,9 @@ internal class InteractionsAPI(
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                if (response != null) onHttpFailure(providerSetting, request, response.code)
+                val bodyRaw = response?.body?.stringSafe()
+                if (response != null) onHttpFailure(providerSetting, request, response.code, bodyRaw)
                 val exception = try {
-                    val bodyRaw = response?.body?.stringSafe()
                     buildHttpFailureException(response, bodyRaw, t)
                 } catch (e: Throwable) {
                     t ?: e

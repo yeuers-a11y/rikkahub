@@ -22,6 +22,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.core.Tool
 import me.rerere.ai.provider.ClaudePromptCacheTtl
+import me.rerere.ai.provider.Modality
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.ProviderSetting
@@ -53,6 +54,7 @@ import me.rerere.rikkahub.data.ai.transformers.transforms
 import me.rerere.rikkahub.data.ai.transformers.transformsCached
 import me.rerere.rikkahub.data.ai.transformers.visualTransforms
 import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
@@ -371,8 +373,7 @@ class ChatRequestFactory(
                 messageTemplate = assistant.messageTemplate,
                 workspaceId = assistant.workspaceId,
                 userNickname = turn.settings.displaySetting.userNickname,
-                ocrModelId = turn.settings.ocrModelId,
-                ocrPrompt = turn.settings.ocrPrompt,
+                ocr = ocrFingerprint(turn.model, turn.settings),
                 workspaceCwd = turn.workspaceCwd,
             ),
         ).expandNotices()
@@ -451,16 +452,35 @@ private data class LocalTransformFingerprint(
     val modelId: Uuid,
     val modelApiId: String,
     val modelDisplayName: String,
-    val inputModalities: List<me.rerere.ai.provider.Modality>,
+    val inputModalities: List<Modality>,
     val assistantId: Uuid,
     val assistantName: String,
     val messageTemplate: String,
     val workspaceId: Uuid?,
     val userNickname: String,
-    val ocrModelId: Uuid?,
-    val ocrPrompt: String,
+    val ocr: OcrFingerprint?,
     val workspaceCwd: String?,
 )
+
+internal data class OcrFingerprint(
+    val prompt: String,
+    val model: Model?,
+    val provider: ProviderSetting?,
+)
+
+/**
+ * OCR 失败的占位文本也会进转换缓存，所以模型和提供商配置（Key、地址）改了要重新识别。
+ * 模型本身支持图片时不走 OCR，返回 null；提供商的模型列表和识别无关，刷新列表不应清空缓存。
+ */
+internal fun ocrFingerprint(chatModel: Model, settings: Settings): OcrFingerprint? {
+    if (Modality.IMAGE in chatModel.inputModalities) return null
+    val ocrModel = settings.findModelById(settings.ocrModelId)
+    return OcrFingerprint(
+        prompt = settings.ocrPrompt,
+        model = ocrModel,
+        provider = ocrModel?.findProvider(settings.providers)?.copyProvider(models = emptyList()),
+    )
+}
 
 /** 标题、建议、记忆整理这类后台请求的参数：只带模型自己的自定义请求头和请求体 */
 internal fun backgroundTextGenerationParams(

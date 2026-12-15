@@ -107,8 +107,9 @@ class ChatCompletionsAPI(
 
         client.newCall(request).awaitAndUse { response ->
             if (!response.isSuccessful) {
-                if (shouldMarkKeyFailed(response.code)) keyRoulette.markFailed(providerId, apiKey)
-                throw buildHttpFailureException(response, response.body.stringSafe())
+                val bodyRaw = response.body.stringSafe()
+                if (shouldMarkKeyFailed(response.code, bodyRaw)) keyRoulette.markFailed(providerId, apiKey)
+                throw buildHttpFailureException(response, bodyRaw)
             }
 
             val bodyStr = response.body.string()
@@ -195,12 +196,12 @@ class ChatCompletionsAPI(
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
                 t?.printStackTrace()
                 println("[onFailure] 发生错误: ${t?.javaClass?.name} ${t?.message} / $response")
-                if (response != null && shouldMarkKeyFailed(response.code)) {
+                val bodyRaw = response?.body?.stringSafe()
+                if (response != null && shouldMarkKeyFailed(response.code, bodyRaw)) {
                     keyRoulette.markFailed(providerId, apiKey)
                 }
 
                 val exception = try {
-                    val bodyRaw = response?.body?.stringSafe()
                     buildHttpFailureException(response, bodyRaw, t)
                 } catch (e: Throwable) {
                     t ?: e

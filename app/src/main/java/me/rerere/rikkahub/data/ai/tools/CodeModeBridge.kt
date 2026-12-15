@@ -71,6 +71,9 @@ internal object CodeModeBridge {
     internal const val RPC_FRAME_PREFIX = "__RIKKAHUB_RPC__:"
     internal const val MAX_TOOL_CALLS_PER_RUN = 50
     internal const val MAX_CONCURRENT_RPC_CALLS = 16
+
+    /** 一次运行登记的暂存操作总长上限：它们要原样写进输出供用户确认后执行，不能事后截短 */
+    internal const val MAX_STAGED_ACTIONS_CHARS = 128 * 1024
     internal const val MAX_STDOUT_CHARS = 64 * 1024
     internal const val MAX_STDERR_CHARS = 16 * 1024
     internal const val MAX_SINGLE_TOOL_TEXT_CHARS = 512 * 1024
@@ -243,6 +246,7 @@ internal object CodeModeBridge {
         val traces = Collections.synchronizedList(mutableListOf<CodeModeToolTrace>())
         val extraParts = Collections.synchronizedList(mutableListOf<UIMessagePart>())
         val stagedActions = Collections.synchronizedList(mutableListOf<StagedToolAction>())
+        val stagedChars = AtomicInteger(0)
         val emittedFiles = Collections.synchronizedList(mutableListOf<EmittedWorkspaceArtifact>())
         val scriptApprovedTools = ConcurrentHashMap.newKeySet<String>()
         val rpcCallSemaphore = Semaphore(MAX_CONCURRENT_RPC_CALLS)
@@ -395,6 +399,7 @@ internal object CodeModeBridge {
                                             frame = frame,
                                             allowedTools = allowedTools,
                                             stagedActions = stagedActions,
+                                            stagedChars = stagedChars,
                                         )
                                         emitLiveState(force = false)
                                         withContext(Dispatchers.IO) { sendLine(response) }
@@ -688,6 +693,7 @@ internal object CodeModeBridge {
         frame: JsonObject,
         allowedTools: Map<String, Tool>,
         stagedActions: MutableList<StagedToolAction>,
+        stagedChars: AtomicInteger,
     ): JsonObject {
         val toolName = frame["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val rawArgs = frame["args"] as? JsonObject ?: JsonObject(emptyMap())
@@ -716,6 +722,18 @@ internal object CodeModeBridge {
                 code = "invalid_arguments",
                 message = issues.joinToString(" ") { it.message },
                 hint = hint,
+                tool = tool.name,
+            )
+        }
+
+        val actionChars = tool.name.length + summary.length + args.toString().length
+        if (stagedChars.addAndGet(actionChars) > MAX_STAGED_ACTIONS_CHARS) {
+            stagedChars.addAndGet(-actionChars)
+            return rpcError(
+                reqId = reqId,
+                code = "limit_exceeded",
+                message = "Staged actions exceed $MAX_STAGED_ACTIONS_CHARS characters in total for one run. " +
+                    "This action was not staged; stage the rest in another $CODE_EXECUTE_TOOL_NAME run.",
                 tool = tool.name,
             )
         }
