@@ -274,6 +274,9 @@ class ChatToolFactory(
                 extraSynonyms = harness.synonymMap,
             ),
             deliveredServerInstructions = deliveredServerInstructions,
+            indexBatchItemOutput = outputIndexing?.let<OutputIndexing, BatchItemOutputIndexer> { indexing ->
+                { toolName, args, fullText -> indexBatchItemOutput(indexing, toolName, args, fullText) }
+            },
             callMcpTool = { serverId, toolName, args -> mcpManager.callTool(serverId, toolName, args) },
             onUpdateToolMetadata = { serverId, toolName, metadata ->
                 mcpManager.updateToolMetadata(serverId, toolName, metadata)
@@ -308,7 +311,9 @@ class ChatToolFactory(
                 null
             },
         )
-        return tools.map { withOutputTruncation(it, outputTruncationMode, outputIndexing, toolOutputBudget) }
+        return tools.map {
+            withOutputTruncation(it, outputTruncationMode, outputIndexing, toolOutputBudget, conversationId)
+        }
     }
 
     private sealed interface OutputTruncationMode {
@@ -334,6 +339,7 @@ class ChatToolFactory(
         mode: OutputTruncationMode,
         indexing: OutputIndexing?,
         stepBudget: StepToolOutputBudget,
+        conversationId: Uuid,
     ): Tool {
         val execute = tool.execute
         return tool.copy(execute = { input ->
@@ -347,7 +353,15 @@ class ChatToolFactory(
                 val perToolLimit = minOf(allowance, MAX_TOOL_OUTPUT_CHARS)
                 when {
                     // 结构化信封工具走预算感知收尾，避免通用 JSON 采样截断破坏控制字段
-                    tool.name == CODE_EXECUTE_TOOL_NAME -> fitCodeModeOutputToChars(rawOutput, perToolLimit)
+                    tool.name == CODE_EXECUTE_TOOL_NAME -> fitCodeModeOutputToChars(
+                        rawOutput,
+                        perToolLimit,
+                    ).also { fitted ->
+                        // 变量摘要被裁掉时模型没看到它，下一轮要重发完整变量，不能只发增量
+                        if (codeModeVariablesNotDelivered(rawOutput, fitted)) {
+                            codeModeSessionManager.forgetDeliveredVariables(conversationId)
+                        }
+                    }
                     tool.name == SEARCH_TOOLS_NAME -> fitSearchToolsOutputToChars(rawOutput, perToolLimit)
                     tool.name == CALL_TOOL_NAME -> {
                         val batchLimit = if (indexing != null) {
@@ -355,7 +369,23 @@ class ChatToolFactory(
                         } else {
                             perToolLimit
                         }
-                        fitCallToolBatchOutputToChars(rawOutput, batchLimit) ?: run {
+                        // 批量结果超过收尾预算时，先把整份批量输出存进会话索引，被裁短的条目可以读回
+                        val batchText = rawOutput.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+                        val shouldIndexBatch = indexing != null &&
+                            batchText.length > batchLimit &&
+                            isCallToolBatchOutput(rawOutput)
+                        val batchSource = if (shouldIndexBatch) {
+                            runCatching { indexBatchItemOutput(checkNotNull(indexing), tool.name, input, batchText) }
+                                .onFailure {
+                                    if (it is CancellationException) throw it
+                                    Log.w(TAG, "index call_tool batch output failed", it)
+                                }
+                                .getOrNull()
+                        } else {
+                            null
+                        }
+                        val batchOutput = batchSource?.let { withCallToolBatchSource(rawOutput, it) } ?: rawOutput
+                        fitCallToolBatchOutputToChars(batchOutput, batchLimit) ?: run {
                             val indexed = indexing?.let {
                                 indexOutputIfLarge(tool.name, input, rawOutput, mode, it, maxChars = perToolLimit)
                             }
@@ -613,6 +643,25 @@ class ChatToolFactory(
         }.getOrNull()
     }
 
+    /** 批量 call_tool 里被截短的单项：完整输出进会话索引，返回来源 id */
+    private suspend fun indexBatchItemOutput(
+        indexing: OutputIndexing,
+        toolName: String,
+        arguments: JsonElement,
+        fullText: String,
+    ): String? {
+        val indexedText = fullText.take(CONTEXT_INDEX_MAX_CHARS)
+        val chunks = chunkToolOutput(indexedText)
+        if (chunks.isEmpty()) return null
+        return toolOutputStore.index(
+            conversationId = indexing.conversationId,
+            toolName = toolName,
+            label = sourceLabel(toolName, arguments),
+            totalChars = fullText.length,
+            chunks = chunks,
+        )
+    }
+
     /** 工作区里保存的完整输出副本，[hintLines] 告诉模型怎么读它 */
     private class SavedOutput(val hintLines: List<String>)
 
@@ -806,6 +855,7 @@ internal fun assembleChatTools(
     promptLocalDependencies: Map<String, List<String>>? = null,
     catalogExtras: McpCatalogExtras? = null,
     deliveredServerInstructions: MutableSet<String> = mutableSetOf(),
+    indexBatchItemOutput: BatchItemOutputIndexer? = null,
 ): List<Tool> {
     val shouldDeferMcp = deferMcpOverride ?: shouldUseOnDemandMcp(
         enabled = harness.onDemandTools,
@@ -894,6 +944,7 @@ internal fun assembleChatTools(
                     catalogExtras = catalogExtras,
                     onUpdateToolMetadata = onUpdateToolMetadata,
                     deliveredServerInstructions = deliveredServerInstructions,
+                    indexBatchItemOutput = indexBatchItemOutput,
                 )
             )
         } else {

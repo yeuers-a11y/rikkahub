@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.files
 
+import me.rerere.workspace.ATOMIC_STAGING_PREFIX
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -7,7 +8,6 @@ import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
-private const val STAGING_PREFIX = ".l2s."
 
 /** 把完整内容写到同目录暂存文件，落盘后用一次原子替换发布；失败时原文件不受影响。 */
 internal fun writeFileAtomically(
@@ -47,7 +47,7 @@ private fun createStagingFile(target: File): File {
     if (!parent.isDirectory && !parent.mkdirs()) {
         throw IOException("Cannot create parent directory: ${parent.path}")
     }
-    return Files.createTempFile(parent.toPath(), STAGING_PREFIX, ".part").toFile()
+    return Files.createTempFile(parent.toPath(), ATOMIC_STAGING_PREFIX, ".part").toFile()
 }
 
 private fun publishStaging(staging: File, target: File) {

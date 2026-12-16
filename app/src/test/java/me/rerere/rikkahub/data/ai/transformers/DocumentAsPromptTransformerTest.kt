@@ -134,4 +134,51 @@ class DocumentAsPromptTransformerTest {
         assertTrue(docPrompt.contains("Full original: /upload/large.txt"))
         assertTrue(docPrompt.length < MAX_INLINE_DOCUMENT_CHARS + 1_000)
     }
+
+    @Test
+    fun `without a workspace the document is not cut at the workspace limit and claims no path`() = runTest {
+        val uploadDir = tempFolder.newFolder("upload")
+        val original = buildString {
+            append("START_OF_DOCUMENT\n")
+            append("a".repeat(50_000))
+            append("\nMIDDLE_SENTINEL\n")
+            append("b".repeat(50_000))
+            append("\nEND_OF_DOCUMENT")
+        }
+        val txtFile = uploadDir.resolve("large.txt").apply { writeText(original) }
+        val transformer = DocumentAsPromptTransformer(isSshWorkspace = { false })
+        val message = UIMessage(
+            role = MessageRole.USER,
+            parts = listOf(
+                UIMessagePart.Document(
+                    url = txtFile.toURI().toString(),
+                    fileName = "large.txt",
+                    mime = "text/plain",
+                ),
+            ),
+        )
+
+        val docPrompt = transformer.transformMessages(null, listOf(message))
+            .single()
+            .parts
+            .filterIsInstance<UIMessagePart.Text>()
+            .single()
+            .text
+
+        assertTrue(docPrompt.contains("MIDDLE_SENTINEL"))
+        assertFalse(docPrompt.contains("path="))
+        assertFalse(docPrompt.contains("Extracted text truncated"))
+    }
+
+    @Test
+    fun `without a workspace extreme documents are still bounded`() {
+        val content = "x".repeat(MAX_INLINE_DOCUMENT_CHARS_WITHOUT_WORKSPACE + 10_000)
+        val bounded = boundDocumentExtraction(
+            content = content,
+            workspacePath = null,
+            maxChars = MAX_INLINE_DOCUMENT_CHARS_WITHOUT_WORKSPACE,
+        )
+        assertTrue(bounded.contains("Full original is not available"))
+        assertTrue(bounded.length < MAX_INLINE_DOCUMENT_CHARS_WITHOUT_WORKSPACE + 1_000)
+    }
 }

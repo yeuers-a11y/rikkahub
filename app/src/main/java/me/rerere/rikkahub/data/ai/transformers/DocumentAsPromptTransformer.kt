@@ -17,6 +17,12 @@ import java.net.URI
 private const val TAG = "DocumentAsPromptTransformer"
 
 internal const val MAX_INLINE_DOCUMENT_CHARS = 32 * 1024
+
+/**
+ * 没有可读的工作区路径时，模型拿不到原文件，被截掉的中间部分就彻底丢了，
+ * 所以放宽到更大的上限，只挡住极端大的抽取结果
+ */
+internal const val MAX_INLINE_DOCUMENT_CHARS_WITHOUT_WORKSPACE = 256 * 1024
 private const val INLINE_DOCUMENT_HEAD_RATIO = 3
 
 /**
@@ -104,13 +110,26 @@ class DocumentAsPromptTransformer(
                     if (documents.isNotEmpty()) {
                         documents.forEach { document ->
                             val localFile = resolveLocalFile(document.url)
-                            val path = resolveWorkspacePath(
-                                workspaceId = workspaceId,
-                                sshWorkspace = sshWorkspace,
-                                localFile = localFile,
-                            )
+                            // 没挂工作区时 /upload 不可读，不能把它当成能按需读取的原文路径
+                            val path = if (workspaceId == null) {
+                                null
+                            } else {
+                                resolveWorkspacePath(
+                                    workspaceId = workspaceId,
+                                    sshWorkspace = sshWorkspace,
+                                    localFile = localFile,
+                                )
+                            }
                             val content = readDocumentContent(document, localFile, path)
-                            val boundedContent = boundDocumentExtraction(content, path)
+                            val boundedContent = boundDocumentExtraction(
+                                content = content,
+                                workspacePath = path,
+                                maxChars = if (path.isNullOrBlank()) {
+                                    MAX_INLINE_DOCUMENT_CHARS_WITHOUT_WORKSPACE
+                                } else {
+                                    MAX_INLINE_DOCUMENT_CHARS
+                                },
+                            )
                             val pathAttr = path?.let { " path=\"$it\"" } ?: ""
                             val prompt = """
                                 <UploadFile name="${document.fileName}"$pathAttr>

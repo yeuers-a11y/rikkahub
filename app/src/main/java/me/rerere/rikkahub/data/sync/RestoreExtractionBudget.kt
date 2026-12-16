@@ -6,8 +6,10 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 
-private const val EXPANSION_RATIO = 32L
-private const val MIN_EXPANDED_BYTES = 64L * 1024 * 1024
+// 数据库和 JSON 在备份里压缩比可以远超 32 倍（大量重复文本、空页），比例太紧会把正常的大备份当成炸弹拒绝。
+// 真正兜底的是可用磁盘空间上限，这里只挡住明显异常的膨胀（deflate 的理论上限约 1000 倍）
+private const val EXPANSION_RATIO = 256L
+private const val MIN_EXPANDED_BYTES = 256L * 1024 * 1024
 private const val DISK_RESERVE_BYTES = 32L * 1024 * 1024
 private const val MAX_ARCHIVE_ENTRIES = 100_000
 private const val COPY_BUFFER_BYTES = 64 * 1024

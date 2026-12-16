@@ -78,6 +78,8 @@ internal data class CodeModeExecutionResult(
     val includeVariablesInPayload: Boolean = true,
     val variablesForPayload: JsonObject? = null,
     val removedVariables: List<String> = emptyList(),
+    /** 变量摘要因信封超预算被省掉，模型这一轮没看到；会话管理器需要据此在下一轮重发完整变量 */
+    val variablesOmitted: Boolean = false,
 ) {
     /**
      * 当 JSON 信封总长超过 [maxEnvelopeChars] 时，截短超长的 `error`，并对 `stdout` / `result` / `stderr` 做索引或落盘压缩，
@@ -118,7 +120,11 @@ internal data class CodeModeExecutionResult(
         }
         candidate = candidate.copy(stdout = nextStdout, result = nextResult, stderr = nextStderr)
         if (candidate.toPayloadJson().toString().length <= maxEnvelopeChars) return candidate
-        return candidate.copy(variables = null, removedVariables = emptyList())
+        return candidate.copy(
+            variables = null,
+            removedVariables = emptyList(),
+            variablesOmitted = variablesOmitted || (variables != null && includeVariablesInPayload),
+        )
     }
 
     internal fun toPayloadJson(): JsonObject = buildJsonObject {
@@ -141,6 +147,7 @@ internal data class CodeModeExecutionResult(
                 })
             }
         }
+        if (variablesOmitted) put("variablesOmitted", true)
         // 完整轨迹（含毫秒耗时）放进 part.metadata 给 UI 展示，发给模型的正文只留总次数与失败明细，省上下文
         if (toolCalls.isNotEmpty()) {
             put("toolCallCount", toolCalls.size)

@@ -52,7 +52,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
@@ -114,9 +116,12 @@ fun UIAvatar(
 
     fun saveAvatarImage(uri: Uri) {
         scope.launch {
-            val localUris = filesManager.createChatFilesByContents(listOf(uri))
-            localUris.firstOrNull()?.let { localUri ->
-                onUpdate?.invoke(Avatar.Image(localUri.toString()))
+            // 选图返回时弹窗/页面可能已经离开组合，scope 被取消会让复制半途中断、头像设置丢失，所以这段不可取消
+            withContext(NonCancellable) {
+                val localUris = filesManager.createChatFilesByContents(listOf(uri))
+                localUris.firstOrNull()?.let { localUri ->
+                    onUpdate?.invoke(Avatar.Image(localUri.toString()))
+                }
             }
         }
     }

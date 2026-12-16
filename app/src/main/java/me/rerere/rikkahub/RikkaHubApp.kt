@@ -44,6 +44,7 @@ import me.rerere.rikkahub.utils.DatabaseUtil
 import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.rikkahub.utils.StartupTrace
 import me.rerere.workspace.WorkspaceManager
+import me.rerere.workspace.sweepStaleStagingFiles
 import org.koin.android.ext.android.get
 import org.koin.android.ext.koin.androidContext
 import org.koin.android.ext.koin.androidLogger
@@ -102,6 +103,9 @@ class RikkaHubApp : Application() {
         // cleanup workspace temp dirs (proot + rootfs /tmp)
         cleanupWorkspaceTempDirs()
 
+        // 清掉崩溃时原子写入留下的 .l2s.*.part 暂存文件
+        sweepAtomicStagingFiles()
+
         // check workspace integrity (mark workspaces with missing files as broken after backup restore)
         checkWorkspaceIntegrity()
 
@@ -151,6 +155,18 @@ class RikkaHubApp : Application() {
                 get<WorkspaceManager>().cleanupAllTempDirs()
             }.onFailure {
                 Log.e(TAG, "cleanupWorkspaceTempDirs failed", it)
+            }
+        }
+    }
+
+    private fun sweepAtomicStagingFiles() {
+        get<AppScope>().launch(Dispatchers.IO) {
+            runCatching {
+                // 工作区目录由 WorkspaceManager.cleanupAllTempDirs 只扫文件区，避免遍历整个 rootfs
+                val deleted = sweepStaleStagingFiles(filesDir, skipDirNames = setOf("workspaces"))
+                if (deleted > 0) Log.i(TAG, "sweepAtomicStagingFiles: removed $deleted stale staging files")
+            }.onFailure {
+                Log.e(TAG, "sweepAtomicStagingFiles failed", it)
             }
         }
     }

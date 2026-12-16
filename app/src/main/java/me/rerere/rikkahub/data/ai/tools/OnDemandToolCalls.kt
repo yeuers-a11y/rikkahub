@@ -39,10 +39,16 @@ private const val MIN_BATCH_ITEM_RESULT_CHARS = 2 * 1024
 
 private const val MAX_BATCH_ITEM_ERROR_CHARS = 2 * 1024
 
+/**
+ * 把批量调用里被截短的单项完整输出存进会话索引，返回来源 id；没开索引或失败时返回 null。
+ */
+internal typealias BatchItemOutputIndexer = suspend (toolName: String, arguments: JsonObject, fullText: String) -> String?
+
 internal fun buildCallToolTool(
     state: SharedToolCatalogState,
     codeModeEnabled: Boolean,
     onToolCalledSuccessfully: suspend (CatalogToolEntry) -> Unit,
+    indexBatchItemOutput: BatchItemOutputIndexer? = null,
 ): Tool = Tool(
     name = CALL_TOOL_NAME,
     description = """
@@ -263,6 +269,19 @@ internal fun buildCallToolTool(
                             val nonTextParts = bounded.filter { it !is UIMessagePart.Text }
                             val rawText = textParts.joinToString("\n") { it.text }
                             val parsedResult = tryParseJsonObjectOrArray(rawText)
+                            val truncated = rawText.length < originalText.length
+                            // 截短的单项把完整输出存进会话索引，模型可以用 context 工具按需读回，不会彻底丢失
+                            val sourceId = if (truncated && indexBatchItemOutput != null) {
+                                try {
+                                    indexBatchItemOutput(entry.tool.name, args, originalText)
+                                } catch (e: CancellationException) {
+                                    throw e
+                                } catch (_: Exception) {
+                                    null
+                                }
+                            } else {
+                                null
+                            }
                             BatchItemOutcome(
                                 json = buildJsonObject {
                                     put("ok", true)
@@ -271,8 +290,17 @@ internal fun buildCallToolTool(
                                     } else {
                                         put("result", rawText)
                                     }
-                                    if (rawText.length < originalText.length) {
+                                    if (truncated) {
                                         put("resultTruncated", true)
+                                        put("originalChars", originalText.length)
+                                    }
+                                    if (sourceId != null) {
+                                        put("source", sourceId)
+                                        put(
+                                            "more",
+                                            "$CONTEXT_SEARCH_TOOL_NAME(queries=[\"...\"], source=\"$sourceId\") or " +
+                                                "$CONTEXT_READ_TOOL_NAME(source=\"$sourceId\", chunk=N)",
+                                        )
                                     }
                                 },
                                 extraParts = nonTextParts,

@@ -103,6 +103,7 @@ internal fun createOnDemandTools(
         ) -> Boolean
     )? = null,
     deliveredServerInstructions: MutableSet<String> = mutableSetOf(),
+    indexBatchItemOutput: BatchItemOutputIndexer? = null,
 ): List<Tool> {
     val deferredEntries = catalog.filter { it.deferred }
     if (deferredEntries.isEmpty()) return emptyList()
@@ -195,6 +196,7 @@ internal fun createOnDemandTools(
             state = state,
             codeModeEnabled = codeModeEnabled,
             onToolCalledSuccessfully = { entry -> autoPersistAliasesForResolvedTools(listOf(entry)) },
+            indexBatchItemOutput = indexBatchItemOutput,
         ),
         buildAnnotateTool(
             indexedCatalog = state.indexedCatalog,

@@ -366,4 +366,45 @@ class CodeModeResultsTest {
         assertFalse(payload.containsKey("stdout"))
         assertEquals("[compacted:result:40002]", payload["result"]!!.jsonPrimitive.content)
     }
+
+    @Test
+    fun `dropping variables for the budget marks them as not delivered`() = runTest {
+        val variables = buildJsonObject {
+            repeat(40) { index -> put("v$index", "x".repeat(100)) }
+        }
+        val raw = CodeModeExecutionResult(
+            ok = true,
+            language = CodeModeLanguage.PYTHON,
+            stdout = "",
+            stderr = "",
+            result = JsonPrimitive(1),
+            reusedSession = true,
+            variables = variables,
+            includeVariablesInPayload = true,
+        )
+
+        val compacted = raw.compactOversizedFields(maxEnvelopeChars = 1_024) { field, _ -> "[$field]" }
+        val payload = compacted.toPayloadJson()
+
+        assertFalse(payload.containsKey("variables"))
+        assertEquals(true, payload["variablesOmitted"]!!.jsonPrimitive.content.toBooleanStrict())
+        val text = listOf(UIMessagePart.Text(payload.toString()))
+        assertTrue(codeModeVariablesNotDelivered(text, text))
+    }
+
+    @Test
+    fun `variables trimmed by envelope fitting count as not delivered`() {
+        val variables = buildJsonObject {
+            repeat(40) { index -> put("v$index", "x".repeat(100)) }
+        }
+        val raw = listOf(
+            UIMessagePart.Text(
+                result(variables, includeVariablesInPayload = true).toPayloadJson().toString()
+            )
+        )
+
+        assertFalse(codeModeVariablesNotDelivered(raw, raw))
+        val fitted = fitCodeModeOutputToChars(raw, maxChars = 200)
+        assertTrue(codeModeVariablesNotDelivered(raw, fitted))
+    }
 }

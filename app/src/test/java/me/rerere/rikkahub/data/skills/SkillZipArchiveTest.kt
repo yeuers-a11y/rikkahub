@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.skills
 
 import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -42,6 +43,26 @@ class SkillZipArchiveTest {
     fun `excessive file counts are rejected`() {
         val tooMany = zip(listOf("a" to ByteArray(1), "b" to ByteArray(1)))
         assertThrows(IOException::class.java) { read(tooMany, maxFiles = 1) }
+    }
+
+    @Test
+    fun `directory entries do not count toward the file limit`() {
+        val bytes = zip(
+            listOf(
+                "skill/" to ByteArray(0),
+                "skill/scripts/" to ByteArray(0),
+                "skill/SKILL.md" to byteArrayOf(1),
+                "skill/scripts/run.sh" to byteArrayOf(2),
+            )
+        )
+        val files = read(bytes, maxFiles = 2)
+        assertEquals(setOf("skill/SKILL.md", "skill/scripts/run.sh"), files.keys)
+    }
+
+    @Test
+    fun `parent directory paths are rejected`() {
+        val bytes = zip(listOf("../evil" to byteArrayOf(1)))
+        assertThrows(IOException::class.java) { read(bytes) }
     }
 
     @Test

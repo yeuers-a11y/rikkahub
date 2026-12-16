@@ -3,6 +3,7 @@ package me.rerere.rikkahub.data.ai.tools
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -1953,5 +1954,39 @@ class OnDemandToolsTest {
 
         assertEquals(MAX_DISPLAYED_TOOL_QUERY_CHARS, unmatched.length)
         assertTrue(unmatched.endsWith("…"))
+    }
+
+    @Test
+    fun `truncated batch items are indexed so the full output can be read back`() = runBlocking {
+        val bigTool = Tool(
+            name = "mcp__logs__dump",
+            description = "Dump a large log",
+            execute = { listOf(UIMessagePart.Text("L".repeat(40_000))) },
+        )
+        val catalog = listOf(CatalogToolEntry(bigTool, server = "logs", shortName = "dump", deferred = true))
+        val indexed = mutableListOf<Pair<String, Int>>()
+        val callTool = createOnDemandTools(
+            catalog,
+            codeModeEnabled = false,
+            indexBatchItemOutput = { toolName, _, fullText ->
+                indexed += toolName to fullText.length
+                "src-1"
+            },
+        ).first { it.name == CALL_TOOL_NAME }
+
+        val out = callTool.execute(
+            buildJsonObject {
+                put("calls", buildJsonArray {
+                    add(buildJsonObject { put("name", "mcp__logs__dump") })
+                    add(buildJsonObject { put("name", "mcp__logs__dump") })
+                })
+            }
+        ).single() as UIMessagePart.Text
+        val item = JsonInstant.parseToJsonElement(out.text).jsonObject["results"]!!.jsonArray[0].jsonObject
+
+        assertTrue(item["resultTruncated"]!!.jsonPrimitive.boolean)
+        assertEquals("src-1", item["source"]!!.jsonPrimitive.content)
+        assertEquals(40_000, item["originalChars"]!!.jsonPrimitive.int)
+        assertEquals(listOf("mcp__logs__dump" to 40_000, "mcp__logs__dump" to 40_000), indexed)
     }
 }

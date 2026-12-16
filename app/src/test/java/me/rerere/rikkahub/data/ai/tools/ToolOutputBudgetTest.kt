@@ -47,8 +47,11 @@ class ToolOutputBudgetTest {
         assertEquals(400, toolOutputTextChars(consume(400)))
         assertEquals(600, toolOutputTextChars(consume(4_000)))
         val exhausted = consume(500)
-        assertTrue(exhausted.isNotEmpty())
-        assertEquals(0, toolOutputTextChars(exhausted))
+        val marker = exhausted.filterIsInstance<UIMessagePart.Text>().single().text
+        assertEquals(stepBudgetExhaustedMarker(500), marker)
+        // 标记不占预算，下一步重新开始时额度完整
+        budget.beginStep(toolCallCount = 1)
+        assertEquals(800, toolOutputTextChars(consume(800)))
     }
 
     @Test
@@ -64,7 +67,10 @@ class ToolOutputBudgetTest {
         ) { output }
 
         assertTrue(bounded.filterIsInstance<UIMessagePart.Image>().single() === image)
-        assertEquals(0, toolOutputTextChars(bounded))
+        assertEquals(
+            stepBudgetExhaustedMarker(500),
+            bounded.filterIsInstance<UIMessagePart.Text>().single().text,
+        )
     }
 
     @Test

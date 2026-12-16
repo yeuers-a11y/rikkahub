@@ -79,6 +79,29 @@ internal fun fitCodeModeOutputToChars(
     return listOf(UIMessagePart.Text(text = fitted, metadata = metadata)) + nonTextParts
 }
 
+/**
+ * 判断 `code_execute` 本轮结果里的变量摘要有没有真正交到模型手上：工具内部已经省掉（`variablesOmitted`），
+ * 或原始信封带变量而收尾后的信封里没有了，都算没送达。
+ */
+internal fun codeModeVariablesNotDelivered(
+    raw: List<UIMessagePart>,
+    fitted: List<UIMessagePart>,
+): Boolean {
+    val rawRoot = parseJsonContainer(raw.joinedText()) as? JsonObject ?: return false
+    if (rawRoot["variablesOmitted"].isTrue()) return true
+    if (CODE_MODE_VARIABLE_KEYS.none { it in rawRoot }) return false
+    if (fitted === raw) return false
+    val fittedRoot = parseJsonContainer(fitted.joinedText()) as? JsonObject ?: return true
+    return CODE_MODE_VARIABLE_KEYS.none { it in fittedRoot } || fittedRoot["variablesOmitted"].isTrue()
+}
+
+private fun List<UIMessagePart>.joinedText(): String {
+    val texts = filterIsInstance<UIMessagePart.Text>()
+    return if (texts.size == 1) texts.single().text else texts.joinToString("\n") { it.text }
+}
+
+private fun JsonElement?.isTrue(): Boolean = (this as? JsonPrimitive)?.booleanOrNull == true
+
 private fun compactCodeModeEnvelope(
     root: JsonObject,
     originalChars: Int,
@@ -260,6 +283,39 @@ internal fun fitCallToolBatchOutputToChars(
     val metadata = textParts.firstNotNullOfOrNull { it.metadata }
     val nonTextParts = output.filter { it !is UIMessagePart.Text }
     return listOf(UIMessagePart.Text(text = fitted, metadata = metadata)) + nonTextParts
+}
+
+internal fun isCallToolBatchOutput(output: List<UIMessagePart>): Boolean {
+    val textParts = output.filterIsInstance<UIMessagePart.Text>()
+    if (textParts.isEmpty()) return false
+    val root = parseJsonContainer(textParts.joinedText()) as? JsonObject ?: return false
+    return (root["batch"] as? JsonPrimitive)?.booleanOrNull == true && root["results"] is JsonArray
+}
+
+/**
+ * 给批量 call_tool 信封加上会话索引来源，收尾裁剪时这两个顶层字段会原样保留，
+ * 模型看到被裁短的条目时可以按来源读回完整内容。不是批量信封时返回 null。
+ */
+internal fun withCallToolBatchSource(
+    output: List<UIMessagePart>,
+    sourceId: String,
+): List<UIMessagePart>? {
+    val textParts = output.filterIsInstance<UIMessagePart.Text>()
+    if (textParts.isEmpty()) return null
+    val root = parseJsonContainer(textParts.joinedText()) as? JsonObject ?: return null
+    if ((root["batch"] as? JsonPrimitive)?.booleanOrNull != true) return null
+    val tagged = buildJsonObject {
+        root.forEach { (key, value) -> put(key, value) }
+        put("source", sourceId)
+        put(
+            "more",
+            "$CONTEXT_SEARCH_TOOL_NAME(queries=[\"...\"], source=\"$sourceId\") or " +
+                "$CONTEXT_READ_TOOL_NAME(source=\"$sourceId\", chunk=N)",
+        )
+    }
+    val metadata = textParts.firstNotNullOfOrNull { it.metadata }
+    return listOf(UIMessagePart.Text(text = tagged.toString(), metadata = metadata)) +
+        output.filter { it !is UIMessagePart.Text }
 }
 
 private fun compactCallToolBatchEnvelope(

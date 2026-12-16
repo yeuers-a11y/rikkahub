@@ -63,7 +63,10 @@ private val SUPERVISE_SCRIPT = $$"""
           else
             head -c 8384512 > "$1/output.log"
           fi
-          if [ "$(dd bs=1 count=1 2>/dev/null | wc -c)" -gt 0 ]; then
+          # head 可能多读走管道里的数据，只看剩余字节会漏掉截断标记，所以日志写满也算截断
+          extra=$(dd bs=1 count=1 2>/dev/null | wc -c)
+          size=$(wc -c < "$1/output.log" 2>/dev/null || echo 0)
+          if [ $((extra + 0)) -gt 0 ] || [ $((size + 0)) -ge 8384512 ]; then
             printf '\n[output truncated at 8 MiB]\n' >> "$1/output.log"
             dd bs=4096 > /dev/null 2>&1
           fi
@@ -73,6 +76,13 @@ private val SUPERVISE_SCRIPT = $$"""
         "$0" -c "$2" > "$fifo" 2>&1
         status=$?
         rm -f "$fifo"
+        # 等读管道的子进程把日志写完再写退出码，否则刚看到退出码时日志尾部可能还没落盘。
+        # 命令留下的后台进程可能一直占着输出，最多等 5 秒
+        n=0
+        while kill -0 "$reader" 2>/dev/null && [ $n -lt 50 ]; do
+          sleep 0.1 2>/dev/null || sleep 1
+          n=$((n + 1))
+        done
         echo $status > "$1/exit.tmp" && mv "$1/exit.tmp" "$1/exit"
         exit 0
       fi

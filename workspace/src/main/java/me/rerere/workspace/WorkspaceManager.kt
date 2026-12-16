@@ -343,6 +343,8 @@ class WorkspaceManager(
             // Rootfs /tmp and /var/tmp
             File(linuxDir(root), "tmp").let { if (it.exists()) it.deleteRecursively() }
             File(linuxDir(root), "var/tmp").let { if (it.exists()) it.deleteRecursively() }
+            // 崩溃时没删掉的原子写入暂存/备份文件
+            runCatching { sweepStaleStagingFiles(filesDir(root)) }
         }
     }
 

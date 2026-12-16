@@ -370,7 +370,7 @@ private fun createShellOutputTool(background: BackgroundShell) = Tool(
                     put("output", result.output)
                     if (result.skippedBytes > 0) {
                         put("skippedBytes", result.skippedBytes)
-                        put("note", "Earlier output omitted.")
+                        put("note", "Earlier output omitted; read the full log at ${result.task.logPath}.")
                     }
                 }.toString()
             )

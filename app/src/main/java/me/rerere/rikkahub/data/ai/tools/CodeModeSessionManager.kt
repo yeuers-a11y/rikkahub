@@ -172,6 +172,16 @@ class CodeModeSessionManager(
     internal fun activeWorkerCount(): Int = workers.size
 
     /**
+     * 本轮返回给模型的结果里变量摘要被预算裁掉了（模型没看到），清空该会话各 Worker 记住的已发送快照，
+     * 让下一轮按首轮处理、重发完整变量，避免增量 diff 以为模型已经知道这些变量。
+     */
+    internal fun forgetDeliveredVariables(conversationId: Uuid) {
+        for ((key, worker) in workers.entries) {
+            if (key.conversationId == conversationId) worker.lastVariables = null
+        }
+    }
+
+    /**
      * 拉起新 Worker 前，同一工作区的常驻 Worker 已到 [maxWorkersPerWorkspace] 个时，
      * 按最近使用时间回收空闲的旧 Worker（正在执行的跳过）。
      *

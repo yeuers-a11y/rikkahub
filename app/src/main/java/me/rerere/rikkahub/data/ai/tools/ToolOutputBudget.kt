@@ -70,13 +70,28 @@ class StepToolOutputBudget internal constructor(
     }
 }
 
+/**
+ * 本步预算已经用完时替换正文的短标记。不计入预算：空正文会让模型以为工具什么也没返回，
+ * 一句话的代价远小于模型因此误判后重复调用。
+ */
+internal fun stepBudgetExhaustedMarker(originalChars: Int): String =
+    "[Output omitted: this step's tool output budget is used up ($originalChars chars not shown). " +
+        "Call the tool again in a later step if you need the result.]"
+
 internal suspend fun applyStepToolOutputBudget(
     budget: StepToolOutputBudget,
     output: List<UIMessagePart>,
     fitOutput: suspend (maxChars: Int) -> List<UIMessagePart>,
 ): List<UIMessagePart> {
-    val reservation = budget.reserve(toolOutputTextChars(output))
+    val originalChars = toolOutputTextChars(output)
+    val reservation = budget.reserve(originalChars)
     val allowed = reservation.allowanceChars
+    if (allowed <= 0 && originalChars > 0) {
+        budget.commit(reservation, 0)
+        val metadata = output.filterIsInstance<UIMessagePart.Text>().firstNotNullOfOrNull { it.metadata }
+        return listOf(UIMessagePart.Text(text = stepBudgetExhaustedMarker(originalChars), metadata = metadata)) +
+            output.filterNot { it is UIMessagePart.Text }
+    }
     val processed = when {
         allowed <= 0 -> stripTextForZeroBudget(output)
         else -> fitOutput(allowed)

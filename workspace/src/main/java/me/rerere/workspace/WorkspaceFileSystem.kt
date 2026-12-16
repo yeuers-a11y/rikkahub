@@ -35,7 +35,7 @@ class WorkspaceFileSystem(
         Files.newDirectoryStream(dir.toPath()).use { stream ->
             for (path in stream) {
                 val file = path.toFile()
-                if (!file.name.startsWith(".l2s.")) {
+                if (!file.name.startsWith(ATOMIC_STAGING_PREFIX)) {
                     entries += file
                     if (entries.size > limit) entries.pollLast()
                 }
@@ -167,11 +167,9 @@ class WorkspaceFileSystem(
             }
             throw e
         }
-        backup?.let { old ->
-            check(old.deleteRecursively() || !old.exists()) {
-                "Moved $source to $target, but could not remove the old target at ${old.name}"
-            }
-        }
+        // 移动已经成功，删不掉旧目标的备份不能再报失败（调用方会以为没移动而重试）；
+        // 备份是隐藏的 .l2s. 文件，列表里看不到，启动时的 sweepStaleStagingFiles 会清掉
+        backup?.deleteRecursively()
         return targetFile.toEntry(root)
     }
 
@@ -185,7 +183,7 @@ class WorkspaceFileSystem(
             paths
                 .filter { !Files.isSymbolicLink(it) }
                 .filter { Files.isRegularFile(it) || Files.isDirectory(it) }
-                .filter { !it.toFile().name.startsWith(".l2s.") }
+                .filter { !it.toFile().name.startsWith(ATOMIC_STAGING_PREFIX) }
                 .filter { matcher.matches(rootPath.relativize(it).normalizeForMatch()) }
                 .take(config.maxListEntries)
                 .map { it.toFile().toEntry(root) }
@@ -223,7 +221,7 @@ class WorkspaceFileSystem(
                     continue
                 }
                 val file = path.toFile()
-                if (file.name.startsWith(".l2s.")) continue
+                if (file.name.startsWith(ATOMIC_STAGING_PREFIX)) continue
                 if (includeMatcher != null &&
                     !includeMatcher.matches(rootPath.relativize(path).normalizeForMatch())
                 ) {
@@ -257,12 +255,12 @@ class WorkspaceFileSystem(
         check(parent.isDirectory || parent.mkdirs()) {
             "Cannot create parent directory: ${parent.path}"
         }
-        return Files.createTempFile(parent.toPath(), ".l2s.", ".part").toFile()
+        return Files.createTempFile(parent.toPath(), ATOMIC_STAGING_PREFIX, ".part").toFile()
     }
 
     private fun createBackupFile(target: File): File {
         val parent = target.parentFile ?: throw IllegalArgumentException("Path has no parent: $target")
-        val backup = Files.createTempFile(parent.toPath(), ".l2s.old.", ".part").toFile()
+        val backup = Files.createTempFile(parent.toPath(), "${ATOMIC_STAGING_PREFIX}old.", ".part").toFile()
         check(backup.delete()) { "Cannot reserve backup path for: ${target.path}" }
         return backup
     }

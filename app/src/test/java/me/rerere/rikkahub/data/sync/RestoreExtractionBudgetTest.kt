@@ -55,11 +55,23 @@ class RestoreExtractionBudgetTest {
                 ratioCapped.copy(
                     ByteArrayInputStream(ByteArray(1)),
                     ratioOutput,
-                    declaredSize = 65L * 1024 * 1024,
+                    declaredSize = 257L * 1024 * 1024,
                 )
             }
         }
         assertEquals(0, ratioOutput.size())
+
+        // 压缩比 100 倍的正常备份不能被比例上限拒绝
+        val compressible = RestoreExtractionBudget.forArchive(
+            archiveBytes = 10L * 1024 * 1024,
+            availableBytes = Long.MAX_VALUE,
+        )
+        compressible.startEntry()
+        compressible.copy(
+            ByteArrayInputStream(ByteArray(1)),
+            ByteArrayOutputStream(),
+            declaredSize = 1_000L * 1024 * 1024,
+        )
 
         val diskCapped = RestoreExtractionBudget.forArchive(
             archiveBytes = 100L * 1024 * 1024,
