@@ -274,8 +274,11 @@ class ChatToolFactory(
                 extraSynonyms = harness.synonymMap,
             ),
             deliveredServerInstructions = deliveredServerInstructions,
-            indexBatchItemOutput = outputIndexing?.let<OutputIndexing, BatchItemOutputIndexer> { indexing ->
-                { toolName, args, fullText -> indexBatchItemOutput(indexing, toolName, args, fullText) }
+            indexBatchItemOutput = outputIndexing?.let { indexing ->
+                val indexer: BatchItemOutputIndexer = { toolName, args, fullText ->
+                    indexBatchItemOutput(indexing, toolName, args, fullText)
+                }
+                indexer
             },
             callMcpTool = { serverId, toolName, args -> mcpManager.callTool(serverId, toolName, args) },
             onUpdateToolMetadata = { serverId, toolName, metadata ->

@@ -51,14 +51,14 @@ fun sweepStaleStagingFiles(
                     return FileVisitResult.SKIP_SUBTREE
                 }
                 if (isStale(dir, attrs)) {
-                    stale += dir
+                    stale.add(dir)
                     return FileVisitResult.SKIP_SUBTREE
                 }
                 return FileVisitResult.CONTINUE
             }
 
             override fun visitFile(file: Path, attrs: BasicFileAttributes): FileVisitResult {
-                if (!attrs.isSymbolicLink && isStale(file, attrs)) stale += file
+                if (!attrs.isSymbolicLink && isStale(file, attrs)) stale.add(file)
                 return FileVisitResult.CONTINUE
             }
 
