@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.files
 
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -51,6 +52,30 @@ class AtomicFileWriteTest {
         writeFileAtomically(target) { it.write("new".toByteArray()) }
 
         assertEquals("new", target.readText())
+        assertTrue(tempFolder.root.listFiles().orEmpty().none { it.name.startsWith(".l2s.") })
+    }
+
+    @Test
+    fun writerThatClosesStreamStillPublishes() {
+        val target = File(tempFolder.root, "closed.txt")
+
+        writeFileAtomically(target) { output ->
+            output.use { it.write("summary".toByteArray()) }
+        }
+
+        assertEquals("summary", target.readText())
+        assertTrue(tempFolder.root.listFiles().orEmpty().none { it.name.startsWith(".l2s.") })
+    }
+
+    @Test
+    fun suspendingWriterThatClosesStreamStillPublishes() = runBlocking {
+        val target = File(tempFolder.root, "export.bin")
+
+        writeFileAtomicallySuspending(target) { output ->
+            output.use { it.write(byteArrayOf(1, 2, 3)) }
+        }
+
+        assertEquals(listOf<Byte>(1, 2, 3), target.readBytes().toList())
         assertTrue(tempFolder.root.listFiles().orEmpty().none { it.name.startsWith(".l2s.") })
     }
 }
