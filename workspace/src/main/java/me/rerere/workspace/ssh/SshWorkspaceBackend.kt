@@ -82,12 +82,40 @@ class SshWorkspaceBackend(
     ): WorkspaceFileEntry {
         val targetPath = if (destinationPath.isBlank()) fileName else "$destinationPath/$fileName"
         val file = resolve(area, targetPath)
+        val staging = file.parentPath().child(".rikkahub-import-${UUID.randomUUID()}.tmp")
         return inputStream.use { input ->
-            withSftp(area, retry = false) { sftp ->
-                sftp.mkdirs(file.parentPath())
-                val target = if (sftp.statOrNull(file) == null) file else sftp.resolveConflict(file)
-                sftp.put(input, target.sftpQuote(), ChannelSftp.OVERWRITE)
-                sftp.requireStat(target, targetPath).toEntry(relativePath(area, target), target.fileName())
+            pool.use(id, config, retry = false) { connection ->
+                var published = false
+                try {
+                    if (area == WorkspaceStorageArea.FILES) connection.ensureDir(workspaceDir)
+                    val stagedAttrs = connection.sftp { sftp ->
+                        sftp.mkdirs(file.parentPath())
+                        sftp.put(input, staging.sftpQuote(), ChannelSftp.OVERWRITE)
+                        sftp.requireStat(staging, targetPath)
+                    }
+                    var target = connection.sftp { sftp ->
+                        if (sftp.statOrNull(file) == null) file else sftp.resolveConflict(file)
+                    }
+                    while (true) {
+                        try {
+                            connection.publishStagedFile(
+                                source = staging,
+                                target = target,
+                                overwrite = false,
+                                displayPath = targetPath,
+                            )
+                            published = true
+                            break
+                        } catch (_: RemoteTargetExistsException) {
+                            target = connection.sftp { sftp -> sftp.resolveConflict(file) }
+                        }
+                    }
+                    stagedAttrs.toEntry(relativePath(area, target), target.fileName())
+                } finally {
+                    if (!published) {
+                        runCatching { connection.sftp { it.rm(staging.sftpQuote()) } }
+                    }
+                }
             }
         }
     }
@@ -105,18 +133,45 @@ class SshWorkspaceBackend(
         val uploadsDir = resolve(WorkspaceStorageArea.FILES, "uploads")
         val target = resolve(WorkspaceStorageArea.FILES, "uploads/$safeName")
         val expectedSize = localFile.length()
-        return withSftp(WorkspaceStorageArea.FILES, retry = true) { sftp ->
+        val existingSize = withSftp(WorkspaceStorageArea.FILES, retry = true) { sftp ->
             sftp.mkdirs(uploadsDir)
             runCatching { sftp.chmod(0x1ED, uploadsDir.sftpQuote()) } // 0755
             val existing = sftp.statOrNull(target)
-            if (existing == null || !existing.isReg || existing.size != expectedSize) {
-                localFile.inputStream().use { input ->
-                    sftp.put(input, target.sftpQuote(), ChannelSftp.OVERWRITE)
+            existing?.takeIf { it.isReg }?.size
+        }
+        if (existingSize != expectedSize) {
+            val staging = target.parentPath().child(".rikkahub-upload-${UUID.randomUUID()}.tmp")
+            pool.use(id, config, retry = true) { connection ->
+                connection.ensureDir(workspaceDir)
+                var published = false
+                try {
+                    val stagedAttrs = connection.sftp { sftp ->
+                        localFile.inputStream().use { input ->
+                            sftp.put(input, staging.sftpQuote(), ChannelSftp.OVERWRITE)
+                        }
+                        sftp.requireStat(staging, target)
+                    }
+                    check(stagedAttrs.size == expectedSize) {
+                        "Upload file changed while being sent: ${localFile.path}"
+                    }
+                    connection.publishStagedFile(
+                        source = staging,
+                        target = target,
+                        overwrite = true,
+                        displayPath = target,
+                    )
+                    published = true
+                } finally {
+                    if (!published) {
+                        runCatching { connection.sftp { it.rm(staging.sftpQuote()) } }
+                    }
                 }
             }
-            runCatching { sftp.chmod(0x1A4, target.sftpQuote()) } // 0644
-            target
         }
+        withSftp(WorkspaceStorageArea.FILES, retry = true) { sftp ->
+            runCatching { sftp.chmod(0x1A4, target.sftpQuote()) } // 0644
+        }
+        return target
     }
 
     override fun fileSize(area: WorkspaceStorageArea, path: String): Long {
@@ -232,6 +287,35 @@ class SshWorkspaceBackend(
 
     private fun backgroundCommand(taskId: String) = SshBackgroundCommand(pool, id, config, taskId)
 
+    /** 在同一目录把完整暂存文件发布为最终文件；覆盖时由 mv 原子替换，不覆盖时优先用硬链接原子占位。 */
+    private fun SshConnection.publishStagedFile(
+        source: String,
+        target: String,
+        overwrite: Boolean,
+        displayPath: String,
+    ) {
+        val command = listOf(
+            shell,
+            "-c",
+            PUBLISH_SCRIPT,
+            "rikkahub",
+            source,
+            target,
+            if (overwrite) "1" else "0",
+        ).joinToString(" ") { it.shellQuote() }
+        val result = exec(command, PUBLISH_TIMEOUT_MS)
+        if (result.timedOut) throw IOException("Timed out publishing $displayPath")
+        when (result.exitCode) {
+            0 -> Unit
+            EXIT_TARGET_EXISTS -> throw RemoteTargetExistsException()
+            -1 -> throw IOException("SSH connection was lost while publishing $displayPath")
+            else -> throw IOException(
+                "Failed to publish $displayPath: " +
+                    result.stderr.trim().ifEmpty { "exit code ${result.exitCode}" }
+            )
+        }
+    }
+
     // 远程登录 shell 不一定是 POSIX shell, 统一交给探测到的 shell 执行;
     // 命令通过位置参数传入, eval "$2" 对命令文本只求值一次;
     // 若工作区存在 .py_packages，将其尾部追加到 PYTHONPATH / PATH（不覆盖用户 ~/.local，也不全局开启 PIP_BREAK_SYSTEM_PACKAGES）
@@ -339,6 +423,21 @@ class SshWorkspaceBackend(
 
     companion object {
         private const val REMOTE_KILL_TIMEOUT_MS = 2_000L
+        private const val PUBLISH_TIMEOUT_MS = 30_000L
+        private const val EXIT_TARGET_EXISTS = 17
+
+        private val PUBLISH_SCRIPT = $$"""
+            if [ "$3" = 1 ]; then
+              mv -f "$1" "$2"
+              exit $?
+            fi
+            if ln "$1" "$2" 2>/dev/null; then
+              rm -f "$1"
+              exit $?
+            fi
+            if [ -e "$2" ] || [ -L "$2" ]; then exit 17; fi
+            mv "$1" "$2"
+        """.trimIndent()
 
         /** 不需要连接即可得到的目录约定, 供界面展示路径使用 */
         fun layoutOf(remoteDir: String): WorkspaceLayout {
@@ -414,6 +513,8 @@ class SshWorkspaceBackend(
         else -> IOException("SFTP error on $displayPath: $message", this)
     }
 }
+
+private class RemoteTargetExistsException : IOException()
 
 /** 按字面规范化绝对路径: 去掉 . 和多余的 /, 解析 .., 不跟随软链 */
 internal fun normalizeAbsolute(path: String): String {

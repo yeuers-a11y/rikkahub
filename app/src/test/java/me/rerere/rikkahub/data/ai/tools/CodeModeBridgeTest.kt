@@ -1383,7 +1383,8 @@ class CodeModeBridgeTest {
                         bad_stage_code = e.code
 
                     staged = stage_action("mcp__Finance__post_voucher", {"voucher_id": "v3"}, summary="过账凭证 v3")
-                    {"r1": r1["posted"], "r2": r2["posted"], "deniedCode": denied_code, "badStageCode": bad_stage_code, "stagedIdx": staged["index"]}
+                    staged_default = stage_action("mcp__Finance__post_voucher", {"voucher_id": "v4"}, summary="Finance / post_voucher")
+                    {"r1": r1["posted"], "r2": r2["posted"], "deniedCode": denied_code, "badStageCode": bad_stage_code, "stagedIdx": staged["index"], "defaultStagedIdx": staged_default["index"]}
                 """.trimIndent(),
                 language = CodeModeLanguage.PYTHON,
                 cwd = "",
@@ -1412,9 +1413,11 @@ class CodeModeBridgeTest {
             assertEquals("user_rejected", obj["deniedCode"]!!.jsonPrimitive.content)
             assertEquals("invalid_arguments", obj["badStageCode"]!!.jsonPrimitive.content)
             assertEquals(0, obj["stagedIdx"]!!.jsonPrimitive.int)
-            assertEquals(1, execResult.stagedActions.size)
-            assertEquals("过账凭证 v3", execResult.stagedActions.single().summary)
-            assertTrue(execResult.stagedActions.single().requiresApproval)
+            assertEquals(1, obj["defaultStagedIdx"]!!.jsonPrimitive.int)
+            assertEquals(2, execResult.stagedActions.size)
+            assertEquals("过账凭证 v3", execResult.stagedActions[0].summary)
+            assertEquals("", execResult.stagedActions[1].summary)
+            assertTrue(execResult.stagedActions.all { it.requiresApproval })
         }
 
     @Test

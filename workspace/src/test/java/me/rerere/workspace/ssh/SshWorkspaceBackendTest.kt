@@ -289,6 +289,30 @@ class SshWorkspaceBackendTest {
     }
 
     @Test
+    fun failedImportDoesNotExposePartialFile() {
+        val backend = backend()
+        File(remoteDir, "notes").mkdirs()
+        val broken = object : java.io.InputStream() {
+            private var sentPrefix = false
+
+            override fun read(): Int {
+                if (!sentPrefix) {
+                    sentPrefix = true
+                    return 'x'.code
+                }
+                throw java.io.IOException("connection lost")
+            }
+        }
+
+        assertThrows(Exception::class.java) {
+            backend.importFile(WorkspaceStorageArea.FILES, "notes", "a.txt", broken)
+        }
+
+        assertFalse(File(remoteDir, "notes/a.txt").exists())
+        assertTrue(File(remoteDir, "notes").listFiles().orEmpty().none { it.name.startsWith(".rikkahub-") })
+    }
+
+    @Test
     fun absolutePathsAndSystemArea() {
         val backend = backend()
         val path = "${remoteDir.path}/deep/dir/file.txt"

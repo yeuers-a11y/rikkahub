@@ -9,6 +9,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.nio.file.Files
 
 class WorkspaceFileSystemTest {
@@ -102,6 +104,25 @@ class WorkspaceFileSystemTest {
         assertEquals("old", fs.readText(root, "photo.png"))
     }
 
+    @Test
+    fun failedImportDoesNotLeaveAPartialFileBehind() {
+        val broken = object : InputStream() {
+            private var sentPrefix = false
+
+            override fun read(): Int {
+                if (!sentPrefix) {
+                    sentPrefix = true
+                    return 'x'.code
+                }
+                throw IOException("connection lost")
+            }
+        }
+
+        assertThrows(IOException::class.java) { fs.importBytes(root, "partial.txt", broken) }
+        assertFalse(File(root, "partial.txt").exists())
+        assertTrue(root.listFiles().orEmpty().none { it.name.startsWith(".l2s.") })
+    }
+
     // ---- 删除和移动 ----
 
     @Test
@@ -138,6 +159,27 @@ class WorkspaceFileSystemTest {
         fs.writeText(root, "a.txt", "a")
         assertThrows(IllegalArgumentException::class.java) { fs.move(root, "a.txt", "../outside/a.txt") }
         assertTrue(File(root, "a.txt").exists())
+    }
+
+    @Test
+    fun moveCannotReplaceWorkspaceRoot() {
+        fs.writeText(root, "a.txt", "a")
+        assertThrows(IllegalArgumentException::class.java) { fs.move(root, "a.txt", ".", overwrite = true) }
+        assertTrue(root.isDirectory)
+        assertEquals("a", fs.readText(root, "a.txt"))
+    }
+
+    @Test
+    fun rejectedMoveIntoSelfDoesNotDeleteExistingTarget() {
+        fs.writeText(root, "dir/source.txt", "source")
+        fs.writeText(root, "dir/sub/dir/target.txt", "target")
+
+        assertThrows(IllegalArgumentException::class.java) {
+            fs.move(root, "dir", "dir/sub/dir", overwrite = true)
+        }
+
+        assertEquals("source", fs.readText(root, "dir/source.txt"))
+        assertEquals("target", fs.readText(root, "dir/sub/dir/target.txt"))
     }
 
     // ---- 列表和搜索 ----
@@ -192,5 +234,16 @@ class WorkspaceFileSystemTest {
         fs.writeText(root, "a.txt", (1..10).joinToString("\n") { "hit $it" })
         val capped = WorkspaceFileSystem(WorkspaceConfig(maxSearchResults = 4))
         assertEquals(4, capped.grep(root, "hit").size)
+    }
+
+    @Test
+    fun traversalDoesNotReadFileSymlinksOutsideRoot() {
+        Files.createSymbolicLink(
+            File(root, "escape.txt").toPath(),
+            File(outside, "secret.txt").toPath(),
+        )
+
+        assertTrue(fs.grep(root, "secret").isEmpty())
+        assertFalse(fs.glob(root, "*.txt").any { it.name == "escape.txt" })
     }
 }

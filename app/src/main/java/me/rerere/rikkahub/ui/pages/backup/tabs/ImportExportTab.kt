@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.ui.pages.backup.tabs
 
+import android.content.Context
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -23,12 +25,16 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.ui.toast.ToastType
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.FileExport
 import me.rerere.hugeicons.stroke.FileImport
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.WebDavConfig
+import me.rerere.rikkahub.data.files.copyToTempFile
 import me.rerere.rikkahub.data.sync.importer.DeepSeekImportResult
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.context.LocalToaster
@@ -37,9 +43,26 @@ import me.rerere.rikkahub.ui.pages.backup.components.BackupActionIcon
 import me.rerere.rikkahub.ui.pages.backup.components.backupContentItem
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
+import java.io.IOException
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
+
+private suspend fun Context.copyImportToTempFile(
+    sourceUri: Uri,
+    prefix: String,
+    description: String,
+): File = withContext(Dispatchers.IO) {
+    val input = contentResolver.openInputStream(sourceUri)
+        ?: throw IOException("Cannot open the selected backup file")
+    input.use {
+        it.copyToTempFile(
+            directory = cacheDir,
+            prefix = prefix,
+            suffix = ".zip",
+            description = description,
+        )
+    }
+}
 
 @Composable
 fun ImportExportTab(
@@ -65,32 +88,38 @@ fun ImportExportTab(
         uri?.let { targetUri ->
             scope.launch {
                 isExporting = true
-                runCatching {
-                    // 导出文件
+                try {
                     val exportFile = vm.exportToFile()
-
-                    // 复制到用户选择的位置
-                    context.contentResolver.openOutputStream(targetUri)?.use { outputStream ->
-                        FileInputStream(exportFile).use { inputStream ->
-                            inputStream.copyTo(outputStream)
+                    try {
+                        withContext(Dispatchers.IO) {
+                            val outputStream = requireNotNull(
+                                context.contentResolver.openOutputStream(targetUri)
+                            ) {
+                                "Cannot open the selected destination"
+                            }
+                            outputStream.use { output ->
+                                FileInputStream(exportFile).use { input ->
+                                    input.copyTo(output, bufferSize = 64 * 1024)
+                                }
+                            }
                         }
+                        toaster.show(
+                            context.getString(R.string.backup_page_backup_success),
+                            type = ToastType.Success
+                        )
+                    } finally {
+                        exportFile.delete()
                     }
-
-                    // 清理临时文件
-                    exportFile.delete()
-
-                    toaster.show(
-                        context.getString(R.string.backup_page_backup_success),
-                        type = ToastType.Success
-                    )
-                }.onFailure { e ->
-                    e.printStackTrace()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
                     toaster.show(
                         context.getString(R.string.backup_page_restore_failed, e.message ?: ""),
                         type = ToastType.Error
                     )
+                } finally {
+                    isExporting = false
                 }
-                isExporting = false
             }
         }
     }
@@ -102,38 +131,28 @@ fun ImportExportTab(
         uri?.let { sourceUri ->
             scope.launch {
                 isRestoring = true
-                runCatching {
+                try {
                     when (importType) {
                         "local" -> {
-                            // 本地备份导入：处理zip文件
-                            val tempFile =
-                                File(context.cacheDir, "temp_restore_${System.currentTimeMillis()}.zip")
-
-                            context.contentResolver.openInputStream(sourceUri)?.use { inputStream ->
-                                FileOutputStream(tempFile).use { outputStream ->
-                                    inputStream.copyTo(outputStream)
-                                }
+                            val tempFile = context.copyImportToTempFile(
+                                sourceUri = sourceUri,
+                                prefix = "temp_restore_",
+                                description = "Local backup",
+                            )
+                            try {
+                                vm.restoreFromLocalFile(tempFile)
+                            } finally {
+                                tempFile.delete()
                             }
-
-                            // 从临时文件恢复
-                            vm.restoreFromLocalFile(tempFile)
-
-                            // 清理临时文件
-                            tempFile.delete()
                         }
 
                         "chatbox" -> {
-                            // Chatbox Backup v2：处理 ZIP 文件
-                            val tempFile =
-                                File(context.cacheDir, "temp_chatbox_${System.currentTimeMillis()}.zip")
-
+                            val tempFile = context.copyImportToTempFile(
+                                sourceUri = sourceUri,
+                                prefix = "temp_chatbox_",
+                                description = "Chatbox backup",
+                            )
                             try {
-                                context.contentResolver.openInputStream(sourceUri)?.use { inputStream ->
-                                    FileOutputStream(tempFile).use { outputStream ->
-                                        inputStream.copyTo(outputStream)
-                                    }
-                                }
-
                                 vm.restoreFromChatBox(tempFile)
                             } finally {
                                 tempFile.delete()
@@ -145,21 +164,16 @@ fun ImportExportTab(
                         }
 
                         "cherry" -> {
-                            // Cherry Studio导入：处理zip文件
-                            val tempFile =
-                                File(context.cacheDir, "temp_cherry_${System.currentTimeMillis()}.zip")
-
-                            context.contentResolver.openInputStream(sourceUri)?.use { inputStream ->
-                                FileOutputStream(tempFile).use { outputStream ->
-                                    inputStream.copyTo(outputStream)
-                                }
+                            val tempFile = context.copyImportToTempFile(
+                                sourceUri = sourceUri,
+                                prefix = "temp_cherry_",
+                                description = "Cherry Studio backup",
+                            )
+                            try {
+                                vm.restoreFromCherryStudio(tempFile)
+                            } finally {
+                                tempFile.delete()
                             }
-
-                            // 从Cherry Studio备份恢复
-                            vm.restoreFromCherryStudio(tempFile)
-
-                            // 清理临时文件
-                            tempFile.delete()
                         }
                     }
 
@@ -170,14 +184,16 @@ fun ImportExportTab(
                         )
                         onShowRestartDialog()
                     }
-                }.onFailure { e ->
-                    e.printStackTrace()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
                     toaster.show(
                         context.getString(R.string.backup_page_restore_failed, e.message ?: ""),
                         type = ToastType.Error
                     )
+                } finally {
+                    isRestoring = false
                 }
-                isRestoring = false
             }
         }
     }

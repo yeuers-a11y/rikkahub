@@ -14,6 +14,10 @@ import me.rerere.rikkahub.data.skills.SkillPaths
 // 与 Agent Skills 规范的 description 上限一致
 private const val MAX_SKILL_DESCRIPTION_LENGTH = 1024
 
+private const val SKILL_CATALOG_BUDGET_CHARS = 8 * 1024
+
+private val SKILL_DESCRIPTION_TIERS = listOf(MAX_SKILL_DESCRIPTION_LENGTH, 512, 256, 128, 64, 32, 0)
+
 fun createSkillTools(
     enabledSkills: Set<String>,
     allSkills: List<SkillMetadata>,
@@ -28,43 +32,21 @@ fun createSkillTools(
             // 只读，同一批里可以和其他只读调用并发执行
             concurrencySafe = { true },
             description = """
-                Load and apply a skill to get specialized instructions or capabilities.
-                Call this tool when the user's request matches one of the available skills.
+                Load and apply a skill matching <available_skills>.
             """.trimIndent(),
-            systemPrompt = { _, _ ->
-                buildString {
-                    appendLine("**Skills**")
-                    appendLine(
-                        "You have access to the following skills. Use the `use_skill` tool to load a skill's instructions when the user's request matches."
-                    )
-                    appendLine("<available_skills>")
-                    available.forEach { skill ->
-                        appendLine("  <skill>")
-                        // 技能可能来自第三方导入，转义并限长，防止 name/description 闭合标签注入任意系统提示
-                        appendLine("    <name>${skill.name.escapeXml()}</name>")
-                        appendLine(
-                            "    <description>${skill.description.take(
-                                MAX_SKILL_DESCRIPTION_LENGTH
-                            ).escapeXml()}</description>"
-                        )
-                        appendLine("  </skill>")
-                    }
-                    append("</available_skills>")
-                    appendLine()
-                }
-            },
+            systemPrompt = { _, _ -> buildSkillCatalogPrompt(available) },
             parameters = {
                 InputSchema.Obj(
                     properties = buildJsonObject {
                         put("name", buildJsonObject {
                             put("type", "string")
-                            put("description", "The name of the skill to use")
+                            put("description", "Skill name from <available_skills>")
                         })
                         put("path", buildJsonObject {
                             put("type", "string")
                             put(
                                 "description",
-                                "Optional relative path to a file inside the skill directory. Omit to read the default SKILL.md instructions. Only use paths extracted from Markdown links in the SKILL.md content. Do NOT guess or infer paths."
+                                "Optional path in skill dir; omit for SKILL.md. Use only Markdown-linked paths (never guess)."
                             )
                         })
                     },
@@ -91,6 +73,61 @@ fun createSkillTools(
             }
         )
     )
+}
+
+internal fun buildSkillCatalogPrompt(available: List<SkillMetadata>): String {
+    fun render(
+        entries: List<SkillMetadata>,
+        descriptionLimit: Int,
+        budgetCapped: Boolean = false,
+    ): String = buildString {
+        appendLine("**Skills** — load with `use_skill`:")
+        appendLine("<available_skills>")
+        entries.forEach { skill ->
+            // 技能可能来自第三方导入，转义并限长，防止 name/description 闭合标签注入任意系统提示
+            appendLine(
+                formatSkillCatalogEntry(
+                    name = skill.name,
+                    description = skill.description,
+                    maxDescriptionChars = descriptionLimit,
+                )
+            )
+        }
+        append("</available_skills>")
+        appendLine()
+        val omitted = available.size - entries.size
+        if (omitted > 0) {
+            appendLine("($omitted more skills omitted to fit the prompt budget.)")
+        }
+        if (budgetCapped) {
+            appendLine("Catalog capped to fit context; reduce enabled skills if more are needed.")
+        }
+        if (descriptionLimit < MAX_SKILL_DESCRIPTION_LENGTH) {
+            appendLine("Descriptions shortened to fit; load a skill for full instructions.")
+        }
+    }
+
+    var prompt = render(available, MAX_SKILL_DESCRIPTION_LENGTH)
+    if (prompt.length > SKILL_CATALOG_BUDGET_CHARS) {
+        for (tier in SKILL_DESCRIPTION_TIERS.drop(1)) {
+            prompt = render(available, tier)
+            if (prompt.length <= SKILL_CATALOG_BUDGET_CHARS) break
+        }
+    }
+    if (prompt.length > SKILL_CATALOG_BUDGET_CHARS) {
+        for (count in available.size - 1 downTo 0) {
+            val candidate = render(
+                entries = available.take(count),
+                descriptionLimit = SKILL_DESCRIPTION_TIERS.last(),
+                budgetCapped = true,
+            )
+            if (candidate.length <= SKILL_CATALOG_BUDGET_CHARS) {
+                prompt = candidate
+                break
+            }
+        }
+    }
+    return prompt
 }
 
 internal fun String.escapeXml(): String = buildString(length) {

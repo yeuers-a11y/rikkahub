@@ -1,12 +1,19 @@
 package me.rerere.workspace
 
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.FileSystems
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.util.TreeSet
 import kotlin.io.path.name
 
 class WorkspaceFileSystem(
@@ -16,12 +23,25 @@ class WorkspaceFileSystem(
         val dir = resolvePath(root, path)
         require(dir.exists()) { "Path does not exist: $path" }
         require(dir.isDirectory) { "Path is not a directory: $path" }
-        return dir.listFiles()
-            .orEmpty()
-            .filter { !it.name.startsWith(".l2s.") }
-            .sortedWith(compareBy<File> { !it.isDirectory }.thenBy { it.name.lowercase() })
-            .take(config.maxListEntries)
-            .map { it.toEntry(root) }
+        val limit = config.maxListEntries
+        if (limit <= 0) return emptyList()
+
+        // 大目录不能先完整排序再截断；只保留排在前面的有限条目，枚举期间的内存随上限而不是目录大小增长。
+        val entries = TreeSet(
+            compareBy<File> { !it.isDirectory }
+                .thenBy { it.name.lowercase() }
+                .thenBy { it.name },
+        )
+        Files.newDirectoryStream(dir.toPath()).use { stream ->
+            for (path in stream) {
+                val file = path.toFile()
+                if (!file.name.startsWith(".l2s.")) {
+                    entries += file
+                    if (entries.size > limit) entries.pollLast()
+                }
+            }
+        }
+        return entries.map { it.toEntry(root) }
     }
 
     fun readText(root: File, path: String, charset: Charset = StandardCharsets.UTF_8): String {
@@ -48,17 +68,41 @@ class WorkspaceFileSystem(
         val file = resolvePath(root, path)
         require(!file.exists() || overwrite) { "File already exists: $path" }
         require(!file.exists() || file.isFile) { "Path is not a file: $path" }
-        file.parentFile?.mkdirs()
-        file.writeBytes(bytes)
+        val staging = createStagingFile(file)
+        try {
+            FileOutputStream(staging).use { output ->
+                output.write(bytes)
+                output.fd.sync()
+            }
+            commitStaging(staging, file, overwrite)
+        } finally {
+            staging.delete()
+        }
         return file.toEntry(root)
     }
 
     fun importBytes(root: File, path: String, inputStream: InputStream): WorkspaceFileEntry {
         val file = resolvePath(root, path)
-        file.parentFile?.mkdirs()
-        val target = if (!file.exists()) file else resolveConflict(file)
-        inputStream.use { input -> target.outputStream().use { input.copyTo(it) } }
-        return target.toEntry(root)
+        val staging = createStagingFile(file)
+        try {
+            inputStream.use { input ->
+                FileOutputStream(staging).use { output ->
+                    input.copyTo(output)
+                    output.fd.sync()
+                }
+            }
+            var target = if (file.exists()) resolveConflict(file) else file
+            while (true) {
+                try {
+                    commitStaging(staging, target, overwrite = false)
+                    return target.toEntry(root)
+                } catch (_: FileAlreadyExistsException) {
+                    target = resolveConflict(file)
+                }
+            }
+        } finally {
+            staging.delete()
+        }
     }
 
     private fun resolveConflict(file: File): File {
@@ -66,7 +110,10 @@ class WorkspaceFileSystem(
         val ext = file.extension.let { if (it.isNotEmpty()) ".$it" else "" }
         var n = 1
         var candidate: File
-        do { candidate = File(file.parentFile, "$stem ($n)$ext"); n++ } while (candidate.exists())
+        do {
+            candidate = File(file.parentFile, "$stem ($n)$ext")
+            n++
+        } while (candidate.exists())
         return candidate
     }
 
@@ -87,17 +134,43 @@ class WorkspaceFileSystem(
         val sourceFile = resolvePath(root, source)
         val targetFile = resolvePath(root, target)
         require(sourceFile.exists()) { "Source does not exist: $source" }
+        require(targetFile != root.canonicalFile) { "Refusing to replace workspace root" }
+        val sourcePath = sourceFile.toPath()
+        val targetPath = targetFile.toPath()
+        require(targetPath == sourcePath || !targetPath.startsWith(sourcePath)) {
+            "Cannot move $source into itself"
+        }
         if (targetFile.exists()) {
             require(overwrite) { "Target already exists: $target" }
-            if (targetFile.isDirectory) {
-                targetFile.deleteRecursively()
-            } else {
-                targetFile.delete()
-            }
+            if (targetFile == sourceFile) return sourceFile.toEntry(root)
         }
         targetFile.parentFile?.mkdirs()
-        require(sourceFile.renameTo(targetFile)) {
-            "Failed to move $source to $target"
+
+        // 覆盖目录不能先递归删除：搬运失败时用户会同时失去原文件和目标文件。
+        // 先把目标原子挪到同目录下的隐藏备份，成功后再删备份，失败则把备份挪回去。
+        val backup = if (targetFile.exists()) {
+            createBackupFile(targetFile).also {
+                atomicMove(targetFile, it)
+            }
+        } else {
+            null
+        }
+        try {
+            atomicMove(sourceFile, targetFile)
+        } catch (e: Exception) {
+            if (backup != null) {
+                try {
+                    atomicMove(backup, targetFile)
+                } catch (restoreError: Exception) {
+                    e.addSuppressed(restoreError)
+                }
+            }
+            throw e
+        }
+        backup?.let { old ->
+            check(old.deleteRecursively() || !old.exists()) {
+                "Moved $source to $target, but could not remove the old target at ${old.name}"
+            }
         }
         return targetFile.toEntry(root)
     }
@@ -107,11 +180,13 @@ class WorkspaceFileSystem(
         val start = resolvePath(root, path)
         require(start.exists()) { "Path does not exist: $path" }
         val matcher = FileSystems.getDefault().getPathMatcher("glob:$pattern")
+        val rootPath = root.canonicalFile.toPath()
         return walk(start) { paths ->
             paths
+                .filter { !Files.isSymbolicLink(it) }
                 .filter { Files.isRegularFile(it) || Files.isDirectory(it) }
                 .filter { !it.toFile().name.startsWith(".l2s.") }
-                .filter { matcher.matches(root.toPath().relativize(it).normalizeForMatch()) }
+                .filter { matcher.matches(rootPath.relativize(it).normalizeForMatch()) }
                 .take(config.maxListEntries)
                 .map { it.toFile().toEntry(root) }
                 .toList()
@@ -134,34 +209,40 @@ class WorkspaceFileSystem(
         val includeMatcher = includeGlob
             ?.takeIf { it.isNotBlank() }
             ?.let { FileSystems.getDefault().getPathMatcher("glob:$it") }
+        val rootPath = root.canonicalFile.toPath()
 
         val results = mutableListOf<WorkspaceSearchMatch>()
-        walk(start) { paths ->
-            paths
-                .filter { Files.isRegularFile(it) }
-                .filter { !it.toFile().name.startsWith(".l2s.") }
-                .forEach { path ->
-                    if (results.size >= config.maxSearchResults) return@forEach
-                    if (includeMatcher != null &&
-                        !includeMatcher.matches(root.toPath().relativize(path).normalizeForMatch())
-                    ) {
-                        return@forEach
-                    }
-                    val file = path.toFile()
-                    if (file.length() > config.maxReadBytes) return@forEach
-                    file.useLines(StandardCharsets.UTF_8) { lines ->
-                        lines.forEachIndexed { index, line ->
-                            if (results.size >= config.maxSearchResults) return@useLines
-                            if (matcher.containsMatchIn(line)) {
-                                results += WorkspaceSearchMatch(
-                                    path = file.relativePath(root),
-                                    line = index + 1,
-                                    text = line,
-                                )
-                            }
+        if (config.maxSearchResults <= 0) return results
+        Files.walk(start.toPath()).use { stream ->
+            val iterator = stream.iterator()
+            while (results.size < config.maxSearchResults && iterator.hasNext()) {
+                val path = iterator.next()
+                if (Files.isSymbolicLink(path) ||
+                    !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)
+                ) {
+                    continue
+                }
+                val file = path.toFile()
+                if (file.name.startsWith(".l2s.")) continue
+                if (includeMatcher != null &&
+                    !includeMatcher.matches(rootPath.relativize(path).normalizeForMatch())
+                ) {
+                    continue
+                }
+                if (file.length() > config.maxReadBytes) continue
+                file.useLines(StandardCharsets.UTF_8) { lines ->
+                    lines.forEachIndexed { index, line ->
+                        if (results.size >= config.maxSearchResults) return@useLines
+                        if (matcher.containsMatchIn(line)) {
+                            results += WorkspaceSearchMatch(
+                                path = file.relativePath(root),
+                                line = index + 1,
+                                text = line,
+                            )
                         }
                     }
                 }
+            }
         }
         return results
     }
@@ -170,6 +251,47 @@ class WorkspaceFileSystem(
         Files.walk(start.toPath()).use { stream ->
             block(stream.iterator().asSequence())
         }
+
+    private fun createStagingFile(target: File): File {
+        val parent = target.parentFile ?: throw IllegalArgumentException("Path has no parent: $target")
+        check(parent.isDirectory || parent.mkdirs()) {
+            "Cannot create parent directory: ${parent.path}"
+        }
+        return Files.createTempFile(parent.toPath(), ".l2s.", ".part").toFile()
+    }
+
+    private fun createBackupFile(target: File): File {
+        val parent = target.parentFile ?: throw IllegalArgumentException("Path has no parent: $target")
+        val backup = Files.createTempFile(parent.toPath(), ".l2s.old.", ".part").toFile()
+        check(backup.delete()) { "Cannot reserve backup path for: ${target.path}" }
+        return backup
+    }
+
+    private fun commitStaging(staging: File, target: File, overwrite: Boolean) {
+        if (overwrite) {
+            try {
+                Files.move(
+                    staging.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                // 宁可不写，也不能退回到直接截断目标文件；失败时原文件和完整暂存文件都还在。
+                throw IOException("Atomic file replacement is not supported: ${target.path}")
+            }
+        } else {
+            Files.move(staging.toPath(), target.toPath())
+        }
+    }
+
+    private fun atomicMove(source: File, target: File) {
+        try {
+            Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE)
+        } catch (_: AtomicMoveNotSupportedException) {
+            throw IOException("Atomic move is not supported between ${source.path} and ${target.path}")
+        }
+    }
 
     private fun resolvePath(root: File, path: String): File {
         root.mkdirs()

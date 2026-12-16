@@ -13,6 +13,9 @@ interface ManagedFileDAO {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(file: ManagedFileEntity): Long
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(files: List<ManagedFileEntity>): List<Long>
+
     @Update
     suspend fun update(file: ManagedFileEntity)
 
@@ -25,11 +28,20 @@ interface ManagedFileDAO {
     @Query("SELECT * FROM managed_files WHERE folder = :folder ORDER BY created_at DESC")
     fun listByFolder(folder: String): Flow<List<ManagedFileEntity>>
 
+    @Query("SELECT * FROM managed_files WHERE folder = :folder ORDER BY created_at DESC")
+    suspend fun listByFolderSnapshot(folder: String): List<ManagedFileEntity>
+
     @Query("DELETE FROM managed_files WHERE id = :id")
     suspend fun deleteById(id: Long): Int
 
+    @Query("DELETE FROM managed_files WHERE id IN (:ids)")
+    suspend fun deleteByIds(ids: List<Long>): Int
+
     @Query("DELETE FROM managed_files WHERE relative_path = :relativePath")
     suspend fun deleteByPath(relativePath: String): Int
+
+    @Query("DELETE FROM managed_files WHERE relative_path IN (:relativePaths)")
+    suspend fun deleteByPaths(relativePaths: List<String>): Int
 
     @Query("DELETE FROM managed_files WHERE folder = :folder")
     suspend fun deleteByFolder(folder: String): Int

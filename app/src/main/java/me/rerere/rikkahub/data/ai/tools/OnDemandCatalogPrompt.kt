@@ -13,9 +13,13 @@ private const val COMPACT_CATALOG_MAX_CHARS = 4000
 
 private const val COMPACT_PARAM_NOTE_MAX_CHARS = 120
 
+private const val COMPACT_SIGNATURE_MAX_PARAMS = 12
+
+private const val MAX_SERVER_INSTRUCTIONS_CHARS = 1_500
+
 private const val MIN_BOILERPLATE_CHARS = 40
 
-private const val MIN_BOILERPLATE_GROUP_SIZE = 3
+private const val MIN_BOILERPLATE_GROUP_SIZE = 2
 
 private const val BOILERPLATE_MIN_RATIO = 0.6
 
@@ -43,57 +47,111 @@ internal fun buildDeferredCatalogPrompt(
     val grouped = entries
         .groupBy { it.entry.server ?: "other" }
         .toSortedMap()
+    val uniqueGrouped = grouped.mapValues { (_, serverEntries) ->
+        serverEntries.sortedBy { it.entry.shortName }.distinctBy { it.entry.shortName }
+    }
+    val totalUnique = uniqueGrouped.values.sumOf { it.size }
+    val uniqueEntries = uniqueGrouped.values.flatten()
 
-    fun renderXml(labelSelector: (IndexedCatalog.IndexedEntry) -> String): String = buildString {
+    fun renderXml(
+        selected: List<IndexedCatalog.IndexedEntry>,
+        omittedCount: Int = 0,
+        labelSelector: (IndexedCatalog.IndexedEntry) -> String,
+    ): String = buildString {
         appendLine("<available_mcp_tools>")
-        grouped.forEach { (server, serverEntries) ->
-            val renderedItems = serverEntries
-                .sortedBy { it.entry.shortName }
-                .distinctBy { it.entry.shortName }
-                .map(labelSelector)
+        selected
+            .groupBy { it.entry.server ?: "other" }
+            .toSortedMap()
+            .forEach { (server, serverEntries) ->
+                val renderedItems = serverEntries.map(labelSelector)
+                appendLine(
+                    "  <server name=\"${server.escapeXmlAttr()}\">${renderedItems.joinToString(
+                        ", "
+                    ) { it.escapeXmlText() }}</server>"
+                )
+            }
+        if (omittedCount > 0) {
             appendLine(
-                "  <server name=\"${server.escapeXmlAttr()}\">${renderedItems.joinToString(", ") { it.escapeXmlText() }}</server>"
+                "  <omitted count=\"$omittedCount\">Use `$SEARCH_TOOLS_NAME(query=...)` " +
+                    "or exact names to inspect.</omitted>"
             )
         }
         appendLine("</available_mcp_tools>")
     }
 
-    val xmlBlock = if (entries.size <= COMPACT_CATALOG_MAX_TOOLS) {
-        val fullSigXml = renderXml { it.compactSignature }
+    fun selectNamesRoundRobin(limit: Int): List<IndexedCatalog.IndexedEntry> {
+        if (limit <= 0) return emptyList()
+        val result = ArrayList<IndexedCatalog.IndexedEntry>(minOf(limit, totalUnique))
+        val lists = uniqueGrouped.values
+        var index = 0
+        while (result.size < limit) {
+            var added = false
+            for (list in lists) {
+                if (index < list.size && result.size < limit) {
+                    result += list[index]
+                    added = true
+                }
+            }
+            if (!added) break
+            index++
+        }
+        return result
+    }
+
+    fun renderNamesFittingBudget(): String {
+        val allNamesXml = renderXml(uniqueEntries) { it.entry.shortName }
+        if (allNamesXml.length <= COMPACT_CATALOG_MAX_CHARS) return allNamesXml
+
+        var low = 0
+        var high = totalUnique
+        var best = 0
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            val candidate = renderXml(
+                selected = selectNamesRoundRobin(mid),
+                labelSelector = { it.entry.shortName },
+                omittedCount = totalUnique - mid,
+            )
+            if (candidate.length <= COMPACT_CATALOG_MAX_CHARS) {
+                best = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return renderXml(
+            selected = selectNamesRoundRobin(best),
+            labelSelector = { it.entry.shortName },
+            omittedCount = totalUnique - best,
+        )
+    }
+
+    val xmlBlock = if (totalUnique <= COMPACT_CATALOG_MAX_TOOLS) {
+        val fullSigXml = renderXml(uniqueEntries) { it.compactSignature }
         if (fullSigXml.length <= COMPACT_CATALOG_MAX_CHARS) {
             fullSigXml
         } else {
-            val reqOnlyXml = renderXml { it.compactSignatureRequiredOnly }
+            val reqOnlyXml = renderXml(uniqueEntries) { it.compactSignatureRequiredOnly }
             if (reqOnlyXml.length <= COMPACT_CATALOG_MAX_CHARS) {
                 reqOnlyXml
             } else {
-                renderXml { it.entry.shortName }
+                renderNamesFittingBudget()
             }
         }
     } else {
-        renderXml { it.entry.shortName }
+        renderNamesFittingBudget()
     }
 
     return buildString {
-        appendLine("**On-Demand MCP Tools**")
         appendLine(
-            "The following MCP tools are loaded on demand to save context. Their full name format is `mcp__<server>__<tool>` (legend: `param*` required, `param?` optional, `[R]` read-only, `[W]` mutating, `[W!]` destructive/approval, `<- dep` prerequisite)."
-        )
-        appendLine(
-            "- Prefer `$SEARCH_TOOLS_NAME` with `names` when you already see the target tool names below (returns compact typed signatures + auto-expanded prerequisite dependencies; pass `detail=\"full\"` for raw JSON Schema)."
-        )
-        appendLine(
-            "- Use `$SEARCH_TOOLS_NAME` with `query` (plus optional `servers` / `read_only`) to browse summaries with signatures."
-        )
-        appendLine(
-            "- Use `$CALL_TOOL_NAME` to execute a single tool or up to $MAX_BATCH_CALLS independent tools concurrently via `calls`."
-        )
-        appendLine(
-            "- If a domain/Chinese query missed a tool you later locate, or you learn a tool's concise summary / prerequisite dependencies, call `$ANNOTATE_TOOL_NAME` (no approval needed) to save distinctive alias tags/notes for future searches."
+            "**On-Demand MCP** (`mcp__<server>__<tool>`; `*` required, `?` optional; default read-only unless " +
+                "`[W]` write, `[W!]` destructive/approval, `[?]` unknown; `<- dep` prerequisite). " +
+                "Meta: `$SEARCH_TOOLS_NAME` (schemas/resources/skills), `$CALL_TOOL_NAME` (<=$MAX_BATCH_CALLS via `calls`), " +
+                "`$ANNOTATE_TOOL_NAME` (aliases/notes/deps)."
         )
         if (codeModeEnabled) {
             appendLine(
-                "- For multi-step workflows, loops, batch calls, or filtering large outputs (including fetching truncated `artifact.url` data via `load_artifact(...)`), prefer `$CODE_EXECUTE_TOOL_NAME`."
+                "- Prefer `$CODE_EXECUTE_TOOL_NAME` for multi-step/loops/batches/large-output filtering."
             )
         }
         append(xmlBlock)
@@ -136,7 +194,7 @@ internal fun buildCatalogCompactSignature(
     val accessTag = when {
         accessKind == ToolAccessKind.DESTRUCTIVE || requiresApproval -> "W!"
         accessKind == ToolAccessKind.MUTATING -> "W"
-        accessKind == ToolAccessKind.READ_ONLY -> "R"
+        accessKind == ToolAccessKind.UNKNOWN -> "?"
         else -> ""
     }
     // 只用会话内冻结的依赖（或构建目录时的静态元数据），不读 liveMetadata，保证 L0 在一轮内字节级不变
@@ -177,6 +235,7 @@ internal fun formatCompactSchema(schema: InputSchema?): CompactSchemaView {
     val sigParts = mutableListOf<String>()
     val notes = LinkedHashMap<String, String>()
 
+    val signatureKeys = orderedKeys.take(COMPACT_SIGNATURE_MAX_PARAMS)
     for (key in orderedKeys) {
         val prop = properties[key] as? JsonObject
         val isReq = key in requiredSet
@@ -187,12 +246,18 @@ internal fun formatCompactSchema(schema: InputSchema?): CompactSchemaView {
             ?.takeIf { it.length <= 24 }
             ?.let { " = $it" }
             .orEmpty()
-        sigParts += "$key${if (isReq) "" else "?"}: $typeStr$defaultPart"
+        if (key in signatureKeys) {
+            sigParts += "$key${if (isReq) "" else "?"}: $typeStr$defaultPart"
+        }
 
         val note = buildCompactParamNote(prop)
         if (!note.isNullOrBlank()) {
             notes[key] = note
         }
+    }
+    val omittedSignatureParams = orderedKeys.size - signatureKeys.size
+    if (omittedSignatureParams > 0) {
+        sigParts += "+$omittedSignatureParams"
     }
 
     return CompactSchemaView(
@@ -261,7 +326,10 @@ private fun formatCompactType(prop: JsonObject?, depth: Int): String {
                 val keys = nestedReq.filter { it in nestedProps }.sorted() +
                     nestedProps.keys.filter { it !in nestedReq }.sorted()
                 val shown = keys.take(4).map { k ->
-                    "$k${if (k in nestedReq) "" else "?"}: ${formatCompactType(nestedProps[k] as? JsonObject, depth + 1)}"
+                    "$k${if (k in nestedReq) "" else "?"}: ${formatCompactType(
+                        nestedProps[k] as? JsonObject,
+                        depth + 1
+                    )}"
                 }
                 val suffix = if (keys.size > 4) ", +${keys.size - 4}" else ""
                 "{${shown.joinToString(", ")}$suffix}"
@@ -354,7 +422,12 @@ internal fun extractServerSharedBoilerplate(catalog: List<CatalogToolEntry>): Cl
         }
 
         if (sharedBlocks.isNotEmpty()) {
-            serverInstructions[server] = sharedBlocks.joinToString("\n\n")
+            val merged = sharedBlocks.joinToString("\n\n")
+            serverInstructions[server] = if (merged.length > MAX_SERVER_INSTRUCTIONS_CHARS) {
+                merged.take(MAX_SERVER_INSTRUCTIONS_CHARS - 1).trimEnd() + "…"
+            } else {
+                merged
+            }
         }
     }
 

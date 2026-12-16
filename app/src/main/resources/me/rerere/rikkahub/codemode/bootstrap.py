@@ -79,7 +79,7 @@ def _rpc_request(frame, tool_label=None):
     resp = slot[1] or {"ok": False, "error": "No response from host", "errorCode": "rpc_closed"}
     if not resp.get("ok"):
         raise ToolError(
-            message=resp.get("errorMessage") or resp.get("error") or "RPC request failed",
+            message=resp.get("error") or "RPC request failed",
             code=resp.get("errorCode") or "tool_error",
             hint=resp.get("hint"),
             data=resp.get("data"),
@@ -597,23 +597,59 @@ def _read_stdout(limit):
         return data[:limit] + "\n[stdout truncated]"
     return data
 
+_MAX_VARIABLE_SUMMARY_ITEMS = 20
+_MAX_VARIABLE_NAME_CHARS = 120
+_MAX_VARIABLE_DESCRIPTOR_CHARS = 120
+
+def _bounded_var_text(value, limit):
+    try:
+        text = str(value)
+    except Exception:
+        text = "unknown"
+    if len(text) > limit:
+        return text[:max(0, limit - 3)] + "..."
+    return text
+
+def _describe_variable(v):
+    try:
+        tname = type(v).__name__
+    except Exception:
+        tname = "object"
+    try:
+        shape = getattr(v, "shape", None)
+    except Exception:
+        shape = None
+    if isinstance(shape, tuple):
+        return _bounded_var_text(f"{tname}{shape}", _MAX_VARIABLE_DESCRIPTOR_CHARS)
+    try:
+        if isinstance(v, (list, tuple, set, dict)):
+            return _bounded_var_text(f"{tname}[{len(v)}]", _MAX_VARIABLE_DESCRIPTOR_CHARS)
+        if isinstance(v, str):
+            return _bounded_var_text(f"str[{len(v)}]", _MAX_VARIABLE_DESCRIPTOR_CHARS)
+    except Exception:
+        pass
+    return _bounded_var_text(tname, _MAX_VARIABLE_DESCRIPTOR_CHARS)
+
 def _summarize_env_vars(env_dict, base_keys):
     summary = {}
-    for k, v in env_dict.items():
-        if k.startswith("_") or k in base_keys:
+    try:
+        items = list(env_dict.items())
+    except Exception:
+        return summary
+    for k, v in items:
+        try:
+            name = str(k)
+        except Exception:
             continue
-        tname = type(v).__name__
-        if tname == "module":
+        if name.startswith("_") or name in base_keys:
             continue
-        if hasattr(v, "shape") and isinstance(getattr(v, "shape", None), tuple):
-            summary[k] = f"{tname}{getattr(v, 'shape')}"
-        elif isinstance(v, (list, tuple, set, dict)):
-            summary[k] = f"{tname}[{len(v)}]"
-        elif isinstance(v, str):
-            summary[k] = f"str[{len(v)}]"
-        else:
-            summary[k] = tname
-        if len(summary) >= 20:
+        if isinstance(v, type(os)):
+            continue
+        key = _bounded_var_text(name, _MAX_VARIABLE_NAME_CHARS)
+        if key in summary:
+            continue
+        summary[key] = _describe_variable(v)
+        if len(summary) >= _MAX_VARIABLE_SUMMARY_ITEMS:
             break
     return summary
 

@@ -187,6 +187,33 @@ class CodeModeSessionManagerTest {
                 assertFalse(t2.sessionReset)
                 assertEquals(120, t2.result.jsonPrimitive.int)
                 assertEquals("turn2 stdout", t2.stdout.trim())
+                assertFalse(t2.includeVariablesInPayload)
+                assertEquals("list[3]", t2.variables?.get("data")?.jsonPrimitive?.content)
+
+                // Turn 2b: only the changed summary is sent, while metadata keeps the full snapshot
+                val t2b = manager.execute(
+                    key = key,
+                    code = """
+                        multiplier = [3]
+                        label = "ready"
+                        None
+                    """.trimIndent(),
+                    timeoutMillis = 10_000L,
+                    allowedTools = emptyMap(),
+                    startProcess = ::startHostProcess,
+                )
+                assertTrue("t2b error: ${t2b.error}", t2b.ok)
+                assertTrue(t2b.reusedSession)
+                assertTrue(t2b.includeVariablesInPayload)
+                assertEquals(
+                    setOf("multiplier", "label"),
+                    t2b.variablesForPayload?.keys,
+                )
+                assertTrue(t2b.removedVariables.isEmpty())
+                assertEquals(
+                    setOf("data", "multiplier", "label"),
+                    t2b.variables?.keys,
+                )
 
                 // Turn 3: reset=true clears variables cleanly
                 val t3 = manager.execute(
@@ -238,6 +265,84 @@ class CodeModeSessionManagerTest {
                 manager.closeAll()
             }
         }
+
+    @Test
+    fun `python variable summary is bounded and survives hostile descriptors`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+        val manager = CodeModeSessionManager()
+        val key = CodeModeSessionKey(
+            conversationId = Uuid.random(),
+            workspaceId = "ws-vars",
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+        )
+        try {
+            val result = manager.execute(
+                key = key,
+                code = """
+                    class BadLength(list):
+                        def __len__(self):
+                            raise RuntimeError("len boom")
+                    class BadShape:
+                        @property
+                        def shape(self):
+                            raise RuntimeError("shape boom")
+                    bad_list = BadLength()
+                    bad_shape = BadShape()
+                    globals()["v" * 300] = 1
+                    42
+                """.trimIndent(),
+                timeoutMillis = 10_000L,
+                allowedTools = emptyMap(),
+                startProcess = ::startHostProcess,
+            )
+
+            assertTrue("summary failure leaked into execution: ${result.error}", result.ok)
+            val variables = result.variables!!
+            assertEquals("BadLength", variables["bad_list"]?.jsonPrimitive?.content)
+            assertEquals("BadShape", variables["bad_shape"]?.jsonPrimitive?.content)
+            assertTrue(variables.keys.all { it.length <= 120 })
+            assertTrue(variables.values.all { it.jsonPrimitive.content.length <= 120 })
+            assertTrue(variables.keys.any { it.endsWith("...") })
+        } finally {
+            manager.closeAll()
+        }
+    }
+
+    @Test
+    fun `node variable summary is bounded and survives hostile proxy`() = runBlocking {
+        assumeTrue("node not installed", hasCommand("node"))
+        val manager = CodeModeSessionManager()
+        val key = CodeModeSessionKey(
+            conversationId = Uuid.random(),
+            workspaceId = "ws-node-vars",
+            language = CodeModeLanguage.JAVASCRIPT,
+            cwd = "",
+        )
+        try {
+            val result = manager.execute(
+                key = key,
+                code = """
+                    hostile = new Proxy({}, { ownKeys() { throw new Error("keys boom"); } });
+                    state = new Proxy({}, { ownKeys() { throw new Error("state boom"); } });
+                    globalThis["v".repeat(300)] = 1;
+                    42
+                """.trimIndent(),
+                timeoutMillis = 10_000L,
+                allowedTools = emptyMap(),
+                startProcess = ::startHostProcess,
+            )
+
+            assertTrue("summary failure leaked into execution: ${result.error}", result.ok)
+            val variables = result.variables!!
+            assertEquals("Object", variables["hostile"]?.jsonPrimitive?.content)
+            assertTrue(variables.keys.all { it.length <= 120 })
+            assertTrue(variables.values.all { it.jsonPrimitive.content.length <= 120 })
+            assertTrue(variables.keys.any { it.endsWith("...") })
+        } finally {
+            manager.closeAll()
+        }
+    }
 
     @Test
     fun `node persistent worker preserves state across turns and isolates incremental stdout`() = runBlocking {

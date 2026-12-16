@@ -43,9 +43,10 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayOutputStream
 import java.io.File
-import kotlin.io.encoding.Base64
-import kotlin.io.encoding.ExperimentalEncodingApi
+import java.io.IOException
+import java.io.InputStream
 
 private const val TAG = "OpenAIProvider"
 
@@ -301,7 +302,6 @@ class OpenAIProvider(
         items.forEach { emit(it) }
     }
 
-    @OptIn(ExperimentalEncodingApi::class)
     private suspend fun editImageWithInputReferences(
         providerSetting: ProviderSetting.OpenAI,
         params: ImageEditParams,
@@ -324,10 +324,10 @@ class OpenAIProvider(
                         addJsonObject {
                             put("type", "image_url")
                             putJsonObject("image_url") {
-                                put(
-                                    "url",
-                                    "data:${imageFile.imageMediaType()};base64,${Base64.encode(imageFile.readBytes())}"
-                                )
+                                val encoded = imageFile.inputStream().use {
+                                    it.encodeBase64(MAX_EDIT_IMAGE_BYTES, imageFile.length())
+                                }
+                                put("url", "data:${imageFile.imageMediaType()};base64,$encoded")
                             }
                         }
                     }
@@ -373,7 +373,6 @@ class OpenAIProvider(
         }
     }
 
-    @OptIn(ExperimentalEncodingApi::class)
     private suspend fun downloadImageAsBase64(url: String): ImageGenerationItem {
         val request = Request.Builder()
             .url(url)
@@ -387,18 +386,17 @@ class OpenAIProvider(
 
         val body = response.body
         val mimeType = body.contentType()?.toString() ?: "image/png"
-        val base64 = Base64.encode(body.bytes())
+        if (body.contentLength() > MAX_GENERATED_IMAGE_BYTES) {
+            error("Generated image is too large: ${body.contentLength()} bytes")
+        }
+        val base64 = body.byteStream().use {
+            it.encodeBase64(MAX_GENERATED_IMAGE_BYTES, body.contentLength())
+        }
 
         return ImageGenerationItem(
             data = base64,
             mimeType = mimeType
         )
-    }
-
-    private fun File.imageMediaType(): String = when (extension.lowercase()) {
-        "jpg", "jpeg" -> "image/jpeg"
-        "webp" -> "image/webp"
-        else -> "image/png"
     }
 
     private fun String.toImageMimeType(): String = when (lowercase()) {
@@ -407,7 +405,38 @@ class OpenAIProvider(
         else -> "image/png"
     }
 
+    private fun File.imageMediaType(): String = when (extension.lowercase()) {
+        "jpg", "jpeg" -> "image/jpeg"
+        "webp" -> "image/webp"
+        else -> "image/png"
+    }
+
     companion object {
+        private const val MAX_EDIT_IMAGE_BYTES = 32L * 1024 * 1024
+        private const val MAX_GENERATED_IMAGE_BYTES = 32L * 1024 * 1024
         private val SUPPORTED_EDIT_IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp")
     }
+}
+
+private fun InputStream.encodeBase64(maxBytes: Long, expectedBytes: Long): String {
+    val initialCapacity = if (expectedBytes > 0) {
+        (minOf(expectedBytes, maxBytes) * 4 / 3 + 3).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    } else {
+        64 * 1024
+    }
+    val output = ByteArrayOutputStream(initialCapacity)
+    val buffer = ByteArray(8 * 1024)
+    var total = 0L
+    java.util.Base64.getEncoder().wrap(output).use { encoder ->
+        while (true) {
+            val read = read(buffer)
+            if (read < 0) break
+            if (read > maxBytes - total) {
+                throw IOException("Image exceeds the $maxBytes byte limit")
+            }
+            encoder.write(buffer, 0, read)
+            total += read
+        }
+    }
+    return output.toString(Charsets.ISO_8859_1.name())
 }

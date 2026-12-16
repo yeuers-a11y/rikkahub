@@ -68,7 +68,6 @@ class SettingsFieldsTest {
         assertEquals(DEFAULT_AUTO_MODEL_ID, settings.translateModeId)
         assertEquals(DEFAULT_MODE_INJECTIONS, settings.modeInjections)
         assertEquals(DEFAULT_ASSISTANT_ID, settings.assistantId)
-        assertEquals(null, settings.memoryModelId)
         assertEquals(false, settings.dynamicColor)
     }
 
@@ -122,8 +121,6 @@ private val SAMPLE = Settings(
     chatModelId = id(1),
     fastModelId = id(2),
     fastModelReasoningLevel = ReasoningLevel.LOW,
-    memoryModelId = id(6),
-    memoryModelReasoningLevel = ReasoningLevel.HIGH,
     enableAutoTitle = false,
     titlePrompt = "title",
     translateModeId = id(4),
@@ -176,8 +173,6 @@ private val STORED_KEYS = setOf(
     "chat_model",
     "fast_model",
     "fast_model_reasoning_level",
-    "memory_model",
-    "memory_model_reasoning_level",
     "translate_model",
     "enable_suggestion",
     "enable_auto_title",

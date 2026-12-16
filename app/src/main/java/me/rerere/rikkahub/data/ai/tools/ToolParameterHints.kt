@@ -26,6 +26,10 @@ import kotlin.math.floor
 
 private const val MAX_NORMALIZATION_DEPTH = 16
 private const val MAX_VALUE_PREVIEW_CHARS = 40
+private const val MAX_VALID_PARAMETERS_IN_ERROR = 24
+private const val MAX_ENUM_VALUES_IN_ERROR = 12
+private const val MAX_ERROR_ITEM_PREVIEW_CHARS = 80
+private const val MAX_VALIDATION_ISSUES_IN_ERROR = 8
 private const val MAX_SAFE_IEEE754_INT = 9_007_199_254_740_991.0
 private val STRICT_INTEGER_REGEX = Regex("^[+-]?\\d+$")
 private val STRICT_NUMBER_REGEX = Regex("^[+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?$")
@@ -607,7 +611,7 @@ internal fun validateTopLevelArguments(schema: InputSchema?, args: JsonObject): 
         issues += ArgumentIssue(
             kind = ArgumentIssueKind.MISSING_REQUIRED,
             parameter = key,
-            message = "Missing required parameter '$key'.",
+            message = "Missing required '${key.previewErrorField()}'.",
         )
     }
 
@@ -620,10 +624,11 @@ internal fun validateTopLevelArguments(schema: InputSchema?, args: JsonObject): 
     for (key in args.keys) {
         if (key in properties) continue
         val suggestion = findClosestParameterName(key, declaredKeys)
+        val displayKey = key.previewErrorField()
         val msg = if (suggestion != null) {
-            "Unknown parameter '$key'. Did you mean '$suggestion'?"
+            "Unknown '$displayKey'. Did you mean '${suggestion.previewErrorField()}'?"
         } else {
-            "Unknown parameter '$key'. Valid parameters: ${sortedDeclared.joinToString(", ")}."
+            "Unknown '$displayKey'. Valid: ${formatBoundedErrorList(sortedDeclared, MAX_VALID_PARAMETERS_IN_ERROR)}."
         }
         issues += ArgumentIssue(
             kind = ArgumentIssueKind.UNKNOWN_PARAMETER,
@@ -646,11 +651,15 @@ internal fun validateTopLevelArguments(schema: InputSchema?, args: JsonObject): 
 
         val enumValues = propSchema["enum"] as? JsonArray
         if (enumValues != null && enumValues.isNotEmpty() && !matchesAnyEnumValue(value, enumValues)) {
-            val allowedDisplay = enumValues.joinToString(", ") { it.toString() }
+            val allowedDisplay = formatBoundedErrorList(
+                enumValues.map { it.toString() },
+                MAX_ENUM_VALUES_IN_ERROR,
+            )
             issues += ArgumentIssue(
                 kind = ArgumentIssueKind.INVALID_ENUM,
                 parameter = key,
-                message = "Invalid value for '$key': $value. Expected one of: [$allowedDisplay].",
+                message = "Invalid '${key.previewErrorField()}': ${previewJsonValue(value)}; " +
+                    "expected one of [$allowedDisplay].",
             )
             continue
         }
@@ -659,7 +668,7 @@ internal fun validateTopLevelArguments(schema: InputSchema?, args: JsonObject): 
             issues += ArgumentIssue(
                 kind = ArgumentIssueKind.TYPE_MISMATCH,
                 parameter = key,
-                message = "Invalid type for '$key': expected ${allowedTypes.joinToString(
+                message = "Invalid '${key.previewErrorField()}': expected ${allowedTypes.joinToString(
                     "|"
                 )}, got ${describeJsonValueType(value)} (${previewJsonValue(value)}).",
             )
@@ -672,16 +681,30 @@ internal fun validateTopLevelArguments(schema: InputSchema?, args: JsonObject): 
 internal fun formatArgumentValidationError(tool: Tool, issues: List<ArgumentIssue>): String {
     val schema = tool.parameters()
     val example = buildMinimalParameterExample(schema)
-    val required = (schema as? InputSchema.Obj)?.required.orEmpty()
+    val shown = issues.take(MAX_VALIDATION_ISSUES_IN_ERROR)
     return buildString {
         append("Invalid arguments for '${tool.name}': ")
-        append(issues.joinToString(" ") { it.message })
-        if (required.isNotEmpty()) {
-            append(" Required: [${required.joinToString(", ")}].")
+        append(shown.joinToString(" ") { it.message })
+        if (issues.size > shown.size) {
+            append(" (+${issues.size - shown.size} more)")
         }
         append(" Minimal example arguments: $example")
     }
 }
+
+private fun formatBoundedErrorList(items: List<String>, maxItems: Int): String {
+    val previewed = items.take(maxItems).map { it.previewErrorField() }
+    if (items.size <= maxItems) return previewed.joinToString(", ")
+    val omitted = items.size - maxItems
+    return previewed.joinToString(", ") + ", … (+$omitted more)"
+}
+
+private fun String.previewErrorField(): String =
+    if (length <= MAX_ERROR_ITEM_PREVIEW_CHARS) {
+        this
+    } else {
+        take(MAX_ERROR_ITEM_PREVIEW_CHARS - 1) + "…"
+    }
 
 internal fun findClosestParameterName(unknown: String, candidates: Set<String>): String? {
     if (unknown.isBlank() || candidates.isEmpty()) return null
@@ -960,13 +983,12 @@ private fun sampleValueForSchema(key: String, schema: JsonObject?, depth: Int): 
 internal fun formatParameterExampleHint(tool: Tool, missingRequired: List<String> = emptyList()): String {
     val schema = tool.parameters()
     val example = buildMinimalParameterExample(schema)
-    val required = (schema as? InputSchema.Obj)?.required.orEmpty()
     return buildString {
         if (missingRequired.isNotEmpty()) {
-            append("Missing required parameter(s) for '${tool.name}': ${missingRequired.joinToString(", ")}. ")
-        }
-        if (required.isNotEmpty()) {
-            append("Required: [${required.joinToString(", ")}]. ")
+            append(
+                "Missing required for '${tool.name}': " +
+                    "${formatBoundedErrorList(missingRequired, MAX_VALID_PARAMETERS_IN_ERROR)}. "
+            )
         }
         append("Minimal example arguments: $example")
     }
@@ -1061,7 +1083,7 @@ internal fun enrichArtifactJson(
         if (shouldAddCodeHint) {
             put(
                 "code_mode_hint",
-                "In $CODE_EXECUTE_TOOL_NAME, call load_artifact(res) or load_artifact(url) to fetch and filter the full artifact without context bloat."
+                "Use load_artifact(res|url) in $CODE_EXECUTE_TOOL_NAME to fetch/filter full data without context bloat."
             )
         }
     }

@@ -22,19 +22,16 @@ import kotlin.time.Duration.Companion.milliseconds
 internal fun buildJavascriptTool(): Tool = Tool(
     name = "eval_javascript",
     description = """
-        Execute JavaScript code using QuickJS engine (ES2020).
-        The result is the value of the last expression in the code.
-        For calculations with decimals, use toFixed() to control precision.
-        Console output (log/info/warn/error) is captured and returned in 'logs' field.
-        No DOM or Node.js APIs available.
-        Example: '1 + 2' returns 3; 'const x = 5; x * 2' returns 10.
+        Execute JavaScript (QuickJS, ES2020; no DOM or Node.js APIs).
+        Returns the last expression value; console log/info/warn/error output is captured in `logs`.
+        Use toFixed() to control decimal precision.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
                 put("code", buildJsonObject {
                     put("type", "string")
-                    put("description", "The JavaScript code to execute")
+                    put("description", "JavaScript code")
                 })
             },
             required = listOf("code")

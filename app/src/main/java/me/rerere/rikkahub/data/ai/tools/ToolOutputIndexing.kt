@@ -35,6 +35,7 @@ private const val JSON_SHAPE_MAX_CHARS = 1_500
 private const val SNIPPET_MAX_CHARS = 800
 private const val SNIPPET_LEAD_CHARS = 200
 private const val MAX_QUERY_TERMS = 32
+private val INDEXED_OUTPUT_FALLBACK_OUTLINE_LINES = listOf(6, 3, 1, 0)
 
 data class ToolOutputChunk(
     val index: Int,
@@ -342,6 +343,7 @@ internal fun snippetFor(text: String, terms: List<String>, maxChars: Int = SNIPP
 
 /** 大纲：连续同名的块合并成一行，太长时保留头尾 */
 internal fun buildOutline(chunks: List<ToolOutputChunk>, maxLines: Int = OUTLINE_MAX_LINES): List<String> {
+    if (maxLines <= 0) return emptyList()
     val lines = mutableListOf<String>()
     var i = 0
     while (i < chunks.size) {
@@ -352,6 +354,11 @@ internal fun buildOutline(chunks: List<ToolOutputChunk>, maxLines: Int = OUTLINE
         i = j + 1
     }
     if (lines.size <= maxLines) return lines
+    if (maxLines == 1) return listOf(lines.first())
+    if (maxLines == 2) return listOf(lines.first(), lines.last())
+    if (maxLines == 3) {
+        return listOf(lines.first(), "… (${lines.size - 2} more sections)", lines.last())
+    }
     val head = maxLines - 4
     return lines.take(head) + "… (${lines.size - head - 3} more sections)" + lines.takeLast(3)
 }
@@ -491,45 +498,141 @@ internal fun formatIndexedOutput(
     mode: RelevantMode,
     jsonShape: String?,
     workspaceHint: List<String>,
-): String = buildString {
-    appendLine(
-        "[Large tool output indexed: $totalChars chars in ${chunks.size} chunks, source \"$sourceId\". " +
-            "Only the parts below are in context; the rest stays searchable for this conversation.]"
-    )
-    if (indexedChars < totalChars) {
-        appendLine("Only the first $indexedChars chars were indexed.")
-    }
-    if (jsonShape != null) {
-        appendLine()
-        appendLine("JSON shape:")
-        appendLine(jsonShape)
-    }
-    appendLine()
-    appendLine("Outline (chunk numbers):")
-    buildOutline(chunks).forEach { appendLine(it) }
-    appendLine()
-    appendLine(
-        when (mode) {
-            RelevantMode.MATCHED -> "Chunks matching the user's request:"
-            RelevantMode.SALIENT ->
-                "No chunk uses the request's words, so here is the beginning plus the chunks with the most unusual content " +
-                    "(e.g. the only error lines in a log). Search with the output's own words if these are not it:"
-            RelevantMode.HEAD -> "Nothing matched the request, so here is the beginning:"
+    focusTerms: List<String> = emptyList(),
+    maxChars: Int = MAX_TOOL_OUTPUT_CHARS,
+): String {
+    if (maxChars <= 0) return ""
+
+    val header = buildString {
+        appendLine(
+            "[Indexed $totalChars chars -> \"$sourceId\" (${chunks.size} chunks)]"
+        )
+        if (indexedChars < totalChars) {
+            appendLine("Indexed $indexedChars/$totalChars chars.")
         }
-    )
-    relevant.forEach { chunk ->
-        appendLine("--- chunk ${chunk.index}: ${chunk.title} ---")
-        appendLine(chunk.text)
     }
-    appendLine()
-    appendLine("To get more:")
-    // 会话都绑定了工作区：完整副本在工作区里，要整体处理（过滤、统计、比对）时用脚本读它最省上下文
-    workspaceHint.forEach { appendLine(it) }
-    appendLine(
-        "To look up specific parts: $CONTEXT_SEARCH_TOOL_NAME(queries=[\"...\"], source=\"$sourceId\"); " +
-            "$CONTEXT_READ_TOOL_NAME(source=\"$sourceId\", chunk=N) returns a chunk in full."
-    )
-}.trimEnd()
+    val modeLabel = when (mode) {
+        RelevantMode.MATCHED -> "Matched:"
+        RelevantMode.SALIENT -> "No match; head + unusual:"
+        RelevantMode.HEAD -> "No match; head:"
+    }
+    val searchHint =
+        "$CONTEXT_SEARCH_TOOL_NAME(queries=[\"...\"], source=\"$sourceId\"); " +
+            "$CONTEXT_READ_TOOL_NAME(source=\"$sourceId\", chunk=N)."
+    val outlineAll = buildOutline(chunks)
+    val fullRelevant = relevant.map { it to it.text }
+
+    fun render(
+        outline: List<String>,
+        relevantBodies: List<Pair<ToolOutputChunk, String>>,
+        shape: String?,
+    ): String = buildString {
+        append(header)
+        if (shape != null) {
+            appendLine()
+            appendLine("JSON shape:")
+            appendLine(shape)
+        }
+        appendLine()
+        appendLine("Outline:")
+        outline.forEach { appendLine(it) }
+        if (outline.isEmpty()) appendLine("… ${chunks.size} chunks")
+        if (relevantBodies.isNotEmpty()) {
+            appendLine()
+            appendLine(modeLabel)
+            relevantBodies.forEach { (chunk, body) ->
+                appendLine("[${chunk.index}] ${chunk.title}")
+                appendLine(body)
+            }
+        }
+        appendLine()
+        appendLine("More:")
+        // 会话都绑定了工作区：完整副本在工作区里，要整体处理（过滤、统计、比对）时用脚本读它最省上下文
+        workspaceHint.forEach { appendLine(it) }
+        appendLine(searchHint)
+    }.trimEnd()
+
+    val full = render(outlineAll, fullRelevant, jsonShape)
+    if (full.length <= maxChars) return full
+
+    val withoutShape = render(outlineAll, fullRelevant, null)
+    if (withoutShape.length <= maxChars) return withoutShape
+
+    // 保留完整相关块，优先缩短大纲；仍放不下时再压缩相关块，保证相关正文比导航信息优先。
+    for (maxLines in INDEXED_OUTPUT_FALLBACK_OUTLINE_LINES.dropLast(1)) {
+        val outline = buildOutline(chunks, maxLines = maxLines)
+        val candidate = render(outline, fullRelevant, null)
+        if (candidate.length <= maxChars) return candidate
+    }
+
+    for (maxLines in INDEXED_OUTPUT_FALLBACK_OUTLINE_LINES) {
+        val outline = if (maxLines == 0) emptyList() else buildOutline(chunks, maxLines = maxLines)
+        val skeleton = render(outline, emptyList(), null)
+        val relevantBudget = maxChars - skeleton.length - (modeLabel.length + 1) - 1
+        if (relevantBudget <= 0) continue
+        val fitted = fitIndexedChunks(relevant, relevantBudget, focusTerms)
+        if (fitted.isEmpty()) continue
+        val candidate = render(outline, fitted, null)
+        if (candidate.length <= maxChars) return candidate
+    }
+
+    // 极端预算下仍保留来源 id 与按需检索入口；工作区副本路径能放则放。
+    val minimalHeader = "[Indexed $totalChars chars -> \"$sourceId\" (${chunks.size} chunks)]"
+    val withWorkspaceHint = buildString {
+        appendLine(minimalHeader)
+        appendLine("More:")
+        workspaceHint.forEach { appendLine(it) }
+        append(searchHint)
+    }.trimEnd()
+    if (withWorkspaceHint.length <= maxChars) return withWorkspaceHint
+
+    return "$minimalHeader\n$searchHint".take(maxChars)
+}
+
+/**
+ * 索引返回体永远不应比原文更长：同时不超过外层输出硬上限与触发索引时的阈值。
+ */
+internal fun indexedOutputBudget(
+    originalChars: Int,
+    triggerChars: Int = MAX_TOOL_OUTPUT_CHARS,
+): Int = minOf(
+    MAX_TOOL_OUTPUT_CHARS,
+    triggerChars.coerceAtLeast(1),
+    (originalChars - 1).coerceAtLeast(1),
+)
+
+private fun fitIndexedChunks(
+    chunks: List<ToolOutputChunk>,
+    budgetChars: Int,
+    focusTerms: List<String>,
+): List<Pair<ToolOutputChunk, String>> {
+    if (chunks.isEmpty() || budgetChars <= 0) return emptyList()
+    val overhead = chunks.sumOf { "[${it.index}] ${it.title}\n".length + 1 }
+    val bodyBudget = budgetChars - overhead
+    if (bodyBudget <= 0) return emptyList()
+
+    val totalBodyChars = chunks.sumOf { it.text.length }
+    if (totalBodyChars <= bodyBudget) return chunks.map { it to it.text }
+
+    val remainder = bodyBudget % chunks.size
+    val perChunk = bodyBudget / chunks.size
+    return chunks.mapIndexed { index, chunk ->
+        val extra = if (index < remainder) 1 else 0
+        chunk to boundIndexedChunkBody(chunk.text, perChunk + extra, focusTerms)
+    }
+}
+
+private fun boundIndexedChunkBody(
+    text: String,
+    maxChars: Int,
+    focusTerms: List<String>,
+): String {
+    if (maxChars <= 0) return ""
+    if (text.length <= maxChars) return text
+    if (maxChars <= 4) return text.take(maxChars)
+    val terms = focusTerms.filter { it.isNotBlank() }
+    return snippetFor(text, terms, maxChars = maxChars - 2).take(maxChars)
+}
 
 /** JSON 输出的结构摘要，复用无工作区截断里的结构化采样 */
 internal fun jsonShapeOf(text: String): String? =
@@ -624,9 +727,14 @@ internal fun expandSynonyms(text: String, extraSynonyms: Map<String, List<String
 
 /** 来源标签：工具名加参数摘要，列出来源时给模型认 */
 internal fun sourceLabel(toolName: String, arguments: JsonElement?): String {
+    val name = toolName.take(SOURCE_LABEL_TOOL_NAME_CHARS)
     val args = arguments?.toString().orEmpty().takeIf { it != "{}" && it != "null" }
-    return if (args == null) toolName else "$toolName ${args.take(120)}"
+    return if (args == null) name else "$name ${args.take(SOURCE_LABEL_ARGS_CHARS)}".take(SOURCE_LABEL_MAX_CHARS)
 }
+
+private const val SOURCE_LABEL_MAX_CHARS = 160
+private const val SOURCE_LABEL_TOOL_NAME_CHARS = 64
+private const val SOURCE_LABEL_ARGS_CHARS = 120
 
 /** 压缩摘要里最多列出多少份已索引的来源 */
 private const val SUMMARY_MAX_SOURCES = 20
@@ -639,14 +747,13 @@ internal fun formatIndexedSourcesForSummary(sources: List<ToolOutputSource>): St
     if (sources.isEmpty()) return null
     return buildString {
         appendLine(
-            "[Large tool outputs indexed in this conversation, still retrievable with " +
-                "$CONTEXT_SEARCH_TOOL_NAME / $CONTEXT_READ_TOOL_NAME (newest first):]"
+            "[Indexed outputs (newest first; chars/chunks); $CONTEXT_SEARCH_TOOL_NAME / $CONTEXT_READ_TOOL_NAME:]"
         )
         sources.take(SUMMARY_MAX_SOURCES).forEach { source ->
-            appendLine("- ${source.id}: ${source.label} (${source.totalChars} chars, ${source.chunkCount} chunks)")
+            appendLine("- ${source.id}: ${source.label} (${source.totalChars}/${source.chunkCount})")
         }
         if (sources.size > SUMMARY_MAX_SOURCES) {
-            appendLine("- … ${sources.size - SUMMARY_MAX_SOURCES} older sources, list them with $CONTEXT_SEARCH_TOOL_NAME()")
+            appendLine("- … ${sources.size - SUMMARY_MAX_SOURCES} older; $CONTEXT_SEARCH_TOOL_NAME() lists all")
         }
     }.trimEnd()
 }

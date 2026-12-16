@@ -72,6 +72,8 @@ internal data class SearchCatalogResult(
     val serverInstructions: Map<String, String>,
     val unmatchedNames: List<UnmatchedToolName> = emptyList(),
     val dependencyOf: Map<String, List<String>> = emptyMap(),
+    /** 已在当前对话历史中出现过的 server instructions，避免重复占用上下文 */
+    val reusedServerInstructions: List<String> = emptyList(),
 )
 
 /**

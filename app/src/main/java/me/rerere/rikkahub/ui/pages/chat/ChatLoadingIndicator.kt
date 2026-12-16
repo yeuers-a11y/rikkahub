@@ -42,7 +42,6 @@ import me.rerere.rikkahub.data.ai.tools.CODE_EXECUTE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.CONTEXT_READ_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.CONTEXT_SEARCH_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.CodeModeLiveState
-import me.rerere.rikkahub.data.ai.tools.MemoryToolNames
 import me.rerere.rikkahub.data.ai.tools.SEARCH_TOOLS_NAME
 import me.rerere.rikkahub.data.ai.tools.USE_MCP_SKILL_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.WORKSPACE_SEND_FILE_TOOL_NAME
@@ -274,15 +273,8 @@ private fun classifyClientToolKind(toolName: String): WorkingKind = when (toolNa
     "search_web", "scrape_web", SEARCH_TOOLS_NAME, CONTEXT_SEARCH_TOOL_NAME, CONTEXT_READ_TOOL_NAME -> WorkingKind.SEARCHING
     "workspace_read_file", "workspace_write_file", "workspace_edit_file", WORKSPACE_SEND_FILE_TOOL_NAME -> WorkingKind.FILES
     "workspace_shell", "workspace_shell_output", "workspace_shell_kill", "eval_javascript", CODE_EXECUTE_TOOL_NAME -> WorkingKind.COMPUTING
-    MemoryToolNames.READ,
-    MemoryToolNames.WRITE,
-    MemoryToolNames.STR_REPLACE,
-    MemoryToolNames.APPEND,
-    MemoryToolNames.DELETE,
-    MemoryToolNames.LIST,
     "recent_chats",
     "conversation_search",
-    "conversation_read",
     ANNOTATE_TOOL_NAME,
     -> WorkingKind.RECALLING
     "get_time_info" -> WorkingKind.SCHEDULING
@@ -388,7 +380,7 @@ private fun phrasesFor(kind: WorkingKind): List<String> = when (kind) {
         "正在衔接历史脉络",
         "正在找回相关背景",
         "正在对照先前讨论",
-        "正在唤醒相关记忆",
+        "正在整理前情线索",
         "正在补齐前情提要",
         "正在确认既有偏好",
     )

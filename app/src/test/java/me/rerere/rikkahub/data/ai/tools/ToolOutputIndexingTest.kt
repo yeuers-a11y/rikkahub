@@ -303,15 +303,96 @@ class ToolOutputIndexingTest {
             workspaceHint = listOf("Full output saved to: /tool_outputs/x.txt"),
         )
 
-        assertTrue(text.contains("source \"oabc12345\""))
+        assertTrue(text.contains("\"oabc12345\""))
         assertTrue(text.contains("JSON shape:"))
-        assertTrue(text.contains("Outline (chunk numbers):"))
-        assertTrue(text.contains("--- chunk 0:"))
+        assertTrue(text.contains("Outline:"))
+        assertTrue(text.contains("[0]"))
         assertTrue(text.contains("$CONTEXT_SEARCH_TOOL_NAME(queries="))
         assertTrue(text.contains("$CONTEXT_READ_TOOL_NAME(source=\"oabc12345\""))
         // 工作区副本排在检索工具前面
         assertTrue(text.indexOf("/tool_outputs/x.txt") in 0 until text.indexOf("$CONTEXT_SEARCH_TOOL_NAME(queries="))
         assertTrue(text.length < DEFAULT_CONTEXT_INDEX_THRESHOLD)
+    }
+
+    @Test
+    fun `indexed output never exceeds its budget and keeps the matching text`() {
+        val body = "prefix ".repeat(300) + "payment gateway timeout order=8848 " + "suffix ".repeat(300)
+        val chunk = ToolOutputChunk(index = 0, title = "$.text", text = body)
+        val text = formatIndexedOutput(
+            sourceId = "obudget01",
+            totalChars = body.length + 100,
+            indexedChars = body.length + 100,
+            chunks = listOf(chunk),
+            relevant = listOf(chunk),
+            mode = RelevantMode.MATCHED,
+            jsonShape = "{\"items\":[0,1,2]}",
+            workspaceHint = listOf("Saved: /tool_outputs/budget.txt"),
+            focusTerms = listOf("timeout"),
+            maxChars = 1_600,
+        )
+
+        assertTrue(text, text.length <= 1_600)
+        assertTrue(text, text.contains("payment gateway timeout"))
+        assertTrue(text, text.contains("obudget01"))
+        assertTrue(text, text.contains("$CONTEXT_SEARCH_TOOL_NAME(queries="))
+        assertFalse(text, text.contains("JSON shape:"))
+    }
+
+    @Test
+    fun `indexed output budget prefers smaller formatted output over the original`() {
+        val body = "x".repeat(6_000) + "NEEDLE" + "y".repeat(6_000)
+        val chunk = ToolOutputChunk(index = 0, title = "$.text", text = body)
+        val text = formatIndexedOutput(
+            sourceId = "osmall001",
+            totalChars = body.length,
+            indexedChars = body.length,
+            chunks = listOf(chunk),
+            relevant = listOf(chunk),
+            mode = RelevantMode.MATCHED,
+            jsonShape = jsonShapeOf("{\"text\":\"$body\"}"),
+            workspaceHint = emptyList(),
+            focusTerms = listOf("needle"),
+            maxChars = indexedOutputBudget(originalChars = body.length, triggerChars = 2_048),
+        )
+
+        assertTrue(text, text.length <= 2_048)
+        assertTrue(text, text.length < body.length)
+        assertTrue(text, text.contains("NEEDLE"))
+        assertTrue(text, text.contains("$CONTEXT_READ_TOOL_NAME(source=\"osmall001\""))
+    }
+
+    @Test
+    fun `indexed output budget clamps to the outer limit and stays below the source length`() {
+        assertEquals(2_048, indexedOutputBudget(originalChars = 10_000, triggerChars = 2_048))
+        assertEquals(MAX_TOOL_OUTPUT_CHARS, indexedOutputBudget(originalChars = 100_000, triggerChars = 256 * 1024))
+        assertEquals(4_999, indexedOutputBudget(originalChars = 5_000, triggerChars = 10_000))
+    }
+
+    @Test
+    fun `read result keeps whole chunks and exact next cursor under budget`() {
+        val info = ToolOutputSource(
+            id = "osrc",
+            toolName = "tool",
+            label = "big output",
+            totalChars = 12_000,
+            chunkCount = 4,
+            createdAt = 0L,
+        )
+        val chunks = (0 until 4).map { index ->
+            ToolOutputChunk(index = index, title = "chunk $index", text = "x".repeat(3_000))
+        }
+
+        val tight = formatReadResult(info, chunks, from = 0, maxChars = 7_000)
+        assertTrue(tight, tight.length <= 7_000)
+        assertTrue(tight, tight.contains("[1] chunk 1"))
+        assertFalse(tight, tight.contains("[2] chunk 2"))
+        assertTrue(tight, tight.contains("Next: 2."))
+
+        val defaultBudget = formatReadResult(info, chunks, from = 0)
+        assertTrue(defaultBudget, defaultBudget.length <= 12_000)
+        assertTrue(defaultBudget, defaultBudget.contains("[2] chunk 2"))
+        assertFalse(defaultBudget, defaultBudget.contains("[3] chunk 3"))
+        assertTrue(defaultBudget, defaultBudget.contains("Next: 3."))
     }
 
     @Test
@@ -323,7 +404,7 @@ class ToolOutputIndexingTest {
         val read = tools.getValue(CONTEXT_READ_TOOL_NAME)
 
         val empty = (search.execute(JsonObject(emptyMap())).single() as UIMessagePart.Text).text
-        assertTrue(empty.contains("No tool output"))
+        assertTrue(empty.contains("No indexed tool output"))
 
         val chunks = chunkToolOutput(bigJsonArray(300).toString())
         val sourceId = store.index(conversationId.toString(), "mcp__github__list_issues", "list", 80_000, chunks)
@@ -338,7 +419,7 @@ class ToolOutputIndexingTest {
                 }
             ).single() as UIMessagePart.Text
             ).text
-        assertTrue(found.contains("1 match(es)") || found.contains("match(es)"))
+        assertTrue(found.contains("1 hit") || found.contains("hit"))
         assertTrue(found.contains("gradle cache corruption"))
 
         // "gradle nothing" 不能全部命中，退回任一命中
@@ -361,20 +442,20 @@ class ToolOutputIndexingTest {
                 }
             ).single() as UIMessagePart.Text
             ).text
-        assertTrue(chunkText.contains("--- chunk 1:"))
-        assertTrue(chunkText.contains("--- chunk 2:"))
-        assertTrue(chunkText.contains("Next: chunk 3."))
+        assertTrue(chunkText.contains("[1]"))
+        assertTrue(chunkText.contains("[2]"))
+        assertTrue(chunkText.contains("Next: 3."))
 
         val outOfRange = (
             read.execute(buildJsonObject { put("source", sourceId); put("chunk", 999) })
                 .single() as UIMessagePart.Text
             ).text
-        assertTrue(outOfRange.contains("does not exist"))
+        assertTrue(outOfRange.contains("chunk 999 missing"))
 
         // 其他会话看不到这份来源
         val otherTools = createContextTools(store, Uuid.random()).associateBy { it.name }
         val otherList = (otherTools.getValue(CONTEXT_SEARCH_TOOL_NAME).execute(JsonObject(emptyMap())).single() as UIMessagePart.Text).text
-        assertTrue(otherList.contains("No tool output"))
+        assertTrue(otherList.contains("No indexed tool output"))
         val error = runCatching {
             otherTools.getValue(CONTEXT_READ_TOOL_NAME).execute(buildJsonObject { put("source", JsonPrimitive(sourceId)) })
         }.exceptionOrNull()

@@ -88,34 +88,117 @@ internal fun GetPromptResult.toInputText(): String = messages
     }
     .joinToString("\n\n")
 
-/** 给模型看的资源列表 */
-internal fun formatResourceListing(serverName: String, listing: McpResourceListing): String = buildString {
-    appendLine("Server \"$serverName\":")
-    if (listing.resources.isEmpty() && listing.templates.isEmpty()) {
-        appendLine("  (no resources)")
-        return@buildString
-    }
-    listing.resources.forEach { resource ->
-        append("- ").append(resource.uri)
-        val label = resource.title ?: resource.name
-        if (label != resource.uri) append("  ").append(label)
-        val meta = listOfNotNull(resource.mimeType, resource.size?.let { "$it bytes" })
-        if (meta.isNotEmpty()) append(" [").append(meta.joinToString(", ")).append("]")
-        appendLine()
-        resource.description?.let { appendLine("  ${it.take(RESOURCE_DESCRIPTION_MAX_CHARS)}") }
-    }
-    if (listing.templates.isNotEmpty()) {
-        appendLine("URI templates (fill in the {placeholders}, then read):")
-        listing.templates.forEach { template ->
-            append("- ").append(template.uriTemplate).append("  ").append(template.title ?: template.name)
-            template.mimeType?.let { append(" [").append(it).append("]") }
-            appendLine()
-            template.description?.let { appendLine("  ${it.take(RESOURCE_DESCRIPTION_MAX_CHARS)}") }
-        }
-    }
-}.trimEnd()
+internal const val DEFAULT_RESOURCE_LISTING_MAX_CHARS = 12 * 1024
 
-private const val RESOURCE_DESCRIPTION_MAX_CHARS = 200
+/** 给模型看的资源列表；超预算时依次省略描述、元数据，最后才省略尾部条目 */
+internal fun formatResourceListing(
+    serverName: String,
+    listing: McpResourceListing,
+    maxChars: Int = DEFAULT_RESOURCE_LISTING_MAX_CHARS,
+): String {
+    if (maxChars <= 0) return ""
+    if (listing.resources.isEmpty() && listing.templates.isEmpty()) {
+        return "MCP \"$serverName\":\n(no resources)".take(maxChars)
+    }
+
+    fun render(includeDescriptions: Boolean, includeMetadata: Boolean): String = buildString {
+        appendLine("MCP \"$serverName\":")
+        listing.resources.forEach { resource ->
+            append("- ").append(resource.uri)
+            val label = resource.title ?: resource.name
+            if (label != resource.uri && !label.matchesUriTail(resource.uri)) append("  ").append(label)
+            if (includeMetadata) {
+                val meta = listOfNotNull(resource.mimeType, resource.size?.let { "${it}B" })
+                if (meta.isNotEmpty()) append(" [").append(meta.joinToString(", ")).append("]")
+            }
+            if (includeDescriptions) {
+                resource.description?.listingText()?.let { append(" - ").append(it) }
+            }
+            appendLine()
+        }
+        if (listing.templates.isNotEmpty()) {
+            appendLine("Templates (fill {placeholders}, then read):")
+            listing.templates.forEach { template ->
+                append("- ").append(template.uriTemplate)
+                val label = template.title ?: template.name
+                if (label != template.uriTemplate && !label.matchesUriTail(template.uriTemplate)) {
+                    append("  ").append(label)
+                }
+                if (includeMetadata) template.mimeType?.let { append(" [").append(it).append("]") }
+                if (includeDescriptions) {
+                    template.description?.listingText()?.let { append(" - ").append(it) }
+                }
+                appendLine()
+            }
+        }
+    }.trimEnd()
+
+    fun fit(rendered: String, note: String? = null): String? {
+        val candidate = if (note.isNullOrEmpty()) rendered else "$rendered\n$note"
+        return candidate.takeIf { it.length <= maxChars }
+    }
+
+    fit(render(includeDescriptions = true, includeMetadata = true))?.let { return it }
+    fit(
+        render(includeDescriptions = false, includeMetadata = true),
+        note = "Descriptions omitted to fit context.",
+    )?.let { return it }
+    fit(
+        render(includeDescriptions = false, includeMetadata = false),
+        note = "Descriptions and metadata omitted to fit context.",
+    )?.let { return it }
+
+    val header = "MCP \"$serverName\":"
+    val entries = buildList {
+        listing.resources.forEach { add("- ${it.uri}") }
+        listing.templates.forEach { add("- ${it.uriTemplate} (template)") }
+    }
+    val total = entries.size
+    val footer = "\n… $total more; filter with `query`."
+    val contentBudget = maxChars - footer.length
+    if (contentBudget <= header.length) return (header + footer).take(maxChars)
+
+    val lines = mutableListOf<String>()
+    var used = header.length
+    for (entry in entries) {
+        if (used + 1 + entry.length > contentBudget) break
+        lines += entry
+        used += 1 + entry.length
+    }
+    if (lines.isEmpty()) return (header + footer).take(maxChars)
+    val omitted = total - lines.size
+    return buildString {
+        append(header)
+        lines.forEach {
+            append('\n')
+            append(it)
+        }
+        append("\n… $omitted more; filter with `query`.")
+    }.take(maxChars)
+}
+
+internal fun String.matchesUriTail(uri: String): Boolean {
+    if (isEmpty()) return false
+    val tail = uri.substringBefore('#')
+        .substringBefore('?')
+        .trimEnd('/')
+        .substringAfterLast('/')
+    return this == tail
+}
+
+private const val RESOURCE_DESCRIPTION_MAX_CHARS = 160
+
+private val RESOURCE_INLINE_WHITESPACE = Regex("\\s+")
+
+private fun String.listingText(): String? {
+    val text = RESOURCE_INLINE_WHITESPACE.replace(trim(), " ")
+    if (text.isEmpty()) return null
+    return if (text.length <= RESOURCE_DESCRIPTION_MAX_CHARS) {
+        text
+    } else {
+        text.take(RESOURCE_DESCRIPTION_MAX_CHARS - 1).trimEnd() + "…"
+    }
+}
 
 /**
  * 资源内容转成写进工作区的文本（参考 mcpfs 的做法）：单段文本原样；二进制按字节解码，

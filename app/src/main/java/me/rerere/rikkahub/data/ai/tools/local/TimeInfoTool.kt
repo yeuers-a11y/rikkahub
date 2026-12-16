@@ -13,10 +13,7 @@ internal fun buildTimeInfoTool(): Tool = Tool(
     name = "get_time_info",
     // 只读，同一批里可以和其他只读调用并发执行
     concurrencySafe = { true },
-    description = """
-        Get the current local date and time info from the device.
-        Returns year/month/day, weekday, ISO date/time strings, timezone, and timestamp.
-    """.trimIndent().replace("\n", " "),
+    description = "Get current local date, time, weekday, timezone, and timestamp from the device.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject { }
@@ -28,14 +25,10 @@ internal fun buildTimeInfoTool(): Tool = Tool(
         val time = now.toLocalTime().withNano(0)
         val weekday = now.dayOfWeek
         val payload = buildJsonObject {
-            put("year", date.year)
-            put("month", date.monthValue)
-            put("day", date.dayOfMonth)
-            put("weekday", weekday.getDisplayName(TextStyle.FULL, Locale.getDefault()))
-            put("weekday_en", weekday.getDisplayName(TextStyle.FULL, Locale.ENGLISH))
-            put("weekday_index", weekday.value)
             put("date", date.toString())
             put("time", time.toString())
+            put("weekday", weekday.getDisplayName(TextStyle.FULL, Locale.getDefault()))
+            put("weekday_index", weekday.value)
             put("datetime", now.withNano(0).toString())
             put("timezone", now.zone.id)
             put("utc_offset", now.offset.id)

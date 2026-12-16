@@ -8,6 +8,7 @@ import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.files.FilesManager
+import me.rerere.rikkahub.data.files.copyToTempFile
 import me.rerere.rikkahub.data.files.saveUploadFromBytes
 import me.rerere.rikkahub.data.model.bindConfig
 import me.rerere.rikkahub.data.repository.ConversationRepository
@@ -22,13 +23,12 @@ class DeepSeekMigrator(
 ) {
     suspend fun import(uri: Uri): DeepSeekImportResult = withContext(Dispatchers.IO) {
         // ZipFile 需要随机读取，先把文档复制成临时文件
-        val tempFile = File.createTempFile("temp_deepseek_", ".zip", context.cacheDir)
+        val tempFile = requireNotNull(context.contentResolver.openInputStream(uri)) {
+            context.getString(R.string.backup_page_import_deepseek_read_error)
+        }.use { input ->
+            input.copyToTempFile(context.cacheDir, "temp_deepseek_", ".zip", "DeepSeek backup")
+        }
         try {
-            requireNotNull(context.contentResolver.openInputStream(uri)) {
-                context.getString(R.string.backup_page_import_deepseek_read_error)
-            }.use { input ->
-                tempFile.outputStream().use { output -> input.copyTo(output) }
-            }
             import(tempFile)
         } finally {
             tempFile.delete()

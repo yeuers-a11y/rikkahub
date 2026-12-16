@@ -3,20 +3,19 @@ package me.rerere.rikkahub.data.remote.config
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import me.rerere.rikkahub.data.files.readBytesAtMost
 import me.rerere.rikkahub.data.skills.SkillManager
 import me.rerere.rikkahub.data.skills.SkillValidator
+import me.rerere.rikkahub.data.skills.SkillZipArchive
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.net.URLEncoder
 import java.security.MessageDigest
-import java.util.zip.ZipInputStream
 
 private const val TAG = "RemoteSkillApplier"
 private const val MAX_SKILL_FILES = 300
-private const val MAX_SKILL_UNPACKED_BYTES = 10 * 1024 * 1024 // 10 MB
+private const val MAX_SKILL_UNPACKED_BYTES = 10L * 1024 * 1024 // 10 MB
 
 /** 落地下发技能的结果 */
 data class RemoteSkillApplyResult(
@@ -202,35 +201,16 @@ internal fun resolveSkillDownloadUrl(
 }
 
 internal fun unpackSkillZip(zipBytes: ByteArray, expectedName: String): Map<String, ByteArray> {
-    val files = LinkedHashMap<String, ByteArray>()
-    var totalBytes = 0
-    ZipInputStream(ByteArrayInputStream(zipBytes)).use { zis ->
-        val buffer = ByteArray(8192)
-        while (true) {
-            val entry = zis.nextEntry ?: break
-            try {
-                if (entry.isDirectory) continue
-                val cleanPath = normalizeZipPath(entry.name)
-                    ?: error("Unsafe zip entry path: ${entry.name}")
-                if (files.size >= MAX_SKILL_FILES) {
-                    error("Skill zip exceeds max file count ($MAX_SKILL_FILES)")
-                }
-                val out = ByteArrayOutputStream()
-                while (true) {
-                    val read = zis.read(buffer)
-                    if (read <= 0) break
-                    totalBytes += read
-                    if (totalBytes > MAX_SKILL_UNPACKED_BYTES) {
-                        error("Skill zip exceeds max unpacked size")
-                    }
-                    out.write(buffer, 0, read)
-                }
-                val targetPath = if (cleanPath.equals("SKILL.md", ignoreCase = true)) "SKILL.md" else cleanPath
-                files[targetPath] = out.toByteArray()
-            } finally {
-                zis.closeEntry()
-            }
-        }
+    val files = SkillZipArchive.read(
+        bytes = zipBytes,
+        maxFiles = MAX_SKILL_FILES,
+        maxTotalBytes = MAX_SKILL_UNPACKED_BYTES,
+        normalizePath = { raw -> normalizeZipPath(raw) }
+    ).entries.fold(LinkedHashMap<String, ByteArray>()) { target, (cleanPath, bytes) ->
+        val targetPath = if (cleanPath.equals("SKILL.md", ignoreCase = true)) "SKILL.md" else cleanPath
+        require(targetPath !in target) { "Duplicate skill entry: $targetPath" }
+        target[targetPath] = bytes
+        target
     }
 
     val skillMdBytes = files["SKILL.md"] ?: error("Skill zip missing SKILL.md")
@@ -262,6 +242,8 @@ private suspend fun downloadSkillBytes(httpClient: OkHttpClient, url: String): B
             if (!response.isSuccessful) {
                 error("HTTP ${response.code} downloading skill")
             }
-            response.body.bytes()
+            response.body.byteStream().use {
+                it.readBytesAtMost(MAX_SKILL_UNPACKED_BYTES, "Skill archive")
+            }
         }
     }

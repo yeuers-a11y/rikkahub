@@ -11,6 +11,7 @@ import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
 import java.time.Instant
+import java.util.Locale
 import kotlin.uuid.Uuid
 
 const val CONTEXT_SEARCH_TOOL_NAME = "context_search"
@@ -25,6 +26,9 @@ private const val SEARCH_MAX_QUERIES = 4
 private const val SEARCH_OUTPUT_MAX_CHARS = 8_000
 private const val READ_MAX_COUNT = 4
 private const val READ_OUTPUT_MAX_CHARS = 12_000
+private const val MAX_LISTED_SOURCES = 50
+private const val SOURCE_LIST_MAX_CHARS = 8 * 1024
+private val QUERY_INLINE_WHITESPACE = Regex("\\s+")
 
 /**
  * 读取已索引的大工具输出：context_search 按关键词找块，context_read 按块号读原文。
@@ -35,10 +39,9 @@ internal fun createContextTools(store: ToolOutputStore, conversationId: Uuid): L
     return listOf(
         Tool(
             name = CONTEXT_SEARCH_TOOL_NAME,
-            description = """
-                Search large tool outputs that were indexed earlier in this conversation instead of being placed in context in full.
-                Returns the best matching parts with their source id and chunk number. Call it with no queries to list the indexed sources.
-            """.trimIndent().replace("\n", " "),
+            description =
+            "Search indexed tool outputs; returns snippets with source id + chunk. " +
+                "No queries lists sources.",
             concurrencySafe = { true },
             parameters = {
                 InputSchema.Obj(
@@ -48,16 +51,22 @@ internal fun createContextTools(store: ToolOutputStore, conversationId: Uuid): L
                             putJsonObject("items") { put("type", "string") }
                             put(
                                 "description",
-                                "Keywords or short phrases to look for, up to $SEARCH_MAX_QUERIES. Each query is searched separately."
+                                "Keywords/phrases (max $SEARCH_MAX_QUERIES); searched separately."
                             )
                         }
                         putJsonObject("source") {
                             put("type", "string")
-                            put("description", "Only search this source id, e.g. \"o1a2b3c4\". Omit to search every source of this conversation.")
+                            put(
+                                "description",
+                                "Source id (e.g. \"o1a2b3c4\"); omit for all."
+                            )
                         }
                         putJsonObject("limit") {
                             put("type", "integer")
-                            put("description", "Results per query, default $SEARCH_DEFAULT_LIMIT, max $SEARCH_MAX_LIMIT.")
+                            put(
+                                "description",
+                                "Per query: default $SEARCH_DEFAULT_LIMIT, max $SEARCH_MAX_LIMIT."
+                            )
                         }
                     },
                     required = null,
@@ -83,24 +92,22 @@ internal fun createContextTools(store: ToolOutputStore, conversationId: Uuid): L
         ),
         Tool(
             name = CONTEXT_READ_TOOL_NAME,
-            description = """
-                Read chunks of a large tool output that was indexed earlier in this conversation, in full, by source id and chunk number.
-            """.trimIndent().replace("\n", " "),
+            description = "Read indexed output chunks by source id + chunk.",
             concurrencySafe = { true },
             parameters = {
                 InputSchema.Obj(
                     properties = buildJsonObject {
                         putJsonObject("source") {
                             put("type", "string")
-                            put("description", "Source id from the indexed output, e.g. \"o1a2b3c4\".")
+                            put("description", "Source id (e.g. \"o1a2b3c4\").")
                         }
                         putJsonObject("chunk") {
                             put("type", "integer")
-                            put("description", "First chunk number to read, default 0.")
+                            put("description", "First chunk, default 0.")
                         }
                         putJsonObject("count") {
                             put("type", "integer")
-                            put("description", "How many consecutive chunks to read, default 1, max $READ_MAX_COUNT.")
+                            put("description", "Count, default 1, max $READ_MAX_COUNT.")
                         }
                     },
                     required = listOf("source"),
@@ -114,7 +121,9 @@ internal fun createContextTools(store: ToolOutputStore, conversationId: Uuid): L
                 val from = ((params["chunk"] as? JsonPrimitive)?.intOrNull ?: 0).coerceAtLeast(0)
                 val count = ((params["count"] as? JsonPrimitive)?.intOrNull ?: 1).coerceIn(1, READ_MAX_COUNT)
                 val info = store.sources(conversationKey).firstOrNull { it.id == source }
-                    ?: error("Unknown source \"$source\". Call $CONTEXT_SEARCH_TOOL_NAME with no queries to list sources.")
+                    ?: error(
+                        "Unknown source \"$source\". Call $CONTEXT_SEARCH_TOOL_NAME with no queries to list sources."
+                    )
                 val chunks = store.read(conversationKey, source, from, count)
                 listOf(UIMessagePart.Text(formatReadResult(info, chunks, from)))
             },
@@ -128,59 +137,149 @@ internal suspend fun runContextSearch(
     queries: List<String>,
     source: String?,
     limit: Int,
-): String = buildString {
-    for (query in queries) {
+    maxChars: Int = SEARCH_OUTPUT_MAX_CHARS,
+): String {
+    val footer = "Read chunk: $CONTEXT_READ_TOOL_NAME(source, chunk)."
+    val truncationMarker = "… (results truncated; narrow queries)"
+    if (maxChars <= 0) return ""
+    if (maxChars < footer.length + truncationMarker.length + 3) return footer.take(maxChars)
+    val bodyBudget = maxChars - footer.length - truncationMarker.length - 3
+    val body = StringBuilder()
+    var truncated = false
+    var foundAnyHit = false
+    val shownSnippets = HashSet<String>()
+    val uniqueQueries = queries
+        .map { it.trim().replace(QUERY_INLINE_WHITESPACE, " ") }
+        .filter { it.isNotEmpty() }
+        .distinctBy { it.lowercase(Locale.ROOT) }
+
+    for (query in uniqueQueries) {
         val terms = extractQueryTerms(query)
         // 先要求全部命中，找不到再放宽为任一命中，按相关度排序
         val hits = store.search(conversationId, ToolOutputQuery(terms, matchAll = true), source, limit)
             .ifEmpty { store.search(conversationId, ToolOutputQuery(terms, matchAll = false), source, limit) }
-        appendLine("Query \"$query\": ${if (hits.isEmpty()) "no matches" else "${hits.size} match(es)"}")
-        hits.forEach { hit ->
-            appendLine("--- source ${hit.sourceId} chunk ${hit.chunkIndex}: ${hit.title} ---")
-            appendLine(snippetFor(hit.text, terms))
+        if (hits.isNotEmpty()) foundAnyHit = true
+        var repeated = 0
+        val freshHits = hits.mapNotNull { hit ->
+            val snippet = snippetFor(hit.text, terms)
+            val key = "${hit.sourceId}\u0000${hit.chunkIndex}\u0000$snippet"
+            if (key in shownSnippets) {
+                repeated++
+                null
+            } else {
+                Triple(hit, snippet, key)
+            }
         }
-        appendLine()
-        if (length > SEARCH_OUTPUT_MAX_CHARS) break
+        val hitSummary = when (hits.size) {
+            0 -> "none"
+            1 -> if (repeated == 0) "1 hit" else "1 hit (already shown)"
+            else -> if (repeated == 0) {
+                "${hits.size} hits"
+            } else {
+                "${hits.size} hits ($repeated already shown)"
+            }
+        }
+        val block = buildString {
+            appendLine("\"${normalizeDisplayedToolQuery(query)}\": $hitSummary")
+            freshHits.forEach { (hit, snippet, _) ->
+                appendLine("[${hit.sourceId}#${hit.chunkIndex}] ${hit.title}")
+                appendLine(snippet)
+            }
+        }.trimEnd()
+        val separator = if (body.isEmpty()) 0 else 2
+        if (body.length + separator + block.length > bodyBudget) {
+            truncated = true
+            break
+        }
+        freshHits.forEach { (_, _, key) -> shownSnippets += key }
+        if (separator > 0) body.append("\n\n")
+        body.append(block)
     }
-    if (length > SEARCH_OUTPUT_MAX_CHARS) {
-        setLength(SEARCH_OUTPUT_MAX_CHARS)
-        appendLine("…")
-    }
-    append("Use $CONTEXT_READ_TOOL_NAME(source, chunk) to read a chunk in full.")
-}.trimEnd()
 
-internal fun formatSourceList(sources: List<ToolOutputSource>): String {
-    if (sources.isEmpty()) return "No tool output has been indexed in this conversation yet."
     return buildString {
-        appendLine("Indexed sources in this conversation (newest first):")
-        sources.forEach { s ->
-            appendLine("- ${s.id}: ${s.label} (${s.totalChars} chars, ${s.chunkCount} chunks, ${Instant.ofEpochMilli(s.createdAt)})")
+        if (body.isNotEmpty()) {
+            append(body)
+            appendLine()
         }
-        val savings = contextIndexSavings(sources)
-        if (savings.sources > 0) {
-            appendLine(
-                "Indexing kept ${savings.savedChars} of ${savings.indexedChars} chars out of context " +
-                    "across ${savings.sources} outputs."
-            )
-        }
-    }.trimEnd()
+        if (truncated) appendLine(truncationMarker)
+        if (foundAnyHit || truncated) append(footer)
+    }.trimEnd().take(maxChars)
 }
 
-internal fun formatReadResult(info: ToolOutputSource, chunks: List<ToolOutputChunk>, from: Int): String {
-    if (chunks.isEmpty()) {
-        return "Source ${info.id} has chunks 0-${info.chunkCount - 1}; chunk $from does not exist."
+internal fun formatSourceList(
+    sources: List<ToolOutputSource>,
+    maxChars: Int = SOURCE_LIST_MAX_CHARS,
+): String {
+    if (sources.isEmpty()) return "No indexed tool output in this conversation."
+    val limit = maxChars.coerceAtLeast(1)
+    val visible = sources.take(MAX_LISTED_SOURCES)
+    val header = "Indexed sources (newest first; chars/chunks):"
+    fun sourceDate(source: ToolOutputSource): String =
+        Instant.ofEpochMilli(source.createdAt).toString().take(10)
+
+    fun render(shown: Int, includeSavings: Boolean): String = buildString {
+        appendLine(header)
+        var lastDate: String? = null
+        visible.take(shown).forEach { source ->
+            val date = sourceDate(source)
+            if (date != lastDate) {
+                appendLine("$date:")
+                lastDate = date
+            }
+            appendLine("- ${source.id}: ${source.label} (${source.totalChars}/${source.chunkCount})")
+        }
+        val omitted = sources.size - shown
+        if (omitted > 0) {
+            appendLine("- … $omitted older; add `queries` or `source` to narrow.")
+        }
+        if (includeSavings) {
+            val savings = contextIndexSavings(sources)
+            if (savings.sources > 0) {
+                appendLine("Saved ${savings.savedChars}/${savings.indexedChars} chars (${savings.sources} outputs).")
+            }
+        }
+    }.trimEnd()
+
+    var best = -1
+    for (shown in 0..visible.size) {
+        if (render(shown, includeSavings = false).length <= limit) best = shown
     }
-    return buildString {
-        appendLine("Source ${info.id} (${info.label}), ${info.chunkCount} chunks:")
-        chunks.forEach { chunk ->
-            appendLine("--- chunk ${chunk.index}: ${chunk.title} ---")
+    if (best >= 0) {
+        val withSavings = render(best, includeSavings = true)
+        return if (withSavings.length <= limit) withSavings else render(best, includeSavings = false)
+    }
+    val fallback = "Indexed sources: ${sources.size} newest ${sources.first().id}; use queries/source to narrow."
+    return fallback.take(limit)
+}
+
+internal fun formatReadResult(
+    info: ToolOutputSource,
+    chunks: List<ToolOutputChunk>,
+    from: Int,
+    maxChars: Int = READ_OUTPUT_MAX_CHARS,
+): String {
+    if (chunks.isEmpty()) {
+        return "Source ${info.id} chunks 0-${info.chunkCount - 1}; chunk $from missing."
+    }
+    val limit = maxChars.coerceAtLeast(1)
+    val header = "Source ${info.id} (${info.label}), ${info.chunkCount} chunks:"
+
+    fun render(kept: List<ToolOutputChunk>, next: Int?): String = buildString {
+        appendLine(header)
+        kept.forEach { chunk ->
+            appendLine("[${chunk.index}] ${chunk.title}")
             appendLine(chunk.text)
         }
-        if (length > READ_OUTPUT_MAX_CHARS) {
-            setLength(READ_OUTPUT_MAX_CHARS)
-            appendLine("…")
-        }
-        val next = chunks.last().index + 1
-        if (next < info.chunkCount) append("Next: chunk $next.")
+        next?.takeIf { it < info.chunkCount }?.let { append("Next: $it.") }
     }.trimEnd()
+
+    // 只保留完整块，并把 Next 指向第一个未包含的块；否则外层预算裁掉后半段时，
+    // 原有的 Next 仍指向被裁掉的块之后，模型会漏读丢失的内容。
+    for (count in chunks.size downTo 0) {
+        val next = chunks.getOrNull(count)?.index ?: (chunks.last().index + 1)
+        val candidate = render(chunks.take(count), next)
+        if (candidate.length <= limit) return candidate
+    }
+    val next = chunks.first().index
+    return "$header\nNext: $next.".take(limit)
 }

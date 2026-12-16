@@ -67,6 +67,9 @@ class CodeModeSessionManager(
         val builtinToolNames: List<String>,
         @Volatile var lastUsedAtMs: Long,
     ) {
+        @Volatile
+        var lastVariables: JsonObject? = null
+
         val writeLock = Any()
         val closed = AtomicBoolean(false)
         private val stderrLock = Any()
@@ -420,6 +423,12 @@ class CodeModeSessionManager(
             val workerBroken = rawResult.timedOut ||
                 activeWorker.closed.get() ||
                 (!rawResult.ok && rawResult.error?.contains("exited unexpectedly") == true)
+            val variablesDecision = decideVariablesPayload(
+                previousVariables = activeWorker.lastVariables,
+                variables = rawResult.variables,
+                reusedSession = reused,
+            )
+            activeWorker.lastVariables = variablesDecision.snapshot
 
             if (workerBroken) {
                 activeWorker.forceClose()
@@ -441,6 +450,9 @@ class CodeModeSessionManager(
                     else -> null
                 },
                 reusedSession = reused,
+                includeVariablesInPayload = variablesDecision.includeInPayload,
+                variablesForPayload = variablesDecision.payloadVariables,
+                removedVariables = variablesDecision.removedVariables,
             )
             finalResult
         }
@@ -520,4 +532,47 @@ class CodeModeSessionManager(
         /** 单个工作区同时保留的常驻 Worker 上限，需小于 SSH 连接的常驻 channel 限额，给终端留出余量 */
         const val DEFAULT_MAX_WORKERS_PER_WORKSPACE = 4
     }
+}
+
+internal data class VariablesPayloadDecision(
+    val includeInPayload: Boolean,
+    val payloadVariables: JsonObject? = null,
+    val removedVariables: List<String> = emptyList(),
+    val snapshot: JsonObject? = null,
+)
+
+internal fun decideVariablesPayload(
+    previousVariables: JsonObject?,
+    variables: JsonObject?,
+    reusedSession: Boolean,
+): VariablesPayloadDecision {
+    if (variables == null) {
+        return VariablesPayloadDecision(
+            includeInPayload = false,
+            snapshot = previousVariables,
+        )
+    }
+    if (!reusedSession || previousVariables == null) {
+        return VariablesPayloadDecision(
+            includeInPayload = variables.isNotEmpty(),
+            payloadVariables = variables,
+            snapshot = variables,
+        )
+    }
+
+    val changed = buildJsonObject {
+        variables.forEach { (name, value) ->
+            if (previousVariables[name] != value) put(name, value)
+        }
+    }
+    val removed = previousVariables.keys
+        .filterNot { it in variables }
+        .sorted()
+    val include = changed.isNotEmpty() || removed.isNotEmpty()
+    return VariablesPayloadDecision(
+        includeInPayload = include,
+        payloadVariables = changed.takeIf { include },
+        removedVariables = removed,
+        snapshot = variables,
+    )
 }

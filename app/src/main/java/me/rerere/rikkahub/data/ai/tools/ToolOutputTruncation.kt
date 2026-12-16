@@ -119,9 +119,19 @@ internal fun truncateStructuredJson(
             }
             else -> Unit
         }
-        put("_note", "Output exceeded $maxChars chars and was structurally summarized.")
+        put("_note", "Truncated > $maxChars chars; summarized.")
     }
-    return fallback.toString()
+    val encoded = fallback.toString()
+    if (encoded.length <= maxChars) return encoded
+    val minimal = buildJsonObject {
+        put("_truncated", true)
+        put("_originalChars", originalChars)
+    }.toString()
+    if (minimal.length <= maxChars) return minimal
+    return when {
+        maxChars >= 2 -> "{}"
+        else -> ""
+    }
 }
 
 private fun wrapTruncatedJsonEnvelope(sampled: JsonElement, originalChars: Int): JsonObject = when (sampled) {
@@ -130,7 +140,7 @@ private fun wrapTruncatedJsonEnvelope(sampled: JsonElement, originalChars: Int):
         put("_originalChars", originalChars)
         put(
             "_note",
-            "Output truncated ($originalChars chars total). Top-level structure preserved; large arrays sampled (first $STRUCTURED_ARRAY_HEAD + last $STRUCTURED_ARRAY_TAIL)."
+            "Truncated; [+N] = omitted chars; arrays keep first $STRUCTURED_ARRAY_HEAD + last $STRUCTURED_ARRAY_TAIL."
         )
         sampled.forEach { (k, v) ->
             if (k != "_truncated" && k != "_originalChars" && k != "_note") {
@@ -143,7 +153,7 @@ private fun wrapTruncatedJsonEnvelope(sampled: JsonElement, originalChars: Int):
         put("_originalChars", originalChars)
         put(
             "_note",
-            "Output truncated ($originalChars chars total). Array/payload structurally sampled."
+            "Truncated; [+N] = omitted chars; payload sampled."
         )
         put("data", sampled)
     }
@@ -162,7 +172,7 @@ private fun sampleJsonElement(
     is JsonPrimitive -> {
         if (element.isString && element.content.length > maxStringChars) {
             val omitted = element.content.length - maxStringChars
-            JsonPrimitive(element.content.take(maxStringChars) + "... [truncated $omitted chars]")
+            JsonPrimitive(element.content.take(maxStringChars) + "…[+$omitted]")
         } else {
             element
         }
@@ -248,10 +258,10 @@ internal fun truncatePlainText(
     if (text.length <= headChars + tailChars) return text
     val omitted = text.length - headChars - tailChars
     return buildString {
-        appendLine("[Tool output truncated: ${text.length} characters total, omitted $omitted characters in middle]")
+        appendLine("[Tool output truncated: ${text.length} chars, omitted $omitted]")
         append(text.take(headChars))
         appendLine()
-        appendLine("... [$omitted characters omitted] ...")
+        appendLine("... [$omitted omitted] ...")
         append(text.takeLast(tailChars))
     }
 }

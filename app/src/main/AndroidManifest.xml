@@ -107,10 +107,6 @@
         android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
         android:value="user-initiated shell commands running in a local sandbox" />
     </service>
-    <service
-      android:name=".service.MemoryDreamForegroundService"
-      android:exported="false"
-      android:foregroundServiceType="dataSync" />
     <receiver
       android:name=".service.UserRequestActionReceiver"
       android:exported="false" />

@@ -16,6 +16,35 @@ import java.net.URI
 
 private const val TAG = "DocumentAsPromptTransformer"
 
+internal const val MAX_INLINE_DOCUMENT_CHARS = 32 * 1024
+private const val INLINE_DOCUMENT_HEAD_RATIO = 3
+
+/**
+ * 大文档只把首尾摘录放进上下文，避免一次上传把上下文直接撑满。
+ * 完整原文仍在工作区上传目录里，需要时由模型用工作区工具或 OCR 按需读取。
+ */
+internal fun boundDocumentExtraction(
+    content: String,
+    workspacePath: String?,
+    maxChars: Int = MAX_INLINE_DOCUMENT_CHARS,
+): String {
+    if (content.length <= maxChars) return content
+    val headChars = maxChars * INLINE_DOCUMENT_HEAD_RATIO / 4
+    val tailChars = maxChars - headChars
+    val omitted = content.length - maxChars
+    val readHint = workspacePath
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { "Full original: $it (read with workspace tools or OCR)." }
+        ?: "Full original is not available in the workspace."
+    val marker = "\n\n[Extracted text truncated: ${content.length} chars total, $omitted omitted. $readHint]\n\n"
+    return buildString {
+        append(content, 0, headChars)
+        append(marker)
+        append(content, content.length - tailChars, content.length)
+    }
+}
+
 /**
  * 处理用户上传的文档与图片附件：
  * - 本地 PRoot 工作区：`filesDir/upload` 已挂载到 `/upload`，直接注入 `/upload/<文件名>` 路径
@@ -81,11 +110,12 @@ class DocumentAsPromptTransformer(
                                 localFile = localFile,
                             )
                             val content = readDocumentContent(document, localFile, path)
+                            val boundedContent = boundDocumentExtraction(content, path)
                             val pathAttr = path?.let { " path=\"$it\"" } ?: ""
                             val prompt = """
                                 <UploadFile name="${document.fileName}"$pathAttr>
                                 ```
-                                $content
+                                $boundedContent
                                 ```
                                 </UploadFile>
                             """.trimIndent()

@@ -47,9 +47,36 @@ private val START_SCRIPT = $$"""
 /**
  * 在远程一直陪着命令运行, 命令结束后写下退出码。
  * 终止时信号会发给整个进程组: 空的处理函数让这个 shell 自己留下来, 又不像忽略信号那样会传给子进程。
+ * 日志最多留 8 MiB：dd 一直排空管道，写满后只留下截断标记，避免持续输出撑爆服务器磁盘。
  */
 private val SUPERVISE_SCRIPT = $$"""
     trap : HUP INT TERM
+    if command -v mkfifo > /dev/null 2>&1 && command -v head > /dev/null 2>&1; then
+      fifo="$1/output.pipe"
+      rm -f "$fifo" "$1/exit.tmp"
+      if mkfifo "$fifo"; then
+        (
+          if command -v perl > /dev/null 2>&1; then
+            perl -e 'binmode STDIN; binmode STDOUT; my $left=shift; my $buf; while ($left > 0) { my $want=$left > 65536 ? 65536 : $left; my $n=sysread(STDIN,$buf,$want); last if !defined($n) || $n == 0; my $off=0; while ($off < $n) { my $w=syswrite(STDOUT,$buf,$n-$off,$off); last if !defined($w) || $w == 0; $off+=$w; } $left-=$n; }' 8384512 > "$1/output.log"
+          elif command -v stdbuf > /dev/null 2>&1; then
+            stdbuf -o0 head -c 8384512 > "$1/output.log"
+          else
+            head -c 8384512 > "$1/output.log"
+          fi
+          if [ "$(dd bs=1 count=1 2>/dev/null | wc -c)" -gt 0 ]; then
+            printf '\n[output truncated at 8 MiB]\n' >> "$1/output.log"
+            dd bs=4096 > /dev/null 2>&1
+          fi
+          rm -f "$fifo"
+        ) < "$fifo" &
+        reader=$!
+        "$0" -c "$2" > "$fifo" 2>&1
+        status=$?
+        rm -f "$fifo"
+        echo $status > "$1/exit.tmp" && mv "$1/exit.tmp" "$1/exit"
+        exit 0
+      fi
+    fi
     "$0" -c "$2" > "$1/output.log" 2>&1
     echo $? > "$1/exit.tmp" && mv "$1/exit.tmp" "$1/exit"
 """.trimIndent()

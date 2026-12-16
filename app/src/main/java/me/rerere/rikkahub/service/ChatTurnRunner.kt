@@ -48,7 +48,7 @@ internal class ChatTurnRunner(
     private val compressor: ConversationCompressor,
     private val activeTurns: ActiveTurns,
     private val reportError: (error: Throwable, conversationId: Uuid, title: String) -> Unit,
-    /** 一轮正常结束（不是等审批）后调用：生成标题、建议，整理记忆 */
+    /** 一轮正常结束（不是等审批）后调用：生成标题与建议 */
     private val onTurnCompleted: (session: ConversationSession, turn: ChatTurnContext) -> Unit,
 ) {
     private fun addError(error: Throwable, conversationId: Uuid, title: String) =
@@ -219,7 +219,7 @@ internal class ChatTurnRunner(
             }
 
             val reason = checkNotNull(finishReason)
-            // 等待审批时这一轮还没结束，标题、建议和记忆整理等审批之后再做
+            // 等待审批时这一轮还没结束，标题和建议等审批之后再做
             if (reason !is AgentFinishReason.AwaitingApproval) {
                 onTurnCompleted(session, turn)
             }

@@ -77,15 +77,19 @@ class WorkspaceReminderTransformer(
             val agentsPrompt = ctx.promptFreezer.freeze("workspace_agents:$workspaceId:$cwdKey") {
                 buildAgentsPrompt(workspaceId, ctx.workspaceCwd)
             }
-            baseDynamic.withCwdLine(ctx.workspaceCwd) + agentsPrompt
+            composeLocalWorkspaceDynamicPrompt(
+                baseEnvironment = baseDynamic,
+                agentsPrompt = agentsPrompt,
+                cwd = ctx.workspaceCwd,
+            )
         }
         return messages.withLayeredWorkspacePrompt(staticGuide = staticGuide, dynamicPrompt = dynamicPrompt)
     }
 
     /**
      * 把工作区静态工具规则追加到 system 消息的静态段（Part 0），
-     * 把工作区环境（路径/发行版/AGENTS.md/cwd）放到动态段（Part 1，位于动态记忆之前），
-     * 保证换工作区、切目录或更新记忆时静态前缀缓存仍可跨会话复用。
+     * 把工作区环境（路径/发行版/AGENTS.md/cwd）放到动态段（Part 1），
+     * 保证换工作区或切目录时静态前缀缓存仍可跨会话复用。
      */
     private fun List<UIMessage>.withLayeredWorkspacePrompt(
         staticGuide: String,
@@ -105,8 +109,13 @@ class WorkspaceReminderTransformer(
                     )
                     else -> buildList {
                         add(textParts[0].copy(text = "${textParts[0].text}\n\n$staticGuide"))
-                        // 动态工作区环境放在第二段开头（位于记忆状态之前）
-                        add(textParts[1].copy(text = "$dynamicPrompt\n\n${textParts[1].text}"))
+                        // 既有动态段（例如代码模式环境）放在前面，工作区段追加在后；
+                        // 频繁变化的 cwd 位于末尾，不打断前面的缓存前缀。
+                        add(
+                            textParts[1].copy(
+                                text = appendWorkspaceDynamicPrompt(textParts[1].text, dynamicPrompt)
+                            )
+                        )
                         addAll(textParts.drop(2))
                     }
                 } + otherParts
@@ -138,19 +147,7 @@ class WorkspaceReminderTransformer(
         val instructions = paths.mapNotNull { path ->
             readRootfsText(workspaceId, path, MAX_AGENTS_BYTES)?.let { path to it }
         }
-        if (instructions.isEmpty()) return ""
-        return buildString {
-            appendLine()
-            appendLine()
-            appendLine("<workspace_instructions>")
-            appendLine("Follow the AGENTS.md instructions below.")
-            instructions.forEach { (path, content) ->
-                appendLine()
-                appendLine("AGENTS.md source: $path")
-                appendLine(content)
-            }
-            append("</workspace_instructions>")
-        }
+        return formatWorkspaceAgentsPrompt(instructions)
     }
 
     private suspend fun readDistroName(workspaceId: String): String? =
@@ -225,6 +222,59 @@ internal class RemoteEnvironmentCache(
 
 private const val MAX_DISTRO_NAME_LENGTH = 80
 
+internal const val MAX_WORKSPACE_AGENTS_CHARS = 24 * 1024
+
+/**
+ * 三层 AGENTS.md 共享总预算，单份过长时保留首尾并给出完整文件路径，
+ * 模型需要剩余规则时再用 workspace_read_file 按需读取，避免每次请求都携带整份大文件。
+ */
+internal fun formatWorkspaceAgentsPrompt(
+    instructions: List<Pair<String, String>>,
+    maxTotalChars: Int = MAX_WORKSPACE_AGENTS_CHARS,
+): String {
+    if (instructions.isEmpty()) return ""
+    val grouped = LinkedHashMap<String, MutableList<String>>()
+    instructions.forEach { (path, content) ->
+        grouped.getOrPut(content) { mutableListOf() } += path
+    }
+    val perFileChars = maxOf(256, maxTotalChars / grouped.size)
+    return buildString {
+        appendLine()
+        appendLine()
+        appendLine("<workspace_instructions>")
+        appendLine("Follow the AGENTS.md instructions below.")
+        grouped.forEach { (content, paths) ->
+            appendLine()
+            if (paths.size == 1) {
+                appendLine("AGENTS.md source: ${paths.single()}")
+            } else {
+                appendLine("AGENTS.md sources: ${paths.joinToString(", ")}")
+            }
+            appendLine(boundWorkspaceAgentsContent(paths.first(), content, perFileChars))
+        }
+        append("</workspace_instructions>")
+    }
+}
+
+internal fun boundWorkspaceAgentsContent(
+    path: String,
+    content: String,
+    maxChars: Int,
+): String {
+    if (content.length <= maxChars) return content
+    val marker = "\n\n[AGENTS.md truncated: ${content.length} chars total. " +
+        "Read full file: workspace_read_file(path=\"$path\")]\n\n"
+    val available = maxChars - marker.length
+    if (available <= 0) return marker.take(maxChars)
+    val headChars = available * 3 / 4
+    val tailChars = available - headChars
+    return buildString {
+        append(content, 0, headChars)
+        append(marker)
+        if (tailChars > 0) append(content, content.length - tailChars, content.length)
+    }
+}
+
 /** 从 os-release 内容中取发行版名称, 优先 PRETTY_NAME, 其次 NAME + VERSION_ID */
 internal fun parseOsReleaseName(content: String): String? {
     val values = content.lineSequence()
@@ -244,42 +294,32 @@ private val SYNTHETIC_CREATED_AT = kotlinx.datetime.LocalDateTime(2000, 1, 1, 0,
 /** 跨工作区完全不变的工具使用规范，归入系统提示词静态段 */
 internal fun buildWorkspaceStaticGuide(isSsh: Boolean): String = buildString {
     appendLine("<workspace_tools>")
-    appendLine("- Available workspace tools:")
-    appendLine("  - `workspace_read_file`: read file contents.")
     appendLine(
-        "  - `workspace_write_file` / `workspace_edit_file`: create files, or make precise edits to existing files."
-    )
-    appendLine("  - `workspace_shell`: run shell commands (defaults to the workspace directory).")
-    appendLine(
-        "  - `workspace_shell_output` / `workspace_shell_kill`: read the output of, or stop, a command started with `run_in_background`."
-    )
-    appendLine(
-        "  - `workspace_send_file`: deliver a file from the workspace directly to the user in chat so they can open, preview, save, or share it."
-    )
-    appendLine(
-        "- The user cannot access workspace file paths directly. Whenever you create, generate, or export a file for the user (such as a document, spreadsheet, PDF, image, archive, or script), ALWAYS call `workspace_send_file` with its absolute path instead of only replying with the path."
+        "- Paths aren't user-accessible: ALWAYS deliver generated/exported files via " +
+            "`workspace_send_file(abs_path)`, never just a path."
     )
     if (isSsh) {
         appendLine(
-            "- Start long-running commands such as dev servers, watchers or long builds with `run_in_background` instead of appending `&`. They keep running on the remote machine even if the connection drops or the app is closed. When a background command finishes you are notified with its exit code and the last lines of its output, so do not poll it; keep working on anything that does not depend on it, or end your reply if there is nothing else to do."
+            "- Long-running servers/watchers/builds: use `run_in_background` (never `&`); remote jobs survive " +
+                "disconnect/app close. Completion returns exit code + tail; don't poll."
         )
     } else {
         appendLine(
-            "- Start long-running commands such as dev servers, watchers or long builds with `run_in_background` instead of appending `&`: processes left running with `&` are killed when the shell call returns. When a background command finishes you are notified with its exit code and the last lines of its output, so do not poll it; keep working on anything that does not depend on it, or end your reply if there is nothing else to do."
+            "- Long-running servers/watchers/builds: use `run_in_background` (never `&`; local `&` dies when the " +
+                "call returns). Completion returns exit code + tail; don't poll."
         )
     }
     appendLine(
-        "- Prefer `workspace_shell` for tasks that standard Unix tools handle well, and prefer `workspace_edit_file` for targeted edits over rewriting whole files."
+        "- Prefer `workspace_shell` for Unix tasks and `workspace_edit_file` for targeted edits."
     )
     if (!isSsh) {
         appendLine(
-            "- The skills directory is mounted at `/skills`. Each skill is a subdirectory `/skills/<skill-name>/` containing a `SKILL.md` (with `name` and `description` frontmatter) plus any supporting files. Read a skill's `SKILL.md` before using it, and follow its instructions."
+            "- Skills: read `/skills/<name>/SKILL.md` before use (frontmatter `name`/`description`; supporting files " +
+                "alongside). `/builtin_skills/<name>/` is READ-ONLY (never modify/delete); `/skills` overrides " +
+                "same-name built-ins."
         )
         appendLine(
-            "- Built-in skills shipped with the app are mounted at `/builtin_skills/<skill-name>/` with the same layout. Treat `/builtin_skills` as READ-ONLY: you may read files and run scripts there, but never modify, overwrite, or delete anything. A skill in `/skills` with the same name overrides the built-in one."
-        )
-        appendLine(
-            "- Files the user uploaded are mounted at `/upload`. Treat `/upload` as READ-ONLY: read uploaded files from `/upload/<file-name>`, but never modify, overwrite, or delete anything there. If you need to change an uploaded file, copy it into `/workspace` first and edit the copy."
+            "- `/upload/<file-name>` is READ-ONLY; copy into `/workspace` before editing."
         )
     }
     append("</workspace_tools>")
@@ -288,13 +328,36 @@ internal fun buildWorkspaceStaticGuide(isSsh: Boolean): String = buildString {
 private fun String.withCwdLine(cwd: String?): String {
     if (cwd.isNullOrBlank()) return this
     val closingTag = "</workspace>"
-    val cwdLine = "- Current working directory: `$cwd`. Use this as the default context for file operations and shell commands."
+    val cwdLine = "- CWD: `$cwd` (default for file and shell tools)."
     return if (endsWith(closingTag)) {
         removeSuffix(closingTag) + cwdLine + "\n" + closingTag
     } else {
         "$this\n$cwdLine"
     }
 }
+
+/**
+ * 本地工作区动态段按稳定性排序：冻结的 AGENTS 与工作区环境在前，随时可能切换的 cwd 在末尾。
+ * 这样切换目录只失效末尾片段，仍能命中代码模式环境组成的缓存前缀。
+ */
+internal fun composeLocalWorkspaceDynamicPrompt(
+    baseEnvironment: String,
+    agentsPrompt: String,
+    cwd: String?,
+): String = buildString {
+    val agents = agentsPrompt.trim()
+    if (agents.isNotEmpty()) {
+        append(agents)
+        appendLine()
+        appendLine()
+    }
+    append(baseEnvironment.withCwdLine(cwd))
+}
+
+internal fun appendWorkspaceDynamicPrompt(existingDynamic: String, workspaceDynamic: String): String =
+    listOf(existingDynamic, workspaceDynamic)
+        .filter { it.isNotBlank() }
+        .joinToString("\n\n")
 
 private fun buildLocalWorkspaceEnvPrompt(
     workspace: WorkspaceEntity,
@@ -303,27 +366,25 @@ private fun buildLocalWorkspaceEnvPrompt(
 ): String = buildString {
     appendLine("<workspace>")
     appendLine(
-        "You have access to a persistent Linux workspace named \"${workspace.name}\", running in a sandboxed proot rootfs environment."
+        "Persistent sandboxed Linux workspace \"${workspace.name}\" (proot rootfs)."
     )
     appendLine(
-        "- The workspace files area is mounted at `/workspace`. Use it as your working directory; files written there persist across turns of this conversation."
-    )
-    appendLine(
-        "- All paths passed to workspace tools must be absolute and inside the Rootfs (for example `/workspace/notes.md`)."
+        "- `/workspace` is the working directory and persists across turns. Tool paths must be absolute inside " +
+            "Rootfs (e.g. `/workspace/notes.md`)."
     )
     if (distro != null) {
-        appendLine(
-            "- The Rootfs distribution is $distro. Use its native package manager when you need to install missing tools."
-        )
+        appendLine("- Distro: $distro. Use its native package manager for missing tools.")
     }
     appendLine(
-        "- To install missing Python packages isolated to this workspace without touching system Python, run `PIP_BREAK_SYSTEM_PACKAGES=1 pip install --no-cache-dir --target /workspace/.py_packages <pkg>` in `workspace_shell`; `/workspace/.py_packages` is persisted and automatically appended to `PYTHONPATH` and `PATH`."
+        "- Python pkgs (isolated from system Python): in `workspace_shell`, run " +
+            "`PIP_BREAK_SYSTEM_PACKAGES=1 pip install --no-cache-dir --target /workspace/.py_packages <pkg>`; " +
+            "persists and is auto-added to `PYTHONPATH`/`PATH`."
     )
     appendShellLine(shell)
     val storageMounts = workspace.storageMountList()
     if (storageMounts.isNotEmpty()) {
         appendLine(
-            "- The user mounted these directories from the phone's shared storage at the same paths, so files there are the user's real files (also visible to other apps). Be careful when modifying or deleting anything there:"
+            "- Shared phone storage mounts (real user files visible to other apps; modify/delete carefully):"
         )
         storageMounts.forEach { mount ->
             appendLine("  - `${mount.path}`")
@@ -331,7 +392,9 @@ private fun buildLocalWorkspaceEnvPrompt(
         // 实测: 共享存储 (FUSE) 拒绝建软链接; PRoot 的 link2symlink 模拟硬链接时会先把原文件改名成 .l2s.*,
         // 建软链接失败后不回滚, 原文件名就消失了
         appendLine(
-            "  These directories are on Android shared storage, which supports neither symbolic nor hard links. Never run `ln` there: a failed hard link renames the original file to a hidden `.l2s.*` file. Tools that create links (such as git, which hard-links object files, or package managers) can break there, so run them in `/workspace` and copy the results back."
+            "  Android shared storage supports neither symlinks nor hard links. Never run `ln` there: a failed hard " +
+                "link renames the original to hidden `.l2s.*`. Run link-creating tools (git, package managers) in " +
+                "`/workspace`, then copy results back."
         )
     }
     append("</workspace>")
@@ -347,31 +410,34 @@ private fun buildSshWorkspaceEnvPrompt(
     val address = sshSettings?.let { "${it.username}@${it.host}" } ?: "the remote host"
     appendLine("<workspace>")
     appendLine(
-        "You have access to a persistent remote workspace named \"${workspace.name}\" on a real machine, reached over SSH as `$address`."
+        "Persistent remote workspace \"${workspace.name}\" via SSH as `$address` on a real machine."
     )
     appendLine(
-        "- The workspace directory is `${layout.workspaceDir}`. Use it as your working directory; files written there persist across turns of this conversation."
+        "- Root: `${layout.workspaceDir}` is the working directory and persists across turns. Tool paths must be " +
+            "absolute on the remote machine (e.g. `${layout.workspaceDir}/notes.md`)."
     )
     appendLine(
-        "- All paths passed to workspace tools must be absolute paths on the remote machine (for example `${layout.workspaceDir}/notes.md`)."
-    )
-    appendLine(
-        "- This is not a sandbox: commands run with the SSH user's real permissions and can affect other data and services on the machine. Avoid destructive or system-wide changes unless the user asks for them."
+        "- No sandbox: commands use the SSH user's real permissions and can affect other data/services. Avoid " +
+            "destructive/system-wide changes unless the user asks."
     )
     if (distro != null) {
-        appendLine("- The remote operating system is $distro.")
+        appendLine("- Distro: $distro.")
     }
     appendLine(
-        "- To install missing Python packages isolated to this workspace without touching system Python or `~/.local`, run `PIP_BREAK_SYSTEM_PACKAGES=1 pip install --no-cache-dir --target ${layout.workspaceDir}/.py_packages <pkg>` in `workspace_shell`; `${layout.workspaceDir}/.py_packages` is persisted and automatically appended to `PYTHONPATH` and `PATH`."
+        "- Python pkgs (isolated from system Python and `~/.local`): in `workspace_shell`, run " +
+            "`PIP_BREAK_SYSTEM_PACKAGES=1 pip install --no-cache-dir --target ${layout.workspaceDir}/.py_packages <pkg>`; " +
+            "persists and is auto-added to `PYTHONPATH`/`PATH`."
     )
     appendShellLine(shell)
     appendLine(
-        "- Files and images uploaded by the user in chat are automatically synced to `${layout.workspaceDir}/uploads/` (their exact absolute paths appear in `<UploadFile path=\"...\">` or `<UploadImage path=\"...\" />`). You can pass these absolute paths directly to workspace tools or server-side MCP tools (such as OCR)."
+        "- Chat uploads sync to `${layout.workspaceDir}/uploads/` (paths in `<UploadFile>`/`<UploadImage>`); pass " +
+            "them directly to workspace or server-side MCP tools (e.g. OCR)."
     )
     val skillsDir = sshSettings?.remoteSkillsDir?.trim()?.trimEnd('/')?.takeIf { it.startsWith("/") }
     if (skillsDir != null) {
         appendLine(
-            "- Shared skills are available at `$skillsDir/<skill-name>/` with their `SKILL.md` and supporting files (such as `scripts/` and `references/`). Treat `$skillsDir` as READ-ONLY: you may read files and run scripts there when following a skill's instructions, but never modify, overwrite, or delete anything there."
+            "- Shared skills are available at `$skillsDir/<skill-name>/` (`SKILL.md`, `scripts/`, `references/`). " +
+                "Treat `$skillsDir` as READ-ONLY: read/run scripts, never modify/delete."
         )
     }
     append("</workspace>")
@@ -394,22 +460,22 @@ private fun buildUnreachablePrompt(workspace: WorkspaceEntity, layout: Workspace
         val address = workspace.sshSettings()?.let { "${it.username}@${it.host}" }
         appendLine("<workspace>")
         appendLine(
-            "You are bound to a workspace named \"${workspace.name}\"" +
+            "Workspace \"${workspace.name}\"" +
                 (address?.let { " on `$it`" } ?: "") +
-                " with directory `${layout.workspaceDir}`, but it is currently unreachable: ${error.message}"
+                " (`${layout.workspaceDir}`) is unreachable: ${error.message}"
         )
         appendLine(
-            "- Workspace tools will fail until the connection is restored. If the user asks you to work in the workspace, tell them it is unreachable."
+            "- Workspace tools will fail until reconnected; tell the user if they ask you to work in the workspace."
         )
         append("</workspace>")
     }
 
 private fun StringBuilder.appendShellLine(shell: String) {
     if (shell.substringAfterLast('/') == "bash") {
-        appendLine("- `workspace_shell` runs commands with `$shell`.")
+        appendLine("- Shell: `$shell` via `workspace_shell`.")
     } else {
         appendLine(
-            "- `workspace_shell` runs commands with `$shell`, a POSIX shell. Bash is not installed, so avoid bash-only syntax such as arrays, here-strings (`<<<`) and brace expansion."
+            "- Shell: `$shell` via `workspace_shell` (POSIX; no bash-only arrays, here-strings `<<<`, or brace expansion)."
         )
     }
 }

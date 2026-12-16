@@ -31,9 +31,9 @@ import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.limitContext
 import me.rerere.rikkahub.R
-import me.rerere.rikkahub.data.ai.prompts.buildMemoryStatePrompt
-import me.rerere.rikkahub.data.ai.prompts.buildMemoryStaticPrompt
 import me.rerere.rikkahub.data.ai.tools.ChatToolFactory
+import me.rerere.rikkahub.data.ai.tools.StepToolOutputBudget
+import me.rerere.rikkahub.data.ai.tools.collectDeliveredServerInstructions
 import me.rerere.rikkahub.data.ai.transformers.Base64ImageToLocalFileTransformer
 import me.rerere.rikkahub.data.ai.transformers.DocumentAsPromptTransformer
 import me.rerere.rikkahub.data.ai.transformers.InputMessageTransformer
@@ -58,13 +58,10 @@ import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Conversation
-import me.rerere.rikkahub.data.model.MemoryFile
 import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.model.getChatModelOf
 import me.rerere.rikkahub.data.model.withoutErrorFeedback
-import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
-import me.rerere.rikkahub.data.repository.memoryId
 import me.rerere.rikkahub.service.NetworkState
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
@@ -77,7 +74,7 @@ private const val TAG = "ChatRequestFactory"
  * 正常对话和压缩用同一份上下文组装请求，系统提示词、工具定义、参数和 sessionId 都相同，
  * 压缩请求的前缀才能和上一轮对话一致，命中提示词缓存。
  */
-class ChatTurnContext(
+class ChatTurnContext internal constructor(
     val settings: Settings,
     val assistant: Assistant,
     val model: Model,
@@ -85,10 +82,10 @@ class ChatTurnContext(
     val conversationId: Uuid,
     val conversationSystemPrompt: String?,
     val workspaceCwd: String?,
-    val memories: List<MemoryFile>,
     val tools: List<Tool>,
     /** 冻结系统提示词里会自己变化的片段，见 [ConversationPromptSnapshots] */
     val promptFreezer: PromptFreezer = PromptFreezer.None,
+    internal val toolOutputBudget: StepToolOutputBudget = StepToolOutputBudget(),
 )
 
 /** 把会话变成发给模型的请求：系统提示词、上下文裁剪、输入输出转换都在这里 */
@@ -97,7 +94,6 @@ class ChatRequestFactory(
     private val providerManager: ProviderManager,
     private val usageRecorder: UsageRecorder,
     private val chatToolFactory: ChatToolFactory,
-    private val memoryRepository: MemoryRepository,
     private val networkState: NetworkState,
     templateTransformer: TemplateTransformer,
     workspaceRepository: WorkspaceRepository,
@@ -143,7 +139,7 @@ class ChatRequestFactory(
         return promptSnapshots.freezer(conversation.id, epoch, ttlMillis)
     }
 
-    /** 解析本轮的助手、模型、记忆和工具；MCP 服务名不合法时抛出 InvalidMcpServerNamesException */
+    /** 解析本轮的助手、模型和工具；MCP 服务名不合法时抛出 InvalidMcpServerNamesException */
     suspend fun createContext(settings: Settings, conversation: Conversation): ChatTurnContext {
         // 模型、思考级别、搜索、工具等以会话上固定的配置为准
         val assistant = settings.getAssistantOf(conversation)
@@ -151,6 +147,7 @@ class ChatRequestFactory(
             ?: throw IllegalStateException("No chat model selected")
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
         val promptFreezer = promptFreezerOf(conversation, provider)
+        val toolOutputBudget = StepToolOutputBudget()
         return ChatTurnContext(
             settings = settings,
             assistant = assistant,
@@ -159,13 +156,6 @@ class ChatRequestFactory(
             conversationId = conversation.id,
             conversationSystemPrompt = conversation.customSystemPrompt,
             workspaceCwd = conversation.workspaceCwd,
-            // 记忆在系统提示词里，每写一次就让整段缓存失效：缓存还热时沿用上次读到的，
-            // 模型自己这次会话里写的记忆在历史的工具调用里，不靠系统提示词告诉它
-            memories = if (assistant.enableMemory) {
-                promptFreezer.freeze("memory:${assistant.memoryId}") { memoryRepository.getFiles(assistant.memoryId) }
-            } else {
-                emptyList()
-            },
             tools = chatToolFactory.createTools(
                 settings = settings,
                 assistant = assistant,
@@ -179,8 +169,14 @@ class ChatRequestFactory(
                     ?.toText()
                     .orEmpty()
                     .take(2_000),
+                toolOutputBudget = toolOutputBudget,
+                deliveredServerInstructions = collectDeliveredServerInstructions(
+                    messages = conversation.currentMessages,
+                    contextMessageLimit = assistant.contextMessageLimit,
+                ),
             ),
             promptFreezer = promptFreezer,
+            toolOutputBudget = toolOutputBudget,
         )
     }
 
@@ -196,6 +192,13 @@ class ChatRequestFactory(
         takePendingParts: suspend () -> List<UIMessagePart> = { emptyList() },
         pauseAfterTools: (UIMessage) -> Boolean = { false },
     ): Pair<AgentRequest, AgentHooks> {
+        turn.toolOutputBudget.beginStep(
+            messages.lastOrNull()
+                ?.takeIf { it.role == MessageRole.ASSISTANT }
+                ?.getTools()
+                ?.count { !it.isExecuted }
+                ?: 0
+        )
         val request = AgentRequest(
             provider = usageRecorder.wrap(
                 providerManager.getProviderByType(turn.providerSetting),
@@ -218,12 +221,15 @@ class ChatRequestFactory(
                     it.visualTransforms(outputTransformers, context, turn.model, turn.assistant, turn.settings)
                 }
 
-            override suspend fun finishStep(message: UIMessage, newPartsFrom: Int) =
-                message.transformNewParts(newPartsFrom) {
+            override suspend fun finishStep(message: UIMessage, newPartsFrom: Int): UIMessage {
+                val transformed = message.transformNewParts(newPartsFrom) {
                     it.transforms(outputTransformers, context, turn.model, turn.assistant, turn.settings)
                         .visualTransforms(outputTransformers, context, turn.model, turn.assistant, turn.settings)
                         .onGenerationFinish(outputTransformers, context, turn.model, turn.assistant, turn.settings)
                 }
+                turn.toolOutputBudget.beginStep(transformed.getTools().count { !it.isExecuted })
+                return transformed
+            }
 
             override suspend fun pendingParts() = takePendingParts()
 
@@ -305,8 +311,8 @@ class ChatRequestFactory(
         val assistant = turn.assistant
         val requestMessages = buildList {
             // 系统提示词按稳定性分两段：
-            // 1) 静态段（助手提示词 + 记忆规则 + 工具静态说明/L0 目录）：跨会话、记忆更新和切目录时完全不变；
-            // 2) 动态段（工具环境探测 + 当前记忆快照）：变化时不破坏前置静态前缀缓存。
+            // 1) 静态段（助手提示词 + 工具静态说明/L0 目录）：跨会话和切目录时完全不变；
+            // 2) 动态段（工具环境探测）：变化时不破坏前置静态前缀缓存。
             val staticSystem = buildList {
                 val effectiveSystemPrompt =
                     if (assistant.allowConversationSystemPrompt && !turn.conversationSystemPrompt.isNullOrBlank()) {
@@ -315,7 +321,6 @@ class ChatRequestFactory(
                         assistant.systemPrompt
                     }
                 if (effectiveSystemPrompt.isNotBlank()) add(effectiveSystemPrompt.trim())
-                if (assistant.enableMemory) add(buildMemoryStaticPrompt().trim())
                 turn.tools.forEach { tool ->
                     tool.systemPrompt(turn.model, messages).trim().takeIf { it.isNotEmpty() }?.let(::add)
                 }
@@ -325,7 +330,6 @@ class ChatRequestFactory(
                 turn.tools.forEach { tool ->
                     tool.dynamicSystemPrompt(turn.model, messages).trim().takeIf { it.isNotEmpty() }?.let(::add)
                 }
-                if (assistant.enableMemory) add(buildMemoryStatePrompt(turn.memories).trim())
             }.joinToString("\n\n")
 
             val systemParts = buildList {
@@ -482,7 +486,7 @@ internal fun ocrFingerprint(chatModel: Model, settings: Settings): OcrFingerprin
     )
 }
 
-/** 标题、建议、记忆整理这类后台请求的参数：只带模型自己的自定义请求头和请求体 */
+/** 标题、建议这类后台请求的参数：只带模型自己的自定义请求头和请求体 */
 internal fun backgroundTextGenerationParams(
     model: Model,
     sessionId: Uuid,
@@ -493,7 +497,7 @@ internal fun backgroundTextGenerationParams(
     reasoningLevel = reasoningLevel,
 )
 
-/** 支持用稳定字符串键（如 `"meta:title"`、`"memory-consolidator:<id>"`）路由后台缓存，避免污染主会话 */
+/** 支持用稳定字符串键（如 `"meta:title"`）路由后台缓存，避免污染主会话 */
 internal fun backgroundTextGenerationParams(
     model: Model,
     sessionId: String,

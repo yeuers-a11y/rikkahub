@@ -6,6 +6,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.registry.ModelsDevCatalog
+import me.rerere.rikkahub.data.files.readBytesAtMost
+import me.rerere.rikkahub.data.files.writeFileAtomically
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -60,7 +62,15 @@ class ModelsDevUpdater(
     }
 
     private fun refresh(useEtag: Boolean) {
-        val etag = if (useEtag && etagFile.exists()) etagFile.readText().ifBlank { null } else null
+        val etag = if (useEtag && etagFile.exists()) {
+            etagFile.inputStream().use {
+                it.readBytesAtMost(MAX_ETAG_BYTES, "models.dev ETag")
+                    .toString(Charsets.UTF_8)
+                    .ifBlank { null }
+            }
+        } else {
+            null
+        }
         val request = Request.Builder()
             .url(API_URL)
             .apply { if (etag != null) header("If-None-Match", etag) }
@@ -74,10 +84,7 @@ class ModelsDevUpdater(
             val catalog = response.body.byteStream().use { ModelsDevCatalog.decode(it) }
             check(catalog.size >= MIN_CATALOG_SIZE) { "catalog too small: ${catalog.size}" }
 
-            dir.mkdirs()
-            val tmp = File(dir, "api.json.tmp")
-            tmp.outputStream().use { catalog.encodeTo(it) }
-            check(tmp.renameTo(dataFile)) { "failed to replace $dataFile" }
+            writeFileAtomically(dataFile) { catalog.encodeTo(it) }
             ModelRegistry.installCatalog(catalog)
             markChecked(response.header("ETag"))
             Log.i(TAG, "catalog updated: ${catalog.size} entries")
@@ -85,7 +92,10 @@ class ModelsDevUpdater(
     }
 
     private fun markChecked(etag: String?) {
-        dir.mkdirs()
-        etagFile.writeText(etag.orEmpty())
+        writeFileAtomically(etagFile) { it.write(etag.orEmpty().toByteArray(Charsets.UTF_8)) }
+    }
+
+    private companion object {
+        const val MAX_ETAG_BYTES = 4L * 1024
     }
 }

@@ -35,6 +35,10 @@ private const val MAX_SUMMARY_LENGTH = 60
 
 private const val MAX_NOTE_LENGTH = 200
 
+private const val MIN_BATCH_ITEM_RESULT_CHARS = 2 * 1024
+
+private const val MAX_BATCH_ITEM_ERROR_CHARS = 2 * 1024
+
 internal fun buildCallToolTool(
     state: SharedToolCatalogState,
     codeModeEnabled: Boolean,
@@ -42,21 +46,21 @@ internal fun buildCallToolTool(
 ): Tool = Tool(
     name = CALL_TOOL_NAME,
     description = """
-        Invoke a deferred tool by its exact full name (e.g. `mcp__<server>__<tool>`), or invoke up to $MAX_BATCH_CALLS independent tools concurrently in a single turn using `calls`.
-        Inspect parameter signatures with `search_tools` (using `names`) first if you are unsure of the arguments.
+        Call a full tool name (`mcp__<server>__<tool>`) or up to $MAX_BATCH_CALLS via `calls`;
+        inspect args with `search_tools(names=...)` first when unsure.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
                 put("name", buildJsonObject {
                     put("type", "string")
-                    put("description", "Exact full name of a single tool to invoke (mutually exclusive with `calls`)")
+                    put("description", "Exact full name (not with `calls`)")
                 })
                 put("arguments", buildJsonObject {
                     put("type", "object")
                     put(
                         "description",
-                        "JSON object of arguments for single-tool invocation (keep string quotes around numeric-looking codes/IDs such as \"00123\")"
+                        "Args object; keep numeric-looking codes/IDs as strings"
                     )
                 })
                 put("calls", buildJsonObject {
@@ -66,13 +70,13 @@ internal fun buildCallToolTool(
                         put("properties", buildJsonObject {
                             put("name", buildJsonObject {
                                 put("type", "string")
-                                put("description", "Exact full name of the tool")
+                                put("description", "Exact name")
                             })
                             put("arguments", buildJsonObject {
                                 put("type", "object")
                                 put(
                                     "description",
-                                    "JSON object of arguments (keep string quotes around numeric-looking codes/IDs)"
+                                    "Args object; keep numeric-looking codes/IDs as strings"
                                 )
                             })
                         })
@@ -80,7 +84,7 @@ internal fun buildCallToolTool(
                     })
                     put(
                         "description",
-                        "Optional batch of up to $MAX_BATCH_CALLS tool calls to execute concurrently (mutually exclusive with `name`)."
+                        "Up to $MAX_BATCH_CALLS concurrent calls, results in order (not with `name`)."
                     )
                 })
             },
@@ -149,6 +153,10 @@ internal fun buildCallToolTool(
                     code = "limit_exceeded",
                 )
             }
+            val perItemResultChars = maxOf(
+                MIN_BATCH_ITEM_RESULT_CHARS,
+                MAX_TOOL_OUTPUT_CHARS / callsArray.size,
+            )
 
             data class BatchItemOutcome(
                 val json: JsonObject,
@@ -181,7 +189,13 @@ internal fun buildCallToolTool(
                                     put("name", itemName)
                                     put("ok", false)
                                     put("errorCode", "tool_not_found")
-                                    put("error", buildUnknownToolError(itemName, state.deferredIndexed))
+                                    put(
+                                        "error",
+                                        truncateJsonText(
+                                            buildUnknownToolError(itemName, state.deferredIndexed),
+                                            MAX_BATCH_ITEM_ERROR_CHARS,
+                                        ),
+                                    )
                                 },
                                 extraParts = emptyList(),
                                 succeededEntry = null,
@@ -196,7 +210,13 @@ internal fun buildCallToolTool(
                                     put("name", entry.tool.name)
                                     put("ok", false)
                                     put("errorCode", "invalid_arguments")
-                                    put("error", e.message ?: "arguments must be a JSON object")
+                                    put(
+                                        "error",
+                                        truncateJsonText(
+                                            e.message ?: "arguments must be a JSON object",
+                                            MAX_BATCH_ITEM_ERROR_CHARS,
+                                        ),
+                                    )
                                 },
                                 extraParts = emptyList(),
                                 succeededEntry = null,
@@ -212,7 +232,10 @@ internal fun buildCallToolTool(
 
                         val issues = validateTopLevelArguments(targetSchema, args)
                         if (issues.isNotEmpty()) {
-                            val errMsg = formatArgumentValidationError(entry.tool, issues)
+                            val errMsg = truncateJsonText(
+                                formatArgumentValidationError(entry.tool, issues),
+                                MAX_BATCH_ITEM_ERROR_CHARS,
+                            )
                             return@async BatchItemOutcome(
                                 json = buildJsonObject {
                                     put("name", entry.tool.name)
@@ -232,18 +255,24 @@ internal fun buildCallToolTool(
                                 parts = rawOutput,
                                 codeModeEnabled = codeModeEnabled,
                             )
-                            val textParts = augmented.filterIsInstance<UIMessagePart.Text>()
-                            val nonTextParts = augmented.filter { it !is UIMessagePart.Text }
+                            val originalText = augmented
+                                .filterIsInstance<UIMessagePart.Text>()
+                                .joinToString("\n") { it.text }
+                            val bounded = boundToolOutputToChars(augmented, perItemResultChars)
+                            val textParts = bounded.filterIsInstance<UIMessagePart.Text>()
+                            val nonTextParts = bounded.filter { it !is UIMessagePart.Text }
                             val rawText = textParts.joinToString("\n") { it.text }
                             val parsedResult = tryParseJsonObjectOrArray(rawText)
                             BatchItemOutcome(
                                 json = buildJsonObject {
-                                    put("name", entry.tool.name)
                                     put("ok", true)
                                     if (parsedResult != null) {
                                         put("result", parsedResult)
                                     } else {
                                         put("result", rawText)
+                                    }
+                                    if (rawText.length < originalText.length) {
+                                        put("resultTruncated", true)
                                     }
                                 },
                                 extraParts = nonTextParts,
@@ -256,14 +285,23 @@ internal fun buildCallToolTool(
                                     put("name", entry.tool.name)
                                     put("ok", false)
                                     put("errorCode", "timeout")
-                                    put("error", e.message ?: "Tool execution cancelled or timed out")
+                                    put(
+                                        "error",
+                                        truncateJsonText(
+                                            e.message ?: "Tool execution cancelled or timed out",
+                                            MAX_BATCH_ITEM_ERROR_CHARS,
+                                        ),
+                                    )
                                 },
                                 extraParts = emptyList(),
                                 succeededEntry = null,
                             )
                         } catch (e: ToolExecutionException) {
                             val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool execution failed"
-                            val hintedMsg = appendParameterHintIfApplicable(entry.tool, rawMsg)
+                            val hintedMsg = truncateJsonText(
+                                appendParameterHintIfApplicable(entry.tool, rawMsg),
+                                MAX_BATCH_ITEM_ERROR_CHARS,
+                            )
                             BatchItemOutcome(
                                 json = buildJsonObject {
                                     put("name", entry.tool.name)
@@ -276,7 +314,10 @@ internal fun buildCallToolTool(
                             )
                         } catch (e: Exception) {
                             val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName
-                            val hintedMsg = appendParameterHintIfApplicable(entry.tool, rawMsg)
+                            val hintedMsg = truncateJsonText(
+                                appendParameterHintIfApplicable(entry.tool, rawMsg),
+                                MAX_BATCH_ITEM_ERROR_CHARS,
+                            )
                             BatchItemOutcome(
                                 json = buildJsonObject {
                                     put("name", entry.tool.name)
@@ -380,9 +421,8 @@ internal fun buildAnnotateTool(
 ): Tool = Tool(
     name = ANNOTATE_TOOL_NAME,
     description = """
-        Save reusable local search metadata (alias tags, short summary, usage note, or prerequisite tool dependencies) for a deferred tool so future `search_tools` queries find and use it accurately.
-        Only add distinctive domain keywords/synonyms (e.g. ["扫描件", "发票", "图片转文字"]) — avoid generic words like "查询"/"数据"/"tool".
-        Best used when a Chinese/domain search missed a tool you later found, or after discovering a tool's prerequisite call chain.
+        Save deferred-tool metadata: alias tags, summary, usage note, or dependencies.
+        Use distinctive synonyms (not "查询"/"数据"/"tool"); useful after misses or to record prerequisites.
     """.trimIndent().replace("\n", " "),
     needsApproval = { false },
     parameters = {
@@ -390,38 +430,38 @@ internal fun buildAnnotateTool(
             properties = buildJsonObject {
                 put("name", buildJsonObject {
                     put("type", "string")
-                    put("description", "Tool name to annotate (e.g. `mcp__OCR__paddleocr_vl` or `OCR/paddleocr_vl`)")
+                    put("description", "Full or server/short name")
                 })
                 put("add_tags", buildJsonObject {
                     put("type", "array")
                     put("items", buildJsonObject { put("type", "string") })
                     put(
                         "description",
-                        "Distinctive search alias keywords to append (max $MAX_LOCAL_TAGS tags per tool, <= $MAX_TAG_LENGTH chars each)"
+                        "Alias keywords to add (max $MAX_LOCAL_TAGS, <= $MAX_TAG_LENGTH chars each)"
                     )
                 })
                 put("remove_tags", buildJsonObject {
                     put("type", "array")
                     put("items", buildJsonObject { put("type", "string") })
-                    put("description", "Existing tags to remove")
+                    put("description", "Tags to remove")
                 })
                 put("tags", buildJsonObject {
                     put("type", "array")
                     put("items", buildJsonObject { put("type", "string") })
-                    put("description", "Replace the entire local tag list for this tool")
+                    put("description", "Replace all tags")
                 })
                 put("summary", buildJsonObject {
                     put("type", "string")
                     put(
                         "description",
-                        "Concise 15-40 char summary of what this tool does (max $MAX_SUMMARY_LENGTH chars; pass empty string to clear)"
+                        "15-40 chars (max $MAX_SUMMARY_LENGTH; empty clears)"
                     )
                 })
                 put("note", buildJsonObject {
                     put("type", "string")
                     put(
                         "description",
-                        "Short usage tip or caveat (max $MAX_NOTE_LENGTH chars; pass empty string to clear)"
+                        "Usage tip (max $MAX_NOTE_LENGTH; empty clears)"
                     )
                 })
                 put("dependencies", buildJsonObject {
@@ -429,7 +469,7 @@ internal fun buildAnnotateTool(
                     put("items", buildJsonObject { put("type", "string") })
                     put(
                         "description",
-                        "Ordered prerequisite tool names needed before calling this tool (e.g. [\"list_books\", \"list_fund_sources\"])"
+                        "Ordered prerequisite tool names"
                     )
                 })
             },

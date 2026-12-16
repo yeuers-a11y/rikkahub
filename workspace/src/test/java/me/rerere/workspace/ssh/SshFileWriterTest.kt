@@ -91,6 +91,35 @@ class SshFileWriterTest {
     }
 
     @Test
+    fun interruptedUploadSyncKeepsExistingTargetAndRecovers() {
+        val target = File(remoteDir, "uploads/data.bin").apply {
+            parentFile.mkdirs()
+            writeText("original")
+        }
+        val local = File.createTempFile("rikkahub-upload-", ".bin")
+        try {
+            val content = ByteArray(LARGE) { (it % 251).toByte() }
+            local.writeBytes(content)
+            FlakyProxy(server.port).use { proxy ->
+                val backend = backend(proxy.port)
+                backend.shell()
+                proxy.cutAfter(256 * 1024L)
+
+                assertThrows(Exception::class.java) {
+                    backend.syncUploadedFile("data.bin", local)
+                }
+                assertEquals("original", target.readText())
+
+                proxy.reset()
+                backend.syncUploadedFile("data.bin", local)
+                assertTrue(content.contentEquals(target.readBytes()))
+            }
+        } finally {
+            local.delete()
+        }
+    }
+
+    @Test
     fun connectionStuckOnDeadNetworkIsReplaced() {
         val file = File(remoteDir, "config.json").apply { writeText("original") }
         FlakyProxy(server.port).use { proxy ->

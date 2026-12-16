@@ -88,7 +88,6 @@ val appModule = module {
     single {
         ChatToolFactory(
             context = get(),
-            memoryRepository = get(),
             conversationRepository = get(),
             localTools = get(),
             mcpManager = get(),
@@ -134,7 +133,6 @@ val appModule = module {
             providerManager = get(),
             usageRecorder = get(),
             chatToolFactory = get(),
-            memoryRepository = get(),
             networkState = get(),
             templateTransformer = get(),
             workspaceRepository = get(),
@@ -149,7 +147,6 @@ val appModule = module {
             settingsStore = get(),
             conversationRepo = get(),
             requestFactory = get(),
-            memoryConsolidationScheduler = get(),
             translationHandler = get(),
             metaGenerator = get(),
             mcpManager = get(),

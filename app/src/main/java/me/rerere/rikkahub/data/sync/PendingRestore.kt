@@ -65,7 +65,10 @@ internal class PendingRestore(
                 }
             }
             val settings = File(pending, "settings.json")
-            if (settings.isFile) restoreSettings(settings.readText())
+            if (settings.isFile) {
+                check(settings.length() <= MAX_BACKUP_SETTINGS_BYTES) { "Backup settings file is too large" }
+                restoreSettings(settings.readText())
+            }
         } catch (e: Exception) {
             try {
                 rollback(entries)
@@ -119,8 +122,10 @@ internal class PendingRestore(
             path.startsWith("database/") -> {
                 val name = path.removePrefix("database/")
                 require(name in listOf(
-                    databaseFile.name, databaseFile.name + "-wal",
-                    databaseFile.name + "-shm", databaseFile.name + "-journal"
+                    databaseFile.name,
+                    databaseFile.name + "-wal",
+                    databaseFile.name + "-shm",
+                    databaseFile.name + "-journal"
                 )) {
                     "Invalid restore database path"
                 }
@@ -165,4 +170,6 @@ internal class PendingRestore(
 }
 
 /** Only thrown when original files are intact and the failed import has been isolated. */
-internal class RestoreFailedException(cause: Exception) : Exception("Backup restore failed; original files restored", cause)
+internal class RestoreFailedException(
+    cause: Exception
+) : Exception("Backup restore failed; original files restored", cause)

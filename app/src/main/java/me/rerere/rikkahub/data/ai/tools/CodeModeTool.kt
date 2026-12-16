@@ -88,8 +88,8 @@ internal fun createCodeModeTool(
         name = CODE_EXECUTE_TOOL_NAME,
         // 工具定义不嵌入 workspaceDir / defaultLanguage / defaultCwd，保证跨工作区和切换目录时顶层 tools 缓存不失效
         description = """
-            Execute Python 3 or Node.js code in the workspace (persistent stateful REPL by default) with programmatic access to enabled MCP and built-in tools, in-code tool introspection, live progress, native image/file delivery, and staged batch approvals.
-            Ideal for multi-step tool orchestration, loops, batch/parallel calls, exploratory data analysis, filtering/aggregating large responses without polluting chat context, and combining tool outputs with workspace files.
+            Run Python 3/Node.js in workspace (stateful REPL by default) to orchestrate tools,
+            process/filter data, and deliver files; supports introspection, progress, and approvals.
         """.trimIndent().replace("\n", " "),
         systemPrompt = { _, _ -> staticPrompt },
         dynamicSystemPrompt = { _, _ -> environmentPrompt },
@@ -98,7 +98,7 @@ internal fun createCodeModeTool(
                 properties = buildJsonObject {
                     put("code", buildJsonObject {
                         put("type", "string")
-                        put("description", "Python 3 or JavaScript (Node.js) code to execute")
+                        put("description", "Code to execute")
                     })
                     put("language", buildJsonObject {
                         put("type", "string")
@@ -108,42 +108,42 @@ internal fun createCodeModeTool(
                         })
                         put(
                             "description",
-                            "Script runtime language: 'python' (uses python3) or 'javascript' (uses node). Omit to use the workspace default runtime."
+                            "python|javascript; default workspace runtime."
                         )
                     })
                     put("description", buildJsonObject {
                         put("type", "string")
                         put(
                             "description",
-                            "Clear, concise description of what this script does (5-10 words, in the user's language) shown in UI"
+                            "UI label (5-10 words, user's language)."
                         )
                     })
                     put("cwd", buildJsonObject {
                         put("type", "string")
                         put(
                             "description",
-                            "Working directory relative to the workspace files root. Defaults to the conversation's current working directory."
+                            "Relative to workspace root; default conversation cwd."
                         )
                     })
                     put("timeout", buildJsonObject {
                         put("type", "integer")
                         put(
                             "description",
-                            "Execution timeout in seconds (paused automatically while waiting for user approval). Defaults to $CODE_MODE_DEFAULT_TIMEOUT_SECONDS, max $CODE_MODE_MAX_TIMEOUT_SECONDS."
+                            "Seconds; default $CODE_MODE_DEFAULT_TIMEOUT_SECONDS, max $CODE_MODE_MAX_TIMEOUT_SECONDS (pauses for approval)."
                         )
                     })
                     put("stateful", buildJsonObject {
                         put("type", "boolean")
                         put(
                             "description",
-                            "Reuse a persistent REPL worker for this conversation so variables and imports stay in memory across calls. Defaults to true."
+                            "Persistent REPL; keeps vars/imports. Default true."
                         )
                     })
                     put("reset", buildJsonObject {
                         put("type", "boolean")
                         put(
                             "description",
-                            "Set true to terminate and restart the persistent REPL worker with a clean memory state."
+                            "Clear persistent REPL state."
                         )
                     })
                 },
@@ -295,73 +295,54 @@ internal fun buildCodeModeStaticSystemPrompt(
     emitEnabled: Boolean = true,
 ): String = buildString {
     appendLine("**Code Mode (`$CODE_EXECUTE_TOOL_NAME`)**")
-    appendLine(
-        "You can run Python 3 or Node.js scripts inside the workspace to orchestrate tools in code instead of making many sequential tool calls."
-    )
-    appendLine(
-        "Use `$CODE_EXECUTE_TOOL_NAME` when a task needs loops, branching, batch/parallel calls, filtering large outputs, data analysis/charting, or reading/writing workspace files alongside tool calls."
-    )
     appendLine("Pre-injected SDK & call semantics:")
     appendLine(
-        "- Python (ALL calls are **synchronous** — do NOT use `await`; top-level `await` is not supported):"
+        "- Python (sync; no top-level `await`): `call_tool(name, args=None, _timeout=None, _retries=0, **kw)` " +
+            "(0-2 read-only retries, backoff); " +
+            "`call_tools_parallel(calls, max_workers=8, return_errors=False)` (<=16, ordered; tuple or `{name,args}`); " +
+            "`mcp.<server>.<tool>()`/`tools.<name>()`/`.schema()`; " +
+            "`search_tools`/`describe_tool(name, include_dependencies=True)`/`list_tools` (0 quota), " +
+            "`progress(msg, current=None, total=None)`" +
+            (if (emitEnabled) ", `show_image(path, caption=None)`, `emit_file(path, caption=None)`" else "") +
+            ", `load_artifact(url_or_response, headers=None, timeout=30, as_text=False)`, " +
+            "`pip_install(*pkgs, upgrade=False)`. Print concise output or end with an expression."
     )
     appendLine(
-        "  - `call_tool(name, args_dict=None, _timeout=None, _retries=0, **kwargs)` -> sync, returns parsed `dict`/`list` (JSON) or `str` (`_retries` 0..2 applies exponential backoff ONLY to strictly read-only tools)."
+        "- JavaScript (async; top-level `await`): `callTool(name, args, {timeoutMs, retries})`; " +
+            "`callToolsParallel(calls, {concurrency: 8, returnErrors: false})`; " +
+            "`mcp.<server>.<tool>(args)`/`tools.<name>(args)`/`.schema()`; `searchTools`, `describeTool`, " +
+            "`progress(msg, cur, tot)`" +
+            (if (emitEnabled) ", `showImage(path, caption)`, `emitFile(path, caption)`" else "") +
+            ", `stageAction(name, args, summary)`, `loadArtifact`; `return` final value."
     )
     appendLine(
-        "  - `call_tools_parallel(calls, max_workers=8, return_errors=False)` -> sync bounded thread pool (max 16), returns `list` in input order; each item is `(name, args_dict)` or `{\"name\": ..., \"args\": ...}`."
-    )
-    appendLine(
-        "  - `mcp.<server>.<tool>(...)` / `tools.<name>(...)` -> sync; also supports `.schema()` for instant in-code schema lookup."
-    )
-    appendLine(
-        "  - In-code read-only introspection (0 tool-call quota): `search_tools(query=..., names=..., servers=..., read_only=False, detail=\"compact\")`, `describe_tool(name, include_dependencies=True)`, `list_tools(server=None, read_only=False)`."
-    )
-    appendLine(
-        "  - Live UX & delivery: `progress(message, current=None, total=None)` streams status to the user" +
-            if (emitEnabled) {
-                "; `show_image(path, caption=None)` and `emit_file(path, caption=None)` deliver workspace charts/files directly in chat in one step."
-            } else {
-                "."
-            }
-    )
-    appendLine(
-        "  - `load_artifact(url_or_response, headers=None, timeout=30, as_text=False)` -> sync HTTP fetch + auto JSON parse."
-    )
-    appendLine(
-        "  - `pip_install(*packages, upgrade=False)` -> sync atomic install into workspace-isolated `.py_packages`."
-    )
-    appendLine("  - Print concise output or end with a final expression.")
-    appendLine(
-        "- JavaScript / Node.js (ALL calls are **async** — top-level `await` IS supported): `await callTool(name, argsObj, { timeoutMs, retries })`, `await callToolsParallel(calls, { concurrency: 8, returnErrors: false })`, `await mcp.<server>.<tool>(argsObj)` (with `.schema()`), `await tools.<name>(argsObj)`, `await searchTools(...)`, `await describeTool(...)`, `progress(msg, cur, tot)`" +
-            (if (emitEnabled) ", `await showImage(path, caption)`, `await emitFile(path, caption)`" else "") +
-            ", `await stageAction(name, args, summary)`, `await loadArtifact(...)`. Use `return` for the final value."
-    )
-    appendLine(
-        "- Errors & return shapes: JSON tool responses are parsed into native dicts/lists (Python) or objects/arrays (JS). ALL tool failures raise `ToolError` with `.code`, `.message`, `.hint`, `.data`, `.tool`."
+        "- Tool JSON maps to native objects; failures raise `ToolError` (`.code/.message/.hint/.data/.tool`)."
     )
     if (statefulEnabled) {
         appendLine(
-            "- Persistent REPL state: by default (`stateful=true`), Python variables/imports/DataFrames (and JS `state.<key>` / `globalThis`) persist across calls in the same conversation & cwd, and each result includes a `variables` summary. Pass `reset=true` to start clean; if a previous run timed out or was cancelled, the worker restarts cleanly and sets `sessionReset=true`."
+            "- REPL (`stateful=true`): vars/imports/DataFrames (JS `state.<key>`/`globalThis`) persist per conversation+cwd; " +
+                "variable summaries: full on first run, then changed/removed entries only. " +
+                "`reset=true` clears; timeout/cancel restarts (`sessionReset=true`)."
         )
     }
     if (liveApprovalEnabled) {
         appendLine(
-            "- Approval-gated write tools: calling a `needsApproval` tool inside code mode pauses execution (without consuming timeout budget) and prompts the user in real time (allow once / allow for script / deny). For batch write proposals (e.g. creating multiple vouchers/records after analysis), prefer `stage_action(name, args, summary)` / `await stageAction(...)` — it validates arguments immediately without blocking and presents a 1-click batch confirmation card to the user."
+            "- Gated writes pause timeout and ask live (once/script/deny). Batch writes: use " +
+                "`stage_action(name, args, summary)` / `await stageAction(...)` (validated, one confirm)."
         )
     } else {
         appendLine(
-            "- Tools requiring user approval cannot run unattended inside `$CODE_EXECUTE_TOOL_NAME`; use `stage_action(name, args, summary)` to propose batch confirmations or invoke them via `$CALL_TOOL_NAME`."
+            "- Gated tools cannot run unattended in `$CODE_EXECUTE_TOOL_NAME`; use `stage_action(...)` or `$CALL_TOOL_NAME`."
         )
     }
     if (hasMcpTools) {
         appendLine(
-            "- All enabled MCP tools are callable via `mcp.<server>.<tool>(...)` or `call_tool(\"mcp__<server>__<tool>\", ...)`."
+            "- MCP names: `mcp.<server>.<tool>` or `mcp__<server>__<tool>` via `call_tool`/`callTool`."
         )
     }
     if (builtinCallableNames.isNotEmpty()) {
         appendLine(
-            "- Non-interactive built-in tools pre-bound directly as top-level functions: ${builtinCallableNames.joinToString(", ")}."
+            "- Pre-bound built-in tools: ${builtinCallableNames.joinToString(", ")}."
         )
     }
 }.trimEnd()
@@ -380,14 +361,14 @@ internal fun buildCodeModeEnvironmentPrompt(
         "Python 3"
     }
     appendLine("**Code Mode Environment**")
-    appendLine("Workspace directory: `$workspaceDir`; default runtime when `language` is omitted: $defaultLangText.")
+    appendLine("Workspace: `$workspaceDir`; default language: $defaultLangText.")
     if (runtimeCapabilities != null) {
         val runtimeLine = buildList {
             if (runtimeCapabilities.hasPython3) {
                 val pyLabel = runtimeCapabilities.pythonVersion?.let { "Python $it" } ?: "Python 3"
                 val pkgs = runtimeCapabilities.installedPyPackages.sorted()
                 if (pkgs.isNotEmpty()) {
-                    add("$pyLabel (pre-installed: ${pkgs.joinToString(", ")})")
+                    add("$pyLabel (pkgs: ${pkgs.joinToString(", ")})")
                 } else {
                     add(pyLabel)
                 }
@@ -400,7 +381,7 @@ internal fun buildCodeModeEnvironmentPrompt(
                 add("Node.js: unavailable")
             }
         }.joinToString("; ")
-        append("Detected workspace runtimes: $runtimeLine.")
+        append("Runtimes: $runtimeLine.")
     }
 }.trimEnd()
 

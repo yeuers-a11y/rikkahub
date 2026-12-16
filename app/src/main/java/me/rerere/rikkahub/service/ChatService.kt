@@ -33,7 +33,6 @@ import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.ChatRequestFactory
 import me.rerere.rikkahub.data.ai.ConversationMetaGenerator
-import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
 import me.rerere.rikkahub.data.ai.TranslationHandler
 import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.tools.CodeModeSessionManager
@@ -86,7 +85,6 @@ class ChatService(
     private val settingsStore: SettingsStore,
     private val conversationRepo: ConversationRepository,
     private val requestFactory: ChatRequestFactory,
-    private val memoryConsolidationScheduler: MemoryConsolidationScheduler,
     private val translationHandler: TranslationHandler,
     private val metaGenerator: ConversationMetaGenerator,
     val mcpManager: McpManager,
@@ -120,7 +118,6 @@ class ChatService(
         onTurnCompleted = { session, turn ->
             sessionManager.launchWithSession(session.id) { generateTitle(session.id) }
             sessionManager.launchWithSession(session.id) { generateSuggestion(session.id) }
-            if (turn.assistant.enableMemory) memoryConsolidationScheduler.onTurnFinished(session.state.value)
         },
     )
 
@@ -161,7 +158,6 @@ class ChatService(
             Conversation.ofId(id, assistantId = settingsStore.settingsFlow.value.getCurrentAssistant().id)
         },
         onGenerationFinished = ::onSessionGenerationFinished,
-        onSessionRemoved = memoryConsolidationScheduler::onConversationLeft,
     )
 
     private val _errors = MutableStateFlow<List<ChatError>>(emptyList())
@@ -202,9 +198,10 @@ class ChatService(
         }
         // 重启后直接点旧的批量确认卡片时，按这个会话自己的配置重建工具（会顺带注册代码模式可调用的工具）
         CodeModeStagedActionExecutor.toolLoader = { conversationId ->
-            val session = sessionManager.getOrCreate(conversationId)
-            ensureInitialized(session)
-            requestFactory.createContext(settingsStore.awaitLoaded(), session.state.value)
+            sessionManager.withSession(conversationId) { session ->
+                ensureInitialized(session)
+                requestFactory.createContext(settingsStore.awaitLoaded(), session.state.value)
+            }
         }
         appScope.launch {
             CodeModeStagedActionExecutor.notices.collect { event ->
@@ -423,7 +420,7 @@ class ChatService(
         }
 
     // 只删上次落库时引用、这次落库不再引用的文件；只在内存里出现过的文件宁可漏删也不误删
-    private fun deleteUnreferencedFiles(previous: Conversation, current: Conversation) {
+    private suspend fun deleteUnreferencedFiles(previous: Conversation, current: Conversation) {
         val session = sessionManager.get(current.id)
         val queuedFiles = (session?.inbox?.state?.value?.messages.orEmpty() +
             listOfNotNull(session?.submittingMessage))
@@ -431,7 +428,7 @@ class ChatService(
         val retainedFiles = (current.files + queuedFiles).toSet()
         val deletedFiles = previous.files.filter { it !in retainedFiles }
         if (deletedFiles.isNotEmpty()) {
-            filesManager.deleteChatFiles(deletedFiles)
+            filesManager.deleteChatFilesNow(deletedFiles)
             Log.w(TAG, "deleteUnreferencedFiles: $deletedFiles")
         }
     }
@@ -482,7 +479,7 @@ class ChatService(
                     },
                 ) - persistedReferences
                 if (unusedFiles.isNotEmpty()) {
-                    filesManager.deleteChatFiles(unusedFiles.map { it.toUri() })
+                    filesManager.deleteChatFilesNow(unusedFiles.map { it.toUri() })
                 }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -1127,9 +1124,8 @@ class ChatService(
         val session = sessionManager.getOrCreate(conversationId)
         discardQueuedMessages(session)
         session.replace(newConversation(conversationId), existsInDatabase = false) { previous ->
-            conversationRepo.deleteConversation(conversationId)
-            // 数据库那份不知道只在内存里出现过的附件
-            previous?.let { filesManager.deleteChatFiles(it.files) }
+            // 已加载会话以内存为权威；只有未加载时才需要从数据库消息树里找附件引用
+            conversationRepo.deleteConversation(conversationId, knownFiles = previous?.files)
         }
         sessionManager.removeIfIdle(session)
         userRequestNotifier.onConversationDeleted(conversationId)
@@ -1144,7 +1140,7 @@ class ChatService(
     }
 
     suspend fun deleteConversationsOfAssistant(assistantId: Uuid) {
-        val persisted = conversationRepo.getConversationsOfAssistant(assistantId).first().map { it.id }
+        val persisted = conversationRepo.getConversationIdsOfAssistant(assistantId)
         val loaded = sessionManager.snapshot()
             .filter { it.isInitialized && it.state.value.assistantId == assistantId }
             .map { it.id }
@@ -1224,17 +1220,28 @@ class ChatService(
     ): Conversation {
         val source = withLoadedSession(conversationId) { it.state.value }
         val existingTitles = conversationRepo.getTitlesOfAssistant(source.assistantId)
-        val fork = source.fork(messageId, existingTitles, copyFile = ::copyChatFile)
+        val cutoff = source.messageNodes.indexOfFirst { node -> node.messages.any { it.id == messageId } }
+        if (cutoff == -1) throw NotFoundException("Message not found")
+        val localUrls = source.messageNodes
+            .take(cutoff + 1)
+            .flatMap { node -> node.messages.flatMap { it.parts } }
+            .localFileUrls()
+        val copiedUrls = withContext(Dispatchers.IO) {
+            localUrls.associateWith { url ->
+                filesManager.createChatFilesByContents(listOf(url.toUri())).firstOrNull()?.toString() ?: url
+            }
+        }
+        val fork = source.fork(
+            messageId = messageId,
+            existingTitles = existingTitles,
+            copyFile = { url -> copiedUrls[url] ?: url },
+        )
             ?: throw NotFoundException("Message not found")
         // 新会话直接落库，打开时再从数据库加载
         val forkConversation = conversationStore.prepareWrite()(fork)
         conversationRepo.insertConversation(forkConversation)
-        memoryConsolidationScheduler.onConversationForked(forkConversation)
         return forkConversation
     }
-
-    private fun copyChatFile(url: String): String =
-        filesManager.createChatFilesByContents(listOf(url.toUri())).firstOrNull()?.toString() ?: url
 
     suspend fun selectMessageNode(
         conversationId: Uuid,

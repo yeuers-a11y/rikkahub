@@ -11,18 +11,23 @@ import io.ktor.client.request.setBody
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.HttpStatement
 import io.ktor.client.statement.bodyAsChannel
-import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.isSuccess
-import io.ktor.utils.io.jvm.javaio.toInputStream
-import io.ktor.utils.io.readAvailable
 import io.ktor.util.cio.readChannel
+import io.ktor.utils.io.jvm.javaio.toInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.datastore.WebDavConfig
+import me.rerere.rikkahub.data.files.copyToLimited
+import me.rerere.rikkahub.data.files.readBytesAtMost
+import me.rerere.rikkahub.data.files.tempFileByteBudget
+import me.rerere.rikkahub.data.sync.MAX_SYNC_XML_BYTES
+import me.rerere.rikkahub.data.sync.bodyTextAtMost
+import me.rerere.rikkahub.data.sync.errorBodyText
 import org.xmlpull.v1.XmlPullParser
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.StringReader
 import java.time.Instant
@@ -30,6 +35,7 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 
 private const val TAG = "WebDavClient"
+private const val MAX_IN_MEMORY_DOWNLOAD_BYTES = 32L * 1024 * 1024
 
 class WebDavClient(
     private val config: WebDavConfig,
@@ -68,7 +74,7 @@ class WebDavClient(
             }
 
             if (!response.status.isSuccess()) {
-                val errorBody = response.bodyAsText()
+                val errorBody = response.errorBodyText()
                 Log.e(TAG, "put failed: ${response.status} - $errorBody")
                 throw WebDavException("Failed to put: ${response.status}", response.status.value, errorBody)
             }
@@ -99,7 +105,7 @@ class WebDavClient(
             }
 
             if (!response.status.isSuccess()) {
-                val errorBody = response.bodyAsText()
+                val errorBody = response.errorBodyText()
                 Log.e(TAG, "put(file) failed: ${response.status} - $errorBody")
                 throw WebDavException("Failed to put file: ${response.status}", response.status.value, errorBody)
             }
@@ -109,7 +115,10 @@ class WebDavClient(
         }
     }
 
-    suspend fun get(path: String): Result<ByteArray> = withContext(Dispatchers.IO) {
+    suspend fun get(
+        path: String,
+        maxBytes: Long = MAX_IN_MEMORY_DOWNLOAD_BYTES,
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
         runCatching {
             val url = config.buildUrl(path)
             Log.d(TAG, "GET: $url")
@@ -120,13 +129,14 @@ class WebDavClient(
             }
 
             if (!response.status.isSuccess()) {
-                val errorBody = response.bodyAsText()
+                val errorBody = response.errorBodyText()
                 Log.e(TAG, "get failed: ${response.status} - $errorBody")
                 throw WebDavException("Failed to get: ${response.status}", response.status.value, errorBody)
             }
 
-            val channel = response.bodyAsChannel()
-            channel.toInputStream().readBytes()
+            response.bodyAsChannel().toInputStream().use {
+                it.readBytesAtMost(maxBytes, "WebDAV object")
+            }
         }
     }
 
@@ -141,7 +151,7 @@ class WebDavClient(
             }
 
             if (!response.status.isSuccess()) {
-                val errorBody = response.bodyAsText()
+                val errorBody = response.errorBodyText()
                 Log.e(TAG, "getStream failed: ${response.status} - $errorBody")
                 throw WebDavException("Failed to get stream: ${response.status}", response.status.value, errorBody)
             }
@@ -160,19 +170,21 @@ class WebDavClient(
                 basicAuth(config.username, config.password)
             }.execute { response ->
                 if (!response.status.isSuccess()) {
-                    val errorBody = response.bodyAsText()
+                    val errorBody = response.errorBodyText()
                     Log.e(TAG, "downloadToFile failed: ${response.status} - $errorBody")
                     throw WebDavException("Failed to download: ${response.status}", response.status.value, errorBody)
                 }
 
-                val channel = response.bodyAsChannel()
-                targetFile.outputStream().use { outputStream ->
-                    val buffer = ByteArray(8192)
-                    while (!channel.isClosedForRead) {
-                        val bytesRead = channel.readAvailable(buffer)
-                        if (bytesRead > 0) {
-                            outputStream.write(buffer, 0, bytesRead)
-                        }
+                val parent = targetFile.parentFile
+                    ?: throw IOException("Download target has no parent directory: ${targetFile.path}")
+                val limit = tempFileByteBudget(parent)
+                val declaredSize = response.headers["Content-Length"]?.toLongOrNull()
+                if (declaredSize != null && declaredSize > limit) {
+                    throw IOException("Backup download does not fit in the available disk budget")
+                }
+                response.bodyAsChannel().toInputStream().use { input ->
+                    targetFile.outputStream().use { output ->
+                        input.copyToLimited(output, limit, "Backup download")
                     }
                 }
                 Log.d(TAG, "downloadToFile success: downloaded ${targetFile.length()} bytes")
@@ -192,7 +204,7 @@ class WebDavClient(
             }
 
             if (!response.status.isSuccess()) {
-                val errorBody = response.bodyAsText()
+                val errorBody = response.errorBodyText()
                 Log.e(TAG, "delete failed: ${response.status} - $errorBody")
                 throw WebDavException("Failed to delete: ${response.status}", response.status.value, errorBody)
             }
@@ -239,9 +251,13 @@ class WebDavClient(
 
             // 201 Created or 405 Method Not Allowed (already exists) are acceptable
             if (!response.status.isSuccess() && response.status != HttpStatusCode.MethodNotAllowed) {
-                val errorBody = response.bodyAsText()
+                val errorBody = response.errorBodyText()
                 Log.e(TAG, "mkcol failed: ${response.status} - $errorBody")
-                throw WebDavException("Failed to create collection: ${response.status}", response.status.value, errorBody)
+                throw WebDavException(
+                    "Failed to create collection: ${response.status}",
+                    response.status.value,
+                    errorBody
+                )
             }
 
             Log.d(TAG, "mkcol success: $path")
@@ -280,12 +296,12 @@ class WebDavClient(
             }
 
             if (!response.status.isSuccess() && response.status.value != 207) {
-                val errorBody = response.bodyAsText()
+                val errorBody = response.errorBodyText()
                 Log.e(TAG, "propfind failed: ${response.status} - $errorBody")
                 throw WebDavException("Failed to propfind: ${response.status}", response.status.value, errorBody)
             }
 
-            val xmlBody = response.bodyAsText()
+            val xmlBody = response.bodyTextAtMost(MAX_SYNC_XML_BYTES, "WebDAV response")
             parsePropfindResponse(xmlBody, url)
         }
     }

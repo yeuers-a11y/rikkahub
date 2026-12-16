@@ -136,6 +136,76 @@ class ToolParameterHintsTest {
     }
 
     @Test
+    fun `validation errors bound long parameter and enum candidate lists`() {
+        val schema = InputSchema.Obj(
+            properties = buildJsonObject {
+                repeat(40) { index ->
+                    put("field_$index", buildJsonObject { put("type", "string") })
+                }
+                put("mode", buildJsonObject {
+                    put("type", "string")
+                    put("enum", buildJsonArray {
+                        repeat(30) { index -> add(JsonPrimitive("mode_$index")) }
+                    })
+                })
+            },
+            required = listOf("field_0"),
+        )
+        val longKey = "k".repeat(500)
+        val issues = validateTopLevelArguments(
+            schema,
+            buildJsonObject {
+                put("bogus", "x")
+                put("mode", "z".repeat(5_000))
+                put(longKey, "x")
+            },
+        )
+
+        val unknown = issues.first { it.kind == ArgumentIssueKind.UNKNOWN_PARAMETER }
+        assertTrue(unknown.message.contains("… (+"))
+        assertTrue(unknown.message.length < 1_000)
+
+        val longKeyIssue = issues.first { it.parameter == longKey }
+        assertFalse(longKeyIssue.message.contains(longKey))
+        assertTrue(longKeyIssue.message.contains("…"))
+
+        val invalidEnum = issues.first { it.kind == ArgumentIssueKind.INVALID_ENUM }
+        assertTrue(invalidEnum.message.contains("… (+18 more)"))
+        assertFalse(invalidEnum.message.contains("z".repeat(100)))
+        assertTrue(invalidEnum.message.length < 1_000)
+    }
+
+    @Test
+    fun `validation summary caps issue count and omits required list duplicated by example`() {
+        val tool = Tool(
+            name = "mcp__Finance__batch_update",
+            description = "Update records",
+            parameters = { voucherSchema },
+            execute = { emptyList() },
+        )
+        val issues = (1..12).map { index ->
+            ArgumentIssue(
+                kind = ArgumentIssueKind.MISSING_REQUIRED,
+                parameter = "field_$index",
+                message = "Missing required 'field_$index'.",
+            )
+        }
+
+        val formatted = formatArgumentValidationError(tool, issues)
+        assertTrue(formatted.contains("(+4 more)"))
+        assertFalse(formatted.contains("field_1 "))
+        assertFalse(formatted.contains("Required: ["))
+        assertTrue(formatted.contains("Minimal example arguments:"))
+
+        val hint = formatParameterExampleHint(
+            tool,
+            missingRequired = (1..30).map { "field_$it" },
+        )
+        assertTrue(hint.contains("… (+6 more)"))
+        assertFalse(hint.contains("Required: ["))
+    }
+
+    @Test
     fun `truncateToolOutputForNoWorkspace preserves JSON structure and samples large arrays`() {
         val hugeArray = buildJsonObject {
             put("book", "2026-main")
@@ -186,6 +256,32 @@ class ToolParameterHintsTest {
         assertTrue(out.contains("_FOOTER_END"))
         assertTrue(out.length < MAX_TOOL_OUTPUT_CHARS)
         assertFalse(out.length > NO_WORKSPACE_HEAD_CHARS + NO_WORKSPACE_TAIL_CHARS + 500)
+    }
+
+    @Test
+    fun `structured json uses one documented compact marker for omitted string chars`() {
+        val payload = buildJsonObject {
+            put("body", "x".repeat(3_000))
+            put(
+                "items",
+                buildJsonArray {
+                    repeat(20) { index ->
+                        add(buildJsonObject {
+                            put("id", index)
+                            put("text", "y".repeat(3_000))
+                        })
+                    }
+                },
+            )
+        }
+
+        val truncated = truncateStructuredJson(payload, maxChars = 4_096)
+        val parsed = JsonInstant.parseToJsonElement(truncated).jsonObject
+
+        assertTrue(truncated.length <= 4_096)
+        assertTrue(parsed["_note"]!!.jsonPrimitive.content.contains("[+N]"))
+        assertTrue(truncated.contains("…[+"))
+        assertFalse(truncated.contains("[truncated"))
     }
 
     @Test

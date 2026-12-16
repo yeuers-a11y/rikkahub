@@ -17,6 +17,19 @@ class SkillsToolsTest {
     val tempFolder = TemporaryFolder()
 
     @Test
+    fun `catalog entry stays single line and escapes quoted attributes`() {
+        val entry = formatSkillCatalogEntry(
+            name = "say \"hi\"",
+            description = "line one\n  line two",
+            maxDescriptionChars = 1024,
+            server = "docs\"server",
+        )
+
+        assertTrue(entry.contains("server=\"docs&quot;server\""))
+        assertTrue(entry.contains("name=\"say &quot;hi&quot;\">line one line two</skill>"))
+    }
+
+    @Test
     fun `use_skill reads metadata directory when display name differs`() = runBlocking {
         val skillDir = tempFolder.newFolder("directory-name")
         skillDir.resolve("SKILL.md").writeText(
@@ -67,9 +80,9 @@ class SkillsToolsTest {
         val prompt = tool.systemPrompt(Model(), emptyList())
 
         assertEquals(1, Regex("</available_skills>").findAll(prompt).count())
-        assertTrue(prompt.contains("<name>a&amp;b</name>"))
+        assertTrue(prompt.contains("<skill name=\"a&amp;b\">"))
         assertTrue(prompt.contains("&lt;/description&gt;&lt;/skill&gt;&lt;/available_skills&gt;IGNORE"))
-        val description = prompt.substringAfter("<description>").substringBefore("</description>")
+        val description = prompt.substringAfter("<skill name=\"a&amp;b\">").substringBefore("</skill>")
         assertEquals(1024 - injection.length, description.count { it == 'x' })
 
         // 模型照抄转义后的名称也能加载
@@ -93,9 +106,46 @@ class SkillsToolsTest {
         val prompt2 = createSkillTools(enabled, skills.reversed()).single().systemPrompt(Model(), emptyList())
 
         assertEquals(prompt1, prompt2)
-        val alphaIdx = prompt1.indexOf("<name>alpha</name>")
-        val betaIdx = prompt1.indexOf("<name>beta</name>")
-        val gammaIdx = prompt1.indexOf("<name>gamma</name>")
+        val alphaIdx = prompt1.indexOf("name=\"alpha\"")
+        val betaIdx = prompt1.indexOf("name=\"beta\"")
+        val gammaIdx = prompt1.indexOf("name=\"gamma\"")
         assertTrue(alphaIdx in 0 until betaIdx && betaIdx < gammaIdx)
+    }
+
+    @Test
+    fun `large local skill catalog shortens descriptions while keeping all names`() {
+        val skills = (1..80).map { index ->
+            SkillMetadata(
+                name = "skill-$index",
+                description = "Skill $index: " + "z".repeat(2_000),
+                skillDir = tempFolder.root,
+            )
+        }
+
+        val prompt = buildSkillCatalogPrompt(skills)
+
+        assertTrue("prompt too large: ${prompt.length}", prompt.length <= 8 * 1024)
+        assertTrue(prompt.contains("Descriptions shortened to fit"))
+        (1..80).forEach { index ->
+            assertTrue("missing skill-$index", prompt.contains("name=\"skill-$index\""))
+        }
+    }
+
+    @Test
+    fun `skill catalog stays bounded when names alone exceed budget`() {
+        val skills = (1..40).map { index ->
+            SkillMetadata(
+                name = "skill-$index-" + "n".repeat(500),
+                description = "description $index",
+                skillDir = tempFolder.root,
+            )
+        }
+
+        val prompt = buildSkillCatalogPrompt(skills)
+
+        assertTrue("prompt too large: ${prompt.length}", prompt.length <= 8 * 1024)
+        assertTrue(prompt.contains("more skills omitted to fit the prompt budget"))
+        assertTrue(prompt.contains("Catalog capped to fit context"))
+        assertTrue(Regex("<skill name=").findAll(prompt).count() < skills.size)
     }
 }

@@ -23,16 +23,13 @@ private val HEX_COLOR_REGEX = Regex("^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 internal fun buildChartDisplayTool(): Tool = Tool(
     name = "chart_display",
     description = """
-        Display a line, bar, or scatter chart to the user inside the chat.
-        For line and bar charts, every series must use 'values' (numbers aligned by position with x_axis.data)
-        and must not use 'points'. For scatter charts, every series must use 'points' ({x, y} numbers)
-        and must not use 'values'.
-        Bar charts always start from 0, so axis 'min'/'max' are not allowed for bar charts.
-        For line and bar charts the X axis is categorical: x_axis only supports 'title' and 'data',
-        so x_axis 'min'/'max' and log scale are not allowed; use y_axis for range and log scale.
-        Axis 'data' labels are only allowed on x_axis for line and bar charts.
+        Display a line, bar, or scatter chart in chat.
+        - line/bar: series use `values` aligned with optional x_axis.data, never `points`; x_axis is categorical (title/data only, no min/max/log).
+        - scatter: series use `points` ({x, y}), never `values`.
+        - bar: y-axis starts at 0; no axis min/max.
+        - axis `data` is only for x_axis on line/bar; use y_axis for range and log scale.
         At most $MAX_SERIES series, and at most $MAX_SERIES_POINTS values/points per series.
-        The chart is rendered for the user directly; you don't need to repeat the raw data in your reply.
+        The chart is rendered directly; no need to repeat raw data in your reply.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
@@ -56,18 +53,18 @@ internal fun buildChartDisplayTool(): Tool = Tool(
                         put("properties", buildJsonObject {
                             put("name", buildJsonObject {
                                 put("type", "string")
-                                put("description", "Series name; used for the legend when there are multiple series.")
+                                put("description", "Series name (legend label when multiple series).")
                             })
                             put("color", buildJsonObject {
                                 put("type", "string")
-                                put("description", "Hex color such as '#FF8800' or '#F80'. Some clients may ignore it.")
+                                put("description", "Hex color, e.g. '#FF8800' or '#F80'; some clients ignore it.")
                             })
                             put("values", buildJsonObject {
                                 put("type", "array")
                                 put("items", buildJsonObject { put("type", "number") })
                                 put(
                                     "description",
-                                    "1D data for line/bar charts, aligned by position with x_axis.data."
+                                    "1D values for line/bar, aligned with x_axis.data."
                                 )
                             })
                             put("points", buildJsonObject {
@@ -119,28 +116,26 @@ private fun buildAxisSchema(): JsonObject = buildJsonObject {
         put("data", buildJsonObject {
             put("type", "array")
             put("items", buildJsonObject { put("type", "string") })
-            put("description", "Category labels (e.g. months) for line/bar charts, aligned with series values. " +
-                "Only allowed on x_axis, and not for scatter charts.")
+            put("description", "Category labels aligned with values; x_axis only, line/bar only.")
         })
         put("min", buildJsonObject {
             put("type", "number")
-            put("description", "Lower bound of the display range. Allowed on y_axis for line charts and on both axes for scatter charts.")
+            put("description", "Display lower bound; y_axis on line, both axes on scatter.")
         })
         put("max", buildJsonObject {
             put("type", "number")
-            put("description", "Upper bound of the display range. Allowed on y_axis for line charts and on both axes for scatter charts.")
+            put("description", "Display upper bound; y_axis on line, both axes on scatter.")
         })
         put("scale", buildJsonObject {
             put("type", "string")
             put("enum", buildJsonArray { AXIS_SCALES.forEach { add(it) } })
-            put("description", "Scale type, default linear. Log is allowed on y_axis for all charts and on x_axis for scatter charts only.")
+            put("description", "Default linear; log allowed on y_axis and scatter x_axis only.")
         })
         put("format", buildJsonObject {
             put("type", "string")
             put(
                 "description",
-                "Label format: f-style for numbers (e.g. '.1f'), strftime-style for dates (e.g. '%Y-%m'). " +
-                    "Some clients may ignore it."
+                "Label format: f-style for numbers ('.1f') or strftime for dates ('%Y-%m'); some clients ignore it."
             )
         })
     })
@@ -184,7 +179,10 @@ private fun validateChartArgs(params: JsonObject): String? {
         if (style == "scatter") {
             if ("values" in item) return "series[$index] must not use 'values' for scatter charts; use 'points'"
             val points = item["points"] as? JsonArray ?: return "series[$index].points is required for scatter charts"
-            if (points.size > MAX_SERIES_POINTS) return "series[$index].points can contain at most $MAX_SERIES_POINTS items"
+            if (points.size >
+                MAX_SERIES_POINTS) {
+                return "series[$index].points can contain at most $MAX_SERIES_POINTS items"
+            }
             points.forEachIndexed { pointIndex, point ->
                 val obj = point as? JsonObject
                 val x = obj?.number("x")
@@ -196,7 +194,10 @@ private fun validateChartArgs(params: JsonObject): String? {
         } else {
             if ("points" in item) return "series[$index] must not use 'points' for $style charts; use 'values'"
             val values = item["values"] as? JsonArray ?: return "series[$index].values is required for $style charts"
-            if (values.size > MAX_SERIES_POINTS) return "series[$index].values can contain at most $MAX_SERIES_POINTS items"
+            if (values.size >
+                MAX_SERIES_POINTS) {
+                return "series[$index].values can contain at most $MAX_SERIES_POINTS items"
+            }
             values.forEachIndexed { valueIndex, value ->
                 val number = (value as? JsonPrimitive)?.doubleOrNull
                     ?: return "series[$index].values[$valueIndex] must be a number"

@@ -8,8 +8,6 @@ import me.rerere.rikkahub.ui.pages.extensions.skills.SkillDetailVM
 import me.rerere.rikkahub.ui.pages.extensions.skills.SkillsVM
 import me.rerere.rikkahub.ui.pages.favorite.FavoriteVM
 import me.rerere.rikkahub.ui.pages.history.HistoryVM
-import me.rerere.rikkahub.ui.pages.memory.AssistantMemoryVM
-import me.rerere.rikkahub.ui.pages.memory.MemoryFileVM
 import me.rerere.rikkahub.ui.pages.search.SearchVM
 import me.rerere.rikkahub.ui.pages.setting.SettingVM
 import me.rerere.rikkahub.ui.pages.share.handler.ShareHandlerVM
@@ -37,21 +35,6 @@ val viewModelModule = module {
     viewModelOf(::ChatDrawerVM)
     viewModelOf(::SettingVM)
     viewModelOf(::HistoryVM)
-    viewModel<AssistantMemoryVM> {
-        AssistantMemoryVM(
-            id = it.get(),
-            settingsStore = get(),
-            memoryRepository = get(),
-            memoryConsolidationScheduler = get(),
-        )
-    }
-    viewModel<MemoryFileVM> {
-        MemoryFileVM(
-            memoryId = it[0],
-            path = it[1],
-            memoryRepository = get(),
-        )
-    }
     viewModelOf(::TranslatorVM)
     viewModel<ShareHandlerVM> {
         ShareHandlerVM(

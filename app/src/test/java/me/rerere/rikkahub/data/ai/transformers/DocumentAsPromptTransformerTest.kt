@@ -96,4 +96,42 @@ class DocumentAsPromptTransformerTest {
         assertTrue(docPrompt.contains("""path="/upload/note.txt""""))
         assertTrue(docPrompt.contains("hello workspace"))
     }
+
+    @Test
+    fun `large extracted document is bounded and keeps the workspace path for on-demand reading`() = runTest {
+        val uploadDir = tempFolder.newFolder("upload")
+        val original = buildString {
+            append("START_OF_DOCUMENT\n")
+            append("a".repeat(50_000))
+            append("\nMIDDLE_SENTINEL\n")
+            append("b".repeat(50_000))
+            append("\nEND_OF_DOCUMENT")
+        }
+        val txtFile = uploadDir.resolve("large.txt").apply { writeText(original) }
+        val transformer = DocumentAsPromptTransformer(isSshWorkspace = { false })
+        val message = UIMessage(
+            role = MessageRole.USER,
+            parts = listOf(
+                UIMessagePart.Document(
+                    url = txtFile.toURI().toString(),
+                    fileName = "large.txt",
+                    mime = "text/plain",
+                ),
+            ),
+        )
+
+        val docPrompt = transformer.transformMessages("ws-local", listOf(message))
+            .single()
+            .parts
+            .filterIsInstance<UIMessagePart.Text>()
+            .single()
+            .text
+
+        assertTrue(docPrompt.contains("START_OF_DOCUMENT"))
+        assertTrue(docPrompt.contains("END_OF_DOCUMENT"))
+        assertFalse(docPrompt.contains("MIDDLE_SENTINEL"))
+        assertTrue(docPrompt.contains("Extracted text truncated: ${original.length} chars total"))
+        assertTrue(docPrompt.contains("Full original: /upload/large.txt"))
+        assertTrue(docPrompt.length < MAX_INLINE_DOCUMENT_CHARS + 1_000)
+    }
 }

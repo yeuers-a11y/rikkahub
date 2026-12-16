@@ -108,6 +108,17 @@ object CodeExecuteToolUI : ToolUIRenderer {
             if (it == "javascript" || it == "js" || it == "node") "javascript" else "python"
         }
 
+    private fun codeModeMetadataOf(tool: UIMessagePart.Tool): CodeModeMetadata? =
+        tool.output.asSequence().mapNotNull { it.metadataAs<CodeModeMetadata>() }.firstOrNull()
+
+    private fun reusedSessionOf(tool: UIMessagePart.Tool, content: JsonElement?): Boolean =
+        codeModeMetadataOf(tool)?.reusedSession == true ||
+            content?.jsonObjectOrNull?.get("reusedSession")?.jsonPrimitiveOrNull?.booleanOrNull == true
+
+    private fun variablesOf(tool: UIMessagePart.Tool, content: JsonElement?): JsonObject? =
+        codeModeMetadataOf(tool)?.variables
+            ?: content?.jsonObjectOrNull?.get("variables") as? JsonObject
+
     private fun toolCallsOf(tool: UIMessagePart.Tool, content: JsonElement?): List<CodeModeToolTraceItem> {
         val fromMetadata = tool.output.firstOrNull()?.metadataAs<CodeModeMetadata>()?.toolCalls
         if (!fromMetadata.isNullOrEmpty()) return fromMetadata
@@ -210,7 +221,7 @@ object CodeExecuteToolUI : ToolUIRenderer {
         val stagedActions = remember(content) { parseStagedActionsFromJson(content) }
         val ok = content?.jsonObjectOrNull?.get("ok")?.jsonPrimitiveOrNull?.booleanOrNull
         val timedOut = content?.jsonObjectOrNull?.get("timedOut")?.jsonPrimitiveOrNull?.booleanOrNull == true
-        val reusedSession = content?.jsonObjectOrNull?.get("reusedSession")?.jsonPrimitiveOrNull?.booleanOrNull == true
+        val reusedSession = remember(context.tool, content) { reusedSessionOf(context.tool, content) }
         val sessionReset = content?.jsonObjectOrNull?.get("sessionReset")?.jsonPrimitiveOrNull?.booleanOrNull == true
         val truncated = remember(context.tool) { isTruncatedToolOutput(context.tool) }
         val previewText = remember(content, context.arguments, context.tool) {
@@ -325,7 +336,7 @@ object CodeExecuteToolUI : ToolUIRenderer {
         val content = context.content
         val calls = remember(context.tool, content) { toolCallsOf(context.tool, content) }
         val stagedActions = remember(content) { parseStagedActionsFromJson(content) }
-        val variables = content?.jsonObjectOrNull?.get("variables") as? JsonObject
+        val variables = remember(context.tool, content) { variablesOf(context.tool, content) }
         val stdout = content?.getStringContent("stdout").orEmpty()
         val stderr = content?.getStringContent("stderr").orEmpty()
         val error = content?.getStringContent("error").orEmpty()

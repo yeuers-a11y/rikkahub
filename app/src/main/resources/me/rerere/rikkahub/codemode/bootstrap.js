@@ -575,28 +575,76 @@ function initGlobalContext(builtinTools) {
 }
 
 function summarizeGlobalVars() {
-  const out = {};
+  const maxItems = 20;
+  const maxNameChars = 120;
+  const maxDescriptorChars = 120;
+  const out = Object.create(null);
   let count = 0;
-  for (const k of Object.keys(globalThis)) {
-    if (baseGlobalKeys.has(k) || k.startsWith("_")) continue;
-    const v = globalThis[k];
-    if (Array.isArray(v)) out[k] = "Array[" + v.length + "]";
-    else if (v === null) out[k] = "null";
-    else if (typeof v === "object") out[k] = "Object[" + Object.keys(v).length + "]";
-    else out[k] = typeof v;
-    if (++count >= 20) break;
-  }
-  if (globalThis.state && typeof globalThis.state === "object") {
-    for (const k of Object.keys(globalThis.state)) {
-      if (count >= 20) break;
-      const v = globalThis.state[k];
-      const key = "state." + k;
-      if (Array.isArray(v)) out[key] = "Array[" + v.length + "]";
-      else if (v === null) out[key] = "null";
-      else if (typeof v === "object") out[key] = "Object[" + Object.keys(v).length + "]";
-      else out[key] = typeof v;
-      count++;
+
+  function boundedText(value, limit) {
+    let text;
+    try {
+      text = String(value);
+    } catch (_) {
+      text = "unknown";
     }
+    if (text.length > limit) return text.slice(0, Math.max(0, limit - 3)) + "...";
+    return text;
+  }
+
+  function describeValue(v) {
+    try {
+      if (Array.isArray(v)) return boundedText("Array[" + v.length + "]", maxDescriptorChars);
+      if (v === null) return "null";
+      if (typeof v === "object") {
+        return boundedText("Object[" + Object.keys(v).length + "]", maxDescriptorChars);
+      }
+      return boundedText(typeof v, maxDescriptorChars);
+    } catch (_) {
+      return typeof v === "object" && v !== null ? "Object" : "unknown";
+    }
+  }
+
+  function add(key, value) {
+    if (count >= maxItems) return;
+    const safeKey = boundedText(key, maxNameChars);
+    if (Object.prototype.hasOwnProperty.call(out, safeKey)) return;
+    out[safeKey] = describeValue(value);
+    count++;
+  }
+
+  let globalKeys;
+  try {
+    globalKeys = Object.keys(globalThis);
+  } catch (_) {
+    globalKeys = [];
+  }
+  for (const k of globalKeys) {
+    if (baseGlobalKeys.has(k) || k.startsWith("_")) continue;
+    let value;
+    try {
+      value = globalThis[k];
+    } catch (_) {
+      continue;
+    }
+    add(k, value);
+    if (count >= maxItems) break;
+  }
+  try {
+    if (globalThis.state && typeof globalThis.state === "object") {
+      for (const k of Object.keys(globalThis.state)) {
+        if (count >= maxItems) break;
+        let value;
+        try {
+          value = globalThis.state[k];
+        } catch (_) {
+          continue;
+        }
+        add("state." + k, value);
+      }
+    }
+  } catch (_) {
+    // 自定义 Proxy/getter 不能让本来成功的脚本因摘要失败
   }
   return out;
 }
@@ -670,7 +718,7 @@ rl.on("line", (line) => {
     pending.delete(msg.id);
     if (!msg.ok) {
       p.reject(
-        new ToolError(msg.errorMessage || msg.error || "Tool call failed", {
+        new ToolError(msg.error || "Tool call failed", {
           code: msg.errorCode || "tool_error",
           hint: msg.hint || null,
           data: Object.prototype.hasOwnProperty.call(msg, "data") ? msg.data : null,

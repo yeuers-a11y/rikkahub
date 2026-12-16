@@ -36,27 +36,26 @@ internal fun createContextIndexTool(
 ): Tool = Tool(
     name = CONTEXT_INDEX_TOOL_NAME,
     // 定义不随工作区是否就绪变化，免得打断 Prompt Cache；工作区没就绪时读文件在执行时报错
-    description = "Index a web page or a workspace file into this conversation's search index without loading it " +
-        "into context. Returns its outline and the chunks matching `query`; use $CONTEXT_SEARCH_TOOL_NAME / " +
-        "$CONTEXT_READ_TOOL_NAME for the rest. Use it for long documents, logs or data you only need parts of.",
+    description = "Index URL/workspace file; returns outline + `query`-matching chunks; " +
+        "use $CONTEXT_SEARCH_TOOL_NAME/$CONTEXT_READ_TOOL_NAME for the rest (best for long docs/logs/data).",
     concurrencySafe = { true },
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
                 putJsonObject("url") {
                     put("type", "string")
-                    put("description", "http(s) URL to fetch and index.")
+                    put("description", "http(s) URL.")
                 }
                 putJsonObject("path") {
                     put("type", "string")
                     put(
                         "description",
-                        "Absolute path of a text file inside the workspace Rootfs. Give either url or path."
+                        "Absolute Rootfs path (or use url)."
                     )
                 }
                 putJsonObject("query") {
                     put("type", "string")
-                    put("description", "What you are looking for; the matching chunks are returned right away.")
+                    put("description", "Target terms; matching chunks returned.")
                 }
             },
             required = null,
@@ -75,7 +74,9 @@ internal fun createContextIndexTool(
         require((url == null) != (path == null)) { "Give exactly one of url or path" }
 
         val (label, text) = if (url != null) {
-            require(url.startsWith("http://") || url.startsWith("https://")) { "url must start with http:// or https://" }
+            require(
+                url.startsWith("http://") || url.startsWith("https://")
+            ) { "url must start with http:// or https://" }
             "url $url" to fetchUrl(url)
         } else {
             val reader = readWorkspaceFile ?: error("The workspace is not ready, only url can be indexed")
@@ -104,6 +105,8 @@ internal fun createContextIndexTool(
             mode = mode,
             jsonShape = jsonShapeOf(indexedText),
             workspaceHint = emptyList(),
+            focusTerms = (hint.fromUser + hint.fromArguments).distinct(),
+            maxChars = indexedOutputBudget(originalChars = text.length),
         )
         store.recordContextChars(sourceId, formatted.length)
         listOf(UIMessagePart.Text(formatted))
@@ -112,7 +115,9 @@ internal fun createContextIndexTool(
 
 /** 下载网页正文：HTML 转成保留标题层级的纯文本，其他文本类型原样返回 */
 internal suspend fun fetchUrlText(client: OkHttpClient, url: String): String = withContext(Dispatchers.IO) {
-    val request = Request.Builder().url(url).header("Accept", "text/html,text/plain,application/json;q=0.9,*/*;q=0.5").build()
+    val request = Request.Builder().url(
+        url
+    ).header("Accept", "text/html,text/plain,application/json;q=0.9,*/*;q=0.5").build()
     client.newCall(request).execute().use { response ->
         check(response.isSuccessful) { "HTTP ${response.code} from $url" }
         val body = response.body
@@ -135,7 +140,8 @@ private val DROPPED_BLOCKS = Regex(
     setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
 )
 private val COMMENTS = Regex("<!--.*?-->", RegexOption.DOT_MATCHES_ALL)
-private val HEADINGS = Regex("<h([1-6])\\b[^>]*>(.*?)</h\\1\\s*>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+private val HEADINGS =
+    Regex("<h([1-6])\\b[^>]*>(.*?)</h\\1\\s*>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
 private val LIST_ITEMS = Regex("<li\\b[^>]*>", RegexOption.IGNORE_CASE)
 private val BLOCK_BREAKS = Regex(
     "</?(p|div|br|tr|table|section|article|header|footer|nav|ul|ol|pre|blockquote|hr|main|aside)\\b[^>]*>",

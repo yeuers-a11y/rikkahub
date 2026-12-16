@@ -11,6 +11,7 @@ import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.common.http.jsonObjectOrNull
+import me.rerere.rikkahub.data.files.readBytesAtMost
 import me.rerere.rikkahub.utils.JsonInstant
 import java.io.File
 import java.util.zip.ZipFile
@@ -20,7 +21,10 @@ object CherryStudioProviderImporter {
         val dataJson = ZipFile(file).use { zip ->
             val entry = zip.getEntry("data.json")
                 ?: throw IllegalArgumentException("Invalid Cherry Studio backup: data.json not found")
-            zip.getInputStream(entry).bufferedReader().use { it.readText() }
+            zip.getInputStream(entry).use {
+                it.readBytesAtMost(MAX_DATA_JSON_BYTES, "Cherry Studio backup data.json")
+                    .toString(Charsets.UTF_8)
+            }
         }
 
         val root = JsonInstant.parseToJsonElement(dataJson).jsonObject
@@ -96,6 +100,8 @@ object CherryStudioProviderImporter {
             }
         }
     }
+
+    private const val MAX_DATA_JSON_BYTES = 16L * 1024 * 1024
 
     private fun parseModels(models: JsonArray?): List<Model> {
         if (models == null) return emptyList()

@@ -54,13 +54,16 @@ internal fun rememberChatAttachmentPickerActions(
     val filesManager: FilesManager = koinInject()
     val cameraPermission = rememberPermissionState(PermissionCamera)
     PermissionManager(permissionState = cameraPermission)
+    val scope = rememberCoroutineScope()
 
     var cameraOutputUri by remember { mutableStateOf<Uri?>(null) }
     var cameraOutputFile by remember { mutableStateOf<File?>(null) }
     val launchCameraCrop = useCropLauncher(
         onCroppedImageReady = { croppedUri ->
-            inputState.addImages(filesManager.createChatFilesByContents(listOf(croppedUri)))
-            onAttachmentAdded()
+            scope.launch {
+                inputState.addImages(filesManager.createChatFilesByContents(listOf(croppedUri)))
+                onAttachmentAdded()
+            }
         },
         onCleanup = {
             cameraOutputFile?.delete()
@@ -71,11 +74,15 @@ internal fun rememberChatAttachmentPickerActions(
     val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { captureSuccessful ->
         if (captureSuccessful && cameraOutputUri != null) {
             if (setting.displaySetting.skipCropImage) {
-                inputState.addImages(filesManager.createChatFilesByContents(listOf(cameraOutputUri!!)))
-                cameraOutputFile?.delete()
-                cameraOutputFile = null
-                cameraOutputUri = null
-                onAttachmentAdded()
+                val source = cameraOutputUri!!
+                val sourceFile = cameraOutputFile
+                scope.launch {
+                    inputState.addImages(filesManager.createChatFilesByContents(listOf(source)))
+                    sourceFile?.delete()
+                    cameraOutputFile = null
+                    cameraOutputUri = null
+                    onAttachmentAdded()
+                }
             } else {
                 launchCameraCrop(cameraOutputUri!!)
             }
@@ -101,8 +108,10 @@ internal fun rememberChatAttachmentPickerActions(
 
     val launchImageCrop = useCropLauncher(
         onCroppedImageReady = { croppedUri ->
-            inputState.addImages(filesManager.createChatFilesByContents(listOf(croppedUri)))
-            onAttachmentAdded()
+            scope.launch {
+                inputState.addImages(filesManager.createChatFilesByContents(listOf(croppedUri)))
+                onAttachmentAdded()
+            }
         },
     )
     val imagePickerLauncher =
@@ -112,8 +121,10 @@ internal fun rememberChatAttachmentPickerActions(
                 if (!setting.displaySetting.skipCropImage && selectedUris.size == 1) {
                     launchImageCrop(selectedUris.first())
                 } else {
-                    inputState.addImages(filesManager.createChatFilesByContents(selectedUris))
-                    onAttachmentAdded()
+                    scope.launch {
+                        inputState.addImages(filesManager.createChatFilesByContents(selectedUris))
+                        onAttachmentAdded()
+                    }
                 }
             } else {
                 Log.d("ImagePickButton", "No images selected")
@@ -123,51 +134,63 @@ internal fun rememberChatAttachmentPickerActions(
     val videoPickerLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { selectedUris ->
             if (selectedUris.isNotEmpty()) {
-                inputState.addVideos(filesManager.createChatFilesByContents(selectedUris))
-                onAttachmentAdded()
+                scope.launch {
+                    inputState.addVideos(filesManager.createChatFilesByContents(selectedUris))
+                    onAttachmentAdded()
+                }
             }
         }
 
     val audioPickerLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { selectedUris ->
             if (selectedUris.isNotEmpty()) {
-                inputState.addAudios(filesManager.createChatFilesByContents(selectedUris))
-                onAttachmentAdded()
+                scope.launch {
+                    inputState.addAudios(filesManager.createChatFilesByContents(selectedUris))
+                    onAttachmentAdded()
+                }
             }
         }
 
     val filePickerLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
             if (uris.isNotEmpty()) {
-                val documents = uris.mapNotNull { uri ->
-                    val fileName = filesManager.getFileNameFromUri(uri) ?: "file"
-                    val mime = filesManager.getFileMimeType(uri) ?: "text/plain"
-                    if (isAllowedFileType(fileName, mime)) {
-                        val localUri = filesManager.createChatFilesByContents(listOf(uri)).firstOrNull()
-                            ?: run {
-                                toaster.show(
-                                    resources.getString(R.string.chat_input_file_read_failed, fileName),
-                                    type = ToastType.Error
-                                )
-                                return@mapNotNull null
-                            }
-                        UIMessagePart.Document(url = localUri.toString(), fileName = fileName, mime = mime)
-                    } else {
-                        toaster.show(
-                            resources.getString(R.string.chat_input_unsupported_file_type, fileName),
-                            type = ToastType.Error
-                        )
-                        null
+                scope.launch {
+                    val metadata = withContext(Dispatchers.IO) {
+                        uris.map { uri ->
+                            Triple(
+                                uri,
+                                filesManager.getFileNameFromUri(uri) ?: "file",
+                                filesManager.getFileMimeType(uri) ?: "text/plain",
+                            )
+                        }
                     }
-                }
-                if (documents.isNotEmpty()) {
-                    inputState.addFiles(documents)
-                    onAttachmentAdded()
+                    val documents = metadata.mapNotNull { (uri, fileName, mime) ->
+                        if (isAllowedFileType(fileName, mime)) {
+                            val localUri = filesManager.createChatFilesByContents(listOf(uri)).firstOrNull()
+                                ?: run {
+                                    toaster.show(
+                                        resources.getString(R.string.chat_input_file_read_failed, fileName),
+                                        type = ToastType.Error
+                                    )
+                                    return@mapNotNull null
+                                }
+                            UIMessagePart.Document(url = localUri.toString(), fileName = fileName, mime = mime)
+                        } else {
+                            toaster.show(
+                                resources.getString(R.string.chat_input_unsupported_file_type, fileName),
+                                type = ToastType.Error
+                            )
+                            null
+                        }
+                    }
+                    if (documents.isNotEmpty()) {
+                        inputState.addFiles(documents)
+                        onAttachmentAdded()
+                    }
                 }
             }
         }
 
-    val scope = rememberCoroutineScope()
     var showSketch by remember { mutableStateOf(false) }
     if (showSketch) {
         SketchDialog(

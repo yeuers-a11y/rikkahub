@@ -61,10 +61,10 @@ class ProotShellRunner(
         val pidFile = File(dir, "$id.pid")
         val process = processBuilder(context, buildCommand(context, TRACKED_SCRIPT, "$BACKGROUND_DIR/$id.pid"))
             .redirectErrorStream(true)
-            .redirectOutput(logFile)
             .redirectInput(File("/dev/null"))
             .start()
-        return ProotBackgroundCommand(process, logFile, "$BACKGROUND_DIR/$id.log", pidFile)
+        val logPump = BoundedLogPump(process.inputStream, logFile)
+        return ProotBackgroundCommand(process, logFile, "$BACKGROUND_DIR/$id.log", pidFile, logPump)
     }
 
     private fun unavailableReason(context: WorkspaceShellContext): String? = when {

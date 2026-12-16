@@ -27,22 +27,20 @@ import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.files.FilesManager
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.repository.ConversationRepository
-import me.rerere.rikkahub.data.repository.MemoryRepository
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
-import me.rerere.rikkahub.data.repository.memoryId
 import me.rerere.rikkahub.data.skills.SkillManager
 import me.rerere.rikkahub.service.BackgroundShellManager
+import me.rerere.rikkahub.utils.JsonInstant
+import me.rerere.rikkahub.utils.toLocalString
 import me.rerere.workspace.WorkspaceLayout
 import me.rerere.workspace.WorkspaceShellStatus
 import okhttp3.OkHttpClient
 import java.io.File
+import java.time.LocalDate
 import kotlin.uuid.Uuid
 
 private const val TAG = "ChatToolFactory"
 
-// search_web 结果列表 UI 与引用跳转依赖完整 JSON；
-// code_execute 在 JSON 信封内部按字段压缩（见 compactOversizedFields），不走外层文本截断，避免摧毁信封与 stagedActions
-private val TOOLS_WITHOUT_OUTPUT_TRUNCATION = setOf("search_web", CODE_EXECUTE_TOOL_NAME)
 private const val CODE_MODE_COMPACT_FIELD_FALLBACK_CHARS = 12 * 1024
 
 internal fun shouldUseExternalWebSearch(assistant: Assistant, model: Model): Boolean {
@@ -55,7 +53,6 @@ class InvalidMcpServerNamesException(val names: List<String>) :
 /** Creates the complete tool set for one generation run, including approval resumption. */
 class ChatToolFactory(
     private val context: Context,
-    private val memoryRepository: MemoryRepository,
     private val conversationRepository: ConversationRepository,
     private val localTools: LocalTools,
     private val mcpManager: McpManager,
@@ -76,6 +73,8 @@ class ChatToolFactory(
         workspaceCwd: String? = null,
         promptFreezer: PromptFreezer = PromptFreezer.None,
         latestUserText: String = "",
+        toolOutputBudget: StepToolOutputBudget = StepToolOutputBudget(),
+        deliveredServerInstructions: MutableSet<String> = mutableSetOf(),
     ): List<Tool> {
         val readyWorkspace = resolveReadyWorkspace(assistant.workspaceId?.toString())
         val workspaceTools = if (readyWorkspace != null) {
@@ -94,18 +93,53 @@ class ChatToolFactory(
         // 资源工具的定义只用到服务器名，重连写回的其他字段不影响提示词，不需要冻结；
         // 新服务器同步完成、用户停用或改名后要马上反映出来
         val resourceServers = mcpManager.getResourceServers(assistant)
+        val liveMcpTools = mcpManager.getAllAvailableTools(assistant)
+        val enabledMcpToolKey = liveMcpTools
+            .map { (serverId, _, tool) -> "$serverId:${tool.name}" }
+            .sorted()
+            .joinToString(",")
+        // 只要启用的工具集合没变，缓存还热时沿用同一份 MCP 工具定义快照，防止后台重连时服务端微调顺序或描述打破缓存；
+        // 审批开关、服务器名和本地标注由用户或助手主动修改，始终取最新值
+        val mcpTools = promptFreezer.freeze("mcp_tools:$mcpServerKey:$enabledMcpToolKey") {
+            liveMcpTools
+        }.withLiveMcpState(liveMcpTools)
+        val invalidNames = mcpTools
+            .map { it.second }
+            .distinct()
+            .filter { name -> name.isEmpty() || !name.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' } }
+        if (invalidNames.isNotEmpty()) {
+            throw InvalidMcpServerNamesException(invalidNames)
+        }
+
+        val uniqueMcpTools = disambiguateMcpServerNames(mcpTools)
+        val harness = settings.toolHarnessConfig
+        // 工具数在阈值附近（例如调整工具白名单）时不让整个会话在直出和按需加载之间来回切换；
+        // 开关、阈值或助手启用的 MCP 服务器变了（工具定义本来就要变）才立即重新判断
+        val onDemandKey = "on_demand_mcp:${harness.onDemandTools}:${harness.onDemandThreshold}:$mcpServerKey"
+        val deferMcp = promptFreezer.freeze(onDemandKey) {
+            shouldUseOnDemandMcp(harness.onDemandTools, harness.onDemandThreshold, uniqueMcpTools.size)
+        }
+        val skillSearchAvailable = hasSearchableDeferredMcpTools(
+            mcpTools = uniqueMcpTools,
+            deferMcp = deferMcp,
+            pinnedTools = harness.pinnedTools,
+        )
         // use_mcp_skill 拉取详情会写回 settingsStore，缓存还热时沿用原来的描述，避免改写 <available_mcp_skills>；
-        // 服务器启停、改名或技能增减时重新计算
+        // 服务器启停、改名、技能增减或能否用 search_tools 检索时重新计算
         val skillServers = mcpManager.getSkillServers(assistant)
-        val skillSources = promptFreezer.freeze("mcp_skills:${mcpSkillSetKey(skillServers)}") {
+        val skillCatalogMode = if (skillSearchAvailable) "searchable" else "full"
+        val skillSources = promptFreezer.freeze("mcp_skills:$skillCatalogMode:${mcpSkillSetKey(skillServers)}") {
             mcpSkillSources(skillServers)
         }
+        val externalWebSearch = shouldUseExternalWebSearch(assistant, model)
+        val searchDate = if (externalWebSearch) {
+            promptFreezer.freeze("search_web_current_date") { LocalDate.now().toLocalString(true) }
+        } else {
+            null
+        }
         val baseTools = buildList {
-            if (assistant.enableMemory) {
-                addAll(buildMemoryTools(memoryRepository, assistant.memoryId))
-            }
-            if (shouldUseExternalWebSearch(assistant, model)) {
-                addAll(createSearchTools(settings))
+            if (searchDate != null) {
+                addAll(createSearchTools(settings) { searchDate })
             }
             addAll(localTools.getTools(assistant.localTools))
             if (assistant.enableRecentChatsReference) {
@@ -148,6 +182,7 @@ class ChatToolFactory(
                 createMcpSkillTools(
                     sources = skillSources,
                     readSkillFile = mcpManager::readSkillFile,
+                    catalogSearchAvailable = skillSearchAvailable,
                 )
             )
             if (settings.toolHarnessConfig.contextIndex) {
@@ -185,26 +220,6 @@ class ChatToolFactory(
             }
         }
 
-        val liveMcpTools = mcpManager.getAllAvailableTools(assistant)
-        val enabledMcpToolKey = liveMcpTools
-            .map { (serverId, _, tool) -> "$serverId:${tool.name}" }
-            .sorted()
-            .joinToString(",")
-        // 只要启用的工具集合没变，缓存还热时沿用同一份 MCP 工具定义快照，防止后台重连时服务端微调顺序或描述打破缓存；
-        // 审批开关、服务器名和本地标注由用户或助手主动修改，始终取最新值
-        val mcpTools = promptFreezer.freeze("mcp_tools:$mcpServerKey:$enabledMcpToolKey") {
-            liveMcpTools
-        }.withLiveMcpState(liveMcpTools)
-        val invalidNames = mcpTools
-            .map { it.second }
-            .distinct()
-            .filter { name -> name.isEmpty() || !name.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' } }
-        if (invalidNames.isNotEmpty()) {
-            throw InvalidMcpServerNamesException(invalidNames)
-        }
-
-        val uniqueMcpTools = disambiguateMcpServerNames(mcpTools)
-        val harness = settings.toolHarnessConfig
         val shouldBuildCodeMode = harness.codeMode &&
             readyWorkspace != null &&
             workspaceTools.isNotEmpty()
@@ -215,12 +230,6 @@ class ChatToolFactory(
             }
         } else {
             null
-        }
-        // 工具数在阈值附近（例如调整工具白名单）时不让整个会话在直出和按需加载之间来回切换；
-        // 开关、阈值或助手启用的 MCP 服务器变了（工具定义本来就要变）才立即重新判断
-        val onDemandKey = "on_demand_mcp:${harness.onDemandTools}:${harness.onDemandThreshold}:$mcpServerKey"
-        val deferMcp = promptFreezer.freeze(onDemandKey) {
-            shouldUseOnDemandMcp(harness.onDemandTools, harness.onDemandThreshold, uniqueMcpTools.size)
         }
         // L0 目录里展示的本地标注依赖：annotate_tool 写入后缓存还热时不改目录，避免改写系统提示词
         val promptLocalDependencies = promptFreezer.freeze("catalog_local_dependencies") {
@@ -262,7 +271,9 @@ class ChatToolFactory(
                 resourceServers = uniqueServerNames(resourceServers).toList(),
                 listResources = mcpManager::cachedResourceListing,
                 skillSources = skillSources,
+                extraSynonyms = harness.synonymMap,
             ),
+            deliveredServerInstructions = deliveredServerInstructions,
             callMcpTool = { serverId, toolName, args -> mcpManager.callTool(serverId, toolName, args) },
             onUpdateToolMetadata = { serverId, toolName, metadata ->
                 mcpManager.updateToolMetadata(serverId, toolName, metadata)
@@ -297,7 +308,7 @@ class ChatToolFactory(
                 null
             },
         )
-        return tools.map { withOutputTruncation(it, outputTruncationMode, outputIndexing) }
+        return tools.map { withOutputTruncation(it, outputTruncationMode, outputIndexing, toolOutputBudget) }
     }
 
     private sealed interface OutputTruncationMode {
@@ -318,19 +329,104 @@ class ChatToolFactory(
         val synonyms: Map<String, List<String>>,
     )
 
-    private fun withOutputTruncation(tool: Tool, mode: OutputTruncationMode, indexing: OutputIndexing?): Tool {
-        if (tool.name in TOOLS_WITHOUT_OUTPUT_TRUNCATION) return tool
+    private fun withOutputTruncation(
+        tool: Tool,
+        mode: OutputTruncationMode,
+        indexing: OutputIndexing?,
+        stepBudget: StepToolOutputBudget,
+    ): Tool {
         val execute = tool.execute
         return tool.copy(execute = { input ->
-            val output = try {
+            val rawOutput = try {
                 execute(input)
             } catch (e: ToolExecutionException) {
                 // MCP/工具主动上报的错误同样纳入 32KB 落盘/结构化截断，防止超大错误体绕过保护撑爆上下文与数据库
-                e.toErrorMessageParts()
+                e.toErrorMessageParts(maxChars = MAX_TOOL_OUTPUT_CHARS)
             }
-            val indexed = indexing?.let { indexOutputIfLarge(tool.name, input, output, mode, it) }
-            indexed ?: truncateOutput(output, mode)
+            applyStepToolOutputBudget(stepBudget, rawOutput) { allowance ->
+                val perToolLimit = minOf(allowance, MAX_TOOL_OUTPUT_CHARS)
+                when {
+                    // 结构化信封工具走预算感知收尾，避免通用 JSON 采样截断破坏控制字段
+                    tool.name == CODE_EXECUTE_TOOL_NAME -> fitCodeModeOutputToChars(rawOutput, perToolLimit)
+                    tool.name == SEARCH_TOOLS_NAME -> fitSearchToolsOutputToChars(rawOutput, perToolLimit)
+                    tool.name == CALL_TOOL_NAME -> {
+                        val batchLimit = if (indexing != null) {
+                            minOf(perToolLimit, indexing.threshold)
+                        } else {
+                            perToolLimit
+                        }
+                        fitCallToolBatchOutputToChars(rawOutput, batchLimit) ?: run {
+                            val indexed = indexing?.let {
+                                indexOutputIfLarge(tool.name, input, rawOutput, mode, it, maxChars = perToolLimit)
+                            }
+                            indexed ?: truncateOutput(rawOutput, mode, maxChars = perToolLimit)
+                        }
+                    }
+                    tool.name == "search_web" ->
+                        compactSearchWebOutput(input, rawOutput, mode, indexing, maxChars = perToolLimit)
+                    else -> {
+                        val indexed = indexing?.let {
+                            indexOutputIfLarge(tool.name, input, rawOutput, mode, it, maxChars = perToolLimit)
+                        }
+                        indexed ?: truncateOutput(rawOutput, mode, maxChars = perToolLimit)
+                    }
+                }
+            }
         })
+    }
+
+    /**
+     * search_web 的结果列表 UI 与引用跳转依赖合法 JSON，所以不走普通文本截断：
+     * 超过阈值时把完整输出写进会话索引，正文裁剪到上下文预算内，同时保留所有条目的 id/url 等引用锚点。
+     */
+    private suspend fun compactSearchWebOutput(
+        input: JsonElement,
+        output: List<UIMessagePart>,
+        mode: OutputTruncationMode,
+        indexing: OutputIndexing?,
+        maxChars: Int = MAX_TOOL_OUTPUT_CHARS,
+    ): List<UIMessagePart> {
+        if (maxChars <= 0) return output.filterNot { it is UIMessagePart.Text }
+        val textParts = output.filterIsInstance<UIMessagePart.Text>()
+        val fullText = textParts.joinToString("\n") { it.text }
+        val triggerChars = minOf(searchWebCompactTriggerChars(indexing?.threshold), maxChars)
+        if (fullText.length <= triggerChars) return output
+
+        val payload = runCatching { JsonInstant.parseToJsonElement(fullText.trim()) as? JsonObject }.getOrNull()
+            ?: return truncateOutput(output, mode, maxChars = maxChars)
+
+        val sourceId = indexing?.let { current ->
+            runCatching {
+                val indexedText = fullText.take(CONTEXT_INDEX_MAX_CHARS)
+                val chunks = chunkToolOutput(indexedText)
+                if (chunks.isEmpty()) return@runCatching null
+                toolOutputStore.index(
+                    conversationId = current.conversationId,
+                    toolName = "search_web",
+                    label = sourceLabel("search_web", input),
+                    totalChars = fullText.length,
+                    chunks = chunks,
+                )
+            }.onFailure {
+                if (it is CancellationException) throw it
+                Log.w(TAG, "index search_web output failed, falling back to bounded JSON", it)
+            }.getOrNull()
+        }
+
+        val targetChars = minOf(SEARCH_WEB_COMPACT_TARGET_CHARS, maxChars)
+        val compacted = compactSearchWebPayload(
+            payload = payload,
+            originalChars = fullText.length,
+            maxChars = targetChars,
+            sourceId = sourceId,
+        )
+        if (sourceId != null) {
+            runCatching { toolOutputStore.recordContextChars(sourceId, compacted.length) }
+                .onFailure { if (it is CancellationException) throw it }
+        }
+        val metadata = textParts.firstNotNullOfOrNull { it.metadata }
+        return listOf(UIMessagePart.Text(text = compacted, metadata = metadata)) +
+            output.filter { it !is UIMessagePart.Text }
     }
 
     /**
@@ -391,7 +487,7 @@ class ChatToolFactory(
         val saved = saveFullOutput(rawText, mode)
         if (saved != null) {
             return buildString {
-                appendLine("[$labelToolName truncated: ${rawText.length} characters total]")
+                appendLine("[$labelToolName truncated: ${rawText.length} chars]")
                 saved.hintLines.forEach { appendLine(it) }
                 appendLine()
                 append(rawText.take(TOOL_OUTPUT_PREVIEW_CHARS))
@@ -433,6 +529,11 @@ class ChatToolFactory(
             mode = relevantMode,
             jsonShape = jsonShapeOf(indexedText),
             workspaceHint = workspaceHint,
+            focusTerms = (hint.fromUser + hint.fromArguments).distinct(),
+            maxChars = indexedOutputBudget(
+                originalChars = totalChars,
+                triggerChars = CODE_MODE_ENVELOPE_BUDGET_CHARS / 2,
+            ),
         )
         runCatching { toolOutputStore.recordContextChars(sourceId, formatted.length) }
             .onFailure { if (it is CancellationException) throw it }
@@ -452,8 +553,10 @@ class ChatToolFactory(
         output: List<UIMessagePart>,
         mode: OutputTruncationMode,
         indexing: OutputIndexing,
+        maxChars: Int = MAX_TOOL_OUTPUT_CHARS,
     ): List<UIMessagePart>? {
         if (toolName in CONTEXT_TOOL_NAMES) return null
+        val outputLimit = maxChars.coerceIn(1, MAX_TOOL_OUTPUT_CHARS)
         val textParts = output.filterIsInstance<UIMessagePart.Text>()
         val totalChars = textParts.sumOf { it.text.length }
         if (totalChars <= indexing.threshold) return null
@@ -489,11 +592,21 @@ class ChatToolFactory(
                 mode = relevantMode,
                 jsonShape = jsonShapeOf(indexedText),
                 workspaceHint = workspaceHint,
+                focusTerms = (hint.fromUser + hint.fromArguments).distinct(),
+                maxChars = minOf(
+                    outputLimit,
+                    indexedOutputBudget(
+                        originalChars = totalChars,
+                        triggerChars = indexing.threshold,
+                    ),
+                ),
             )
             // 统计用，失败不影响这次返回
             runCatching { toolOutputStore.recordContextChars(sourceId, formatted.length) }
                 .onFailure { if (it is CancellationException) throw it }
-            listOf(UIMessagePart.Text(formatted)) + output.filter { it !is UIMessagePart.Text }
+            val metadata = textParts.firstNotNullOfOrNull { it.metadata }
+            listOf(UIMessagePart.Text(text = formatted, metadata = metadata)) +
+                output.filter { it !is UIMessagePart.Text }
         }.onFailure {
             if (it is CancellationException) throw it
             Log.w(TAG, "indexOutput failed for $toolName, falling back to truncation", it)
@@ -512,13 +625,12 @@ class ChatToolFactory(
             File(outputDir, fileName).writeText(fullText)
             SavedOutput(
                 buildList {
-                    add("Full output saved to: /tool_outputs/$fileName")
+                    val path = "/tool_outputs/$fileName"
+                    add("Saved: $path")
                     add(
-                        "Use shell to read: `cat /tool_outputs/$fileName` or `grep \"pattern\" /tool_outputs/$fileName`"
+                        "Read: shell `cat`/`grep`" +
+                            if (mode.codeModeEnabled) " or `$CODE_EXECUTE_TOOL_NAME` `open('$path').read()`." else "."
                     )
-                    if (mode.codeModeEnabled) {
-                        add("Or in `$CODE_EXECUTE_TOOL_NAME`: `open('/tool_outputs/$fileName').read()`")
-                    }
                 }
             )
         }
@@ -544,13 +656,14 @@ class ChatToolFactory(
                 remoteToolOutputCleaner.onSaved(mode.workspaceId, remoteDir)
                 SavedOutput(
                     buildList {
-                        add("Full output saved to remote workspace: $remotePath")
+                        add("Saved: $remotePath")
                         if (mode.codeModeEnabled) {
                             add(
-                                "In `$CODE_EXECUTE_TOOL_NAME`, read & filter it directly: `open('$remotePath').read()` (or `json.load(open('$remotePath'))`)"
+                                "Read: `$CODE_EXECUTE_TOOL_NAME` `open('$remotePath').read()` (`json.load` for JSON) or shell `head`/`grep`."
                             )
+                        } else {
+                            add("Read: shell `head`/`grep`.")
                         }
-                        add("Or use shell: `head -n 80 '$remotePath'` / `grep \"pattern\" '$remotePath'`")
                     }
                 )
             } else {
@@ -564,25 +677,33 @@ class ChatToolFactory(
     private suspend fun truncateOutput(
         output: List<UIMessagePart>,
         mode: OutputTruncationMode,
+        maxChars: Int = MAX_TOOL_OUTPUT_CHARS,
     ): List<UIMessagePart> {
         val textParts = output.filterIsInstance<UIMessagePart.Text>()
         val totalChars = textParts.sumOf { it.text.length }
-        if (totalChars <= MAX_TOOL_OUTPUT_CHARS) return output
+        if (totalChars <= maxChars) return output
+        if (maxChars <= 0) return output.filterNot { it is UIMessagePart.Text }
 
         val fullText = textParts.joinToString("\n") { it.text }
         val nonTextParts = output.filter { it !is UIMessagePart.Text }
+        val metadata = textParts.firstNotNullOfOrNull { it.metadata }
         // 没有工作区或远程写入失败时退回结构化截断
-        val saved = saveFullOutput(fullText, mode) ?: return truncateToolOutputForNoWorkspace(output)
-        return listOf(
-            UIMessagePart.Text(
-                buildString {
-                    appendLine("[Tool output truncated: $totalChars characters total]")
-                    saved.hintLines.forEach { appendLine(it) }
-                    appendLine()
-                    append(fullText.take(TOOL_OUTPUT_PREVIEW_CHARS))
-                }
-            )
-        ) + nonTextParts
+        val saved = saveFullOutput(fullText, mode) ?: return boundToolOutputToChars(output, maxChars)
+        val prefix = buildString {
+            appendLine("[Tool output truncated: $totalChars chars]")
+            saved.hintLines.forEach { appendLine(it) }
+        }.trimEnd()
+        if (prefix.length >= maxChars) {
+            return listOf(UIMessagePart.Text(text = prefix.take(maxChars), metadata = metadata)) + nonTextParts
+        }
+        val previewChars = minOf(TOOL_OUTPUT_PREVIEW_CHARS, maxChars - prefix.length - 2).coerceAtLeast(0)
+        val text = buildString {
+            append(prefix)
+            appendLine()
+            appendLine()
+            if (previewChars > 0) append(fullText.take(previewChars))
+        }.take(maxChars)
+        return listOf(UIMessagePart.Text(text = text, metadata = metadata)) + nonTextParts
     }
 
     private data class ReadyWorkspace(
@@ -625,6 +746,19 @@ internal fun shouldUseOnDemandMcp(
     threshold: Int,
     mcpToolCount: Int,
 ): Boolean = enabled && mcpToolCount > 0 && mcpToolCount >= threshold.coerceAtLeast(0)
+
+internal fun hasSearchableDeferredMcpTools(
+    mcpTools: List<Triple<Uuid, String, McpTool>>,
+    deferMcp: Boolean,
+    pinnedTools: List<String>,
+): Boolean = deferMcp && mcpTools.any { (_, serverName, tool) ->
+    !matchesPinnedToolPattern(
+        fullToolName = "mcp__${serverName}__${tool.name}",
+        shortName = tool.name,
+        server = serverName,
+        patterns = pinnedTools,
+    )
+}
 
 /**
  * 若启用了多个同名的 MCP 服务器，按出现顺序为后续服务器附加数字后缀（如 `github2`），
@@ -671,6 +805,7 @@ internal fun assembleChatTools(
     deferMcpOverride: Boolean? = null,
     promptLocalDependencies: Map<String, List<String>>? = null,
     catalogExtras: McpCatalogExtras? = null,
+    deliveredServerInstructions: MutableSet<String> = mutableSetOf(),
 ): List<Tool> {
     val shouldDeferMcp = deferMcpOverride ?: shouldUseOnDemandMcp(
         enabled = harness.onDemandTools,
@@ -714,20 +849,29 @@ internal fun assembleChatTools(
         if (isPinned) rawEntry.copy(deferred = false) else rawEntry
     }
 
-    val fullCatalog = mcpCatalogEntries + baseTools
-        .filter(::isCallableInCodeMode)
-        .map { tool ->
-            CatalogToolEntry(
-                tool = tool,
-                server = null,
-                shortName = tool.name,
-                deferred = false,
-            )
-        }
-    val sharedCatalogState = createSharedToolCatalogState(
-        catalog = fullCatalog,
-        synonymMap = harness.synonymMap,
-    )
+    val needsCatalog = shouldDeferMcp || shouldEnableCodeMode
+    val fullCatalog = if (needsCatalog) {
+        mcpCatalogEntries + baseTools
+            .filter(::isCallableInCodeMode)
+            .map { tool ->
+                CatalogToolEntry(
+                    tool = tool,
+                    server = null,
+                    shortName = tool.name,
+                    deferred = false,
+                )
+            }
+    } else {
+        emptyList()
+    }
+    val sharedCatalogState = if (needsCatalog) {
+        createSharedToolCatalogState(
+            catalog = fullCatalog,
+            synonymMap = harness.synonymMap,
+        )
+    } else {
+        null
+    }
 
     return buildList {
         addAll(baseTools)
@@ -746,9 +890,10 @@ internal fun assembleChatTools(
                     catalog = fullCatalog,
                     codeModeEnabled = shouldEnableCodeMode,
                     synonymMap = harness.synonymMap,
-                    sharedState = sharedCatalogState,
+                    sharedState = checkNotNull(sharedCatalogState),
                     catalogExtras = catalogExtras,
                     onUpdateToolMetadata = onUpdateToolMetadata,
+                    deliveredServerInstructions = deliveredServerInstructions,
                 )
             )
         } else {
@@ -760,7 +905,7 @@ internal fun assembleChatTools(
             val callableTools = (mcpCatalogEntries.map { it.tool } + baseTools)
                 .filter(::isCallableInCodeMode)
                 .associateBy { it.name }
-            add(codeModeBuilder(callableTools, sharedCatalogState))
+            add(codeModeBuilder(callableTools, checkNotNull(sharedCatalogState)))
         }
     }
 }

@@ -23,9 +23,12 @@ import me.rerere.rikkahub.utils.exportImage
 import me.rerere.rikkahub.utils.exportImageFile
 import me.rerere.rikkahub.utils.getActivity
 import java.io.File
+import java.io.IOException
 import java.io.OutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
@@ -47,9 +50,11 @@ class FilesManager(
         val resolvedName = displayName ?: getFileNameFromUri(uri) ?: "file"
         val resolvedMime = mimeType ?: getFileMimeType(uri) ?: "application/octet-stream"
         val target = createTargetFile(folder, resolvedName, resolvedMime)
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            target.outputStream().use { output ->
-                input.copyTo(output)
+        val input = context.contentResolver.openInputStream(uri)
+            ?: throw java.io.IOException("Cannot open input stream for $uri")
+        input.use { source ->
+            writeFileAtomically(target) { output ->
+                source.copyTo(output)
             }
         }
         createManagedFileEntity(
@@ -67,7 +72,7 @@ class FilesManager(
         mimeType: String = "application/octet-stream",
     ): ManagedFileEntity = withContext(Dispatchers.IO) {
         val target = createTargetFile(folder, displayName, mimeType)
-        target.writeBytes(bytes)
+        writeFileAtomically(target) { it.write(bytes) }
         createManagedFileEntity(
             folder = folder,
             file = target,
@@ -86,13 +91,8 @@ class FilesManager(
         writer: suspend (OutputStream) -> Unit,
     ): ManagedFileEntity = withContext(Dispatchers.IO) {
         val target = createTargetFile(folder, displayName, mimeType)
-        try {
-            target.outputStream().use { output ->
-                writer(output)
-            }
-        } catch (e: Throwable) {
-            runCatching { target.delete() }
-            throw e
+        writeFileAtomicallySuspending(target) { output ->
+            writer(output)
         }
         val resolvedMime = mimeType?.takeIf { it.isNotBlank() } ?: guessMimeType(target, displayName)
         createManagedFileEntity(
@@ -110,7 +110,7 @@ class FilesManager(
         mimeType: String = "text/plain",
     ): ManagedFileEntity = withContext(Dispatchers.IO) {
         val target = createTargetFile(folder, displayName, mimeType)
-        target.writeText(text)
+        writeFileAtomically(target) { it.write(text.toByteArray(Charsets.UTF_8)) }
         createManagedFileEntity(
             folder = folder,
             file = target,
@@ -132,7 +132,7 @@ class FilesManager(
     fun getFile(entity: ManagedFileEntity): File =
         File(context.filesDir, entity.relativePath)
 
-    fun createChatFilesByContents(uris: List<Uri>): List<Uri> {
+    suspend fun createChatFilesByContents(uris: List<Uri>): List<Uri> = withContext(Dispatchers.IO) {
         val newUris = mutableListOf<Uri>()
         val dir = context.filesDir.resolve(FileFolders.UPLOAD)
         if (!dir.exists()) {
@@ -144,13 +144,10 @@ class FilesManager(
                 val sourceMime = getFileMimeType(uri)
                 val fileName = buildUuidFileName(displayName = sourceName, mimeType = sourceMime)
                 val file = dir.resolve(fileName)
-                if (!file.exists()) {
-                    file.createNewFile()
-                }
                 val inputStream = context.contentResolver.openInputStream(uri)
                     ?: error("Failed to open input stream for $uri")
                 inputStream.use { input ->
-                    file.outputStream().use { output ->
+                    writeFileAtomically(file) { output ->
                         input.copyTo(output)
                     }
                 }
@@ -171,14 +168,14 @@ class FilesManager(
                 )
             }
         }
-        return newUris
+        newUris
     }
 
-    fun createChatFilesByByteArrays(
+    suspend fun createChatFilesByByteArrays(
         byteArrays: List<ByteArray>,
         displayName: String = "image.png",
         mimeType: String = "image/png",
-    ): List<Uri> {
+    ): List<Uri> = withContext(Dispatchers.IO) {
         val newUris = mutableListOf<Uri>()
         val dir = context.filesDir.resolve(FileFolders.UPLOAD)
         if (!dir.exists()) {
@@ -187,13 +184,8 @@ class FilesManager(
         byteArrays.forEach { byteArray ->
             val fileName = buildUuidFileName(displayName = displayName, mimeType = mimeType)
             val file = dir.resolve(fileName)
-            if (!file.exists()) {
-                file.createNewFile()
-            }
             val newUri = file.toUri()
-            file.outputStream().use { outputStream ->
-                outputStream.write(byteArray)
-            }
+            writeFileAtomically(file) { it.write(byteArray) }
             trackManagedFile(
                 folder = FileFolders.UPLOAD,
                 file = file,
@@ -202,7 +194,7 @@ class FilesManager(
             )
             newUris.add(newUri)
         }
-        return newUris
+        newUris
     }
 
     @OptIn(ExperimentalEncodingApi::class)
@@ -234,20 +226,29 @@ class FilesManager(
         }
 
     fun deleteChatFiles(uris: List<Uri>) {
-        val relativePaths = mutableSetOf<String>()
-        uris.filter { it.toString().startsWith("file:") }.forEach { uri ->
-            val file = uri.toFile()
-            getRelativePathInFilesDir(file)?.let { relativePaths.add(it) }
-            if (file.exists()) {
-                file.delete()
-            }
+        appScope.launch(Dispatchers.IO) {
+            deleteChatFilesOnIo(uris)
+        }
+    }
+
+    /** 需要确认文件已经删除的调用方使用；UI 回调可继续使用非阻塞的 [deleteChatFiles]。 */
+    suspend fun deleteChatFilesNow(uris: List<Uri>) = withContext(Dispatchers.IO) {
+        deleteChatFilesOnIo(uris)
+    }
+
+    private suspend fun deleteChatFilesOnIo(uris: List<Uri>) {
+        val files = uris.filter { it.toString().startsWith("file:") }.map { uri ->
+            uri.toFile()
+        }
+        if (files.isEmpty()) return
+        val relativePaths = files.mapNotNull(::getRelativePathInFilesDir).toSet()
+        files.forEach { file ->
+            runCatching { if (file.exists()) file.delete() }
+                .onFailure { Log.w(TAG, "Failed to delete chat file: ${file.path}", it) }
         }
         if (relativePaths.isNotEmpty()) {
-            appScope.launch(Dispatchers.IO) {
-                relativePaths.forEach { path ->
-                    repository.deleteByPath(path)
-                }
-            }
+            runCatching { repository.deleteByPaths(relativePaths.toList()) }
+                .onFailure { Log.w(TAG, "Failed to delete chat file records", it) }
         }
     }
 
@@ -256,27 +257,28 @@ class FilesManager(
         if (!dir.exists()) {
             return@withContext Pair(0, 0)
         }
-        val files = dir.listFiles() ?: return@withContext Pair(0, 0)
+        val files = dir.listFiles()?.filter { it.isFile && !it.name.startsWith(".l2s.") }
+            ?: return@withContext Pair(0, 0)
         val count = files.size
         val size = files.sumOf { it.length() }
         Pair(count, size)
     }
 
-    fun createChatTextFile(text: String): UIMessagePart.Document {
+    suspend fun createChatTextFile(text: String): UIMessagePart.Document = withContext(Dispatchers.IO) {
         val dir = context.filesDir.resolve(FileFolders.UPLOAD)
         if (!dir.exists()) {
             dir.mkdirs()
         }
         val fileName = buildUuidFileName(displayName = "pasted_text.txt", mimeType = "text/plain")
         val file = dir.resolve(fileName)
-        file.writeText(text)
+        writeFileAtomically(file) { it.write(text.toByteArray(Charsets.UTF_8)) }
         trackManagedFile(
             folder = FileFolders.UPLOAD,
             file = file,
             displayName = "pasted_text.txt",
             mimeType = "text/plain"
         )
-        return UIMessagePart.Document(
+        UIMessagePart.Document(
             url = file.toUri().toString(),
             fileName = "pasted_text.txt",
             mime = "text/plain"
@@ -292,19 +294,19 @@ class FilesManager(
     }
 
     @OptIn(ExperimentalEncodingApi::class)
-    fun createImageFileFromBase64(base64Data: String, filePath: String): File {
-        val data = if (base64Data.startsWith("data:image")) {
-            base64Data.substringAfter("base64,")
-        } else {
-            base64Data
-        }
+    suspend fun createImageFileFromBase64(base64Data: String, filePath: String): File =
+        withContext(Dispatchers.IO) {
+            val data = if (base64Data.startsWith("data:image")) {
+                base64Data.substringAfter("base64,")
+            } else {
+                base64Data
+            }
 
-        val byteArray = Base64.decode(data.toByteArray())
-        val file = File(filePath)
-        file.parentFile?.mkdirs()
-        file.writeBytes(byteArray)
-        return file
-    }
+            val byteArray = Base64.decode(data.toByteArray())
+            val file = File(filePath)
+            writeFileAtomically(file) { it.write(byteArray) }
+            file
+        }
 
     fun listImageFiles(): List<File> {
         val imagesDir = getImagesDir()
@@ -366,7 +368,7 @@ class FilesManager(
                     val ext = mime.substringAfter("/", "png").substringBefore("+").ifBlank { "png" }
                     val bytes = Base64.decode(image.substringAfter("base64,").toByteArray())
                     val target = File(dir, "share_$key.$ext")
-                    target.writeBytes(bytes)
+                    writeFileAtomically(target) { it.write(bytes) }
                     target to mime
                 }
 
@@ -374,7 +376,9 @@ class FilesManager(
                     val source = image.toUri().toFile()
                     val ext = source.extension.lowercase().ifBlank { "png" }
                     val target = File(dir, "share_$key.$ext")
-                    source.copyTo(target, overwrite = true)
+                    writeFileAtomically(target) { output ->
+                        source.inputStream().use { it.copyTo(output) }
+                    }
                     target to imageMimeForExt(ext)
                 }
 
@@ -382,7 +386,9 @@ class FilesManager(
                     val source = File(image)
                     val ext = source.extension.lowercase().ifBlank { "png" }
                     val target = File(dir, "share_$key.$ext")
-                    source.copyTo(target, overwrite = true)
+                    writeFileAtomically(target) { output ->
+                        source.inputStream().use { it.copyTo(output) }
+                    }
                     target to imageMimeForExt(ext)
                 }
 
@@ -393,7 +399,9 @@ class FilesManager(
                     val ext = mime.substringAfter("/", "png").substringBefore("+").ifBlank { "png" }
                     val target = File(dir, "share_$key.$ext")
                     val input = activityContext.contentResolver.openInputStream(uri) ?: error("无法读取图片")
-                    input.use { src -> target.outputStream().use { dst -> src.copyTo(dst) } }
+                    input.use { src ->
+                        writeFileAtomically(target) { dst -> src.copyTo(dst) }
+                    }
                     target to mime
                 }
 
@@ -407,7 +415,9 @@ class FilesManager(
                         ?.takeIf { it.startsWith("image/") } ?: "image/png"
                     val ext = mime.substringAfter("/", "png").substringBefore("+").ifBlank { "png" }
                     val target = File(dir, "share_$key.$ext")
-                    connection.inputStream.use { src -> target.outputStream().use { dst -> src.copyTo(dst) } }
+                    connection.inputStream.use { src ->
+                        writeFileAtomically(target) { dst -> src.copyTo(dst) }
+                    }
                     target to mime
                 }
 
@@ -442,48 +452,54 @@ class FilesManager(
 
     suspend fun syncFolder(folder: String = FileFolders.UPLOAD): SyncResult = withContext(Dispatchers.IO) {
         val dir = File(context.filesDir, folder)
-        val diskFiles = if (dir.exists()) {
-            dir.listFiles()?.filter { it.isFile }
-                ?: return@withContext SyncResult(inserted = 0, removed = 0)
-        } else {
-            emptyList()
-        }
-
-        // 磁盘 -> 数据库：补录尚未登记的文件
-        var inserted = 0
+        val existing = repository.listByFolderSnapshot(folder)
+        val existingByPath = existing.associateBy { it.relativePath }
         val diskRelativePaths = HashSet<String>()
-        diskFiles.forEach { file ->
-            val relativePath = "$folder/${file.name}"
-            diskRelativePaths.add(relativePath)
-            val existing = repository.getByPath(relativePath)
-            if (existing == null) {
-                val now = System.currentTimeMillis()
-                val displayName = file.name
-                val mimeType = guessMimeType(file, displayName)
-                repository.insert(
-                    ManagedFileEntity(
-                        folder = folder,
-                        relativePath = relativePath,
-                        displayName = displayName,
-                        mimeType = mimeType,
-                        sizeBytes = file.length(),
-                        createdAt = file.lastModified().takeIf { it > 0 } ?: now,
-                        updatedAt = now,
-                    )
-                )
-                inserted += 1
+        val pendingInserts = ArrayList<ManagedFileEntity>()
+
+        if (dir.exists()) {
+            try {
+                Files.newDirectoryStream(dir.toPath()).use { entries ->
+                    for (path in entries) {
+                        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) continue
+                        val file = path.toFile()
+                        if (file.name.startsWith(".l2s.")) continue
+                        val relativePath = "$folder/${file.name}"
+                        diskRelativePaths.add(relativePath)
+                        if (relativePath in existingByPath) continue
+
+                        val now = System.currentTimeMillis()
+                        val displayName = file.name
+                        pendingInserts += ManagedFileEntity(
+                            folder = folder,
+                            relativePath = relativePath,
+                            displayName = displayName,
+                            mimeType = guessMimeType(file, displayName),
+                            sizeBytes = file.length(),
+                            createdAt = file.lastModified().takeIf { it > 0 } ?: now,
+                            updatedAt = now,
+                        )
+                    }
+                }
+            } catch (e: IOException) {
+                Log.w(TAG, "syncFolder: Failed to enumerate $folder", e)
+                return@withContext SyncResult(inserted = 0, removed = 0)
             }
         }
+
+        // 磁盘 -> 数据库：一次取完索引，新文件批量写入，避免 N 次查询和 N 次事务。
+        repository.insertAll(pendingInserts)
 
         // 数据库 -> 磁盘：清理文件已不存在的孤儿记录
-        var removed = 0
-        repository.listByFolder(folder).first().forEach { entity ->
-            if (entity.relativePath !in diskRelativePaths && !getFile(entity).isFile) {
-                removed += repository.deleteByPath(entity.relativePath)
+        val orphanPaths = existing.asSequence()
+            .filter { entity ->
+                entity.relativePath !in diskRelativePaths && !getFile(entity).isFile
             }
-        }
+            .map { it.relativePath }
+            .toList()
+        val removed = repository.deleteByPaths(orphanPaths)
 
-        SyncResult(inserted = inserted, removed = removed)
+        SyncResult(inserted = pendingInserts.size, removed = removed)
     }
 
     suspend fun delete(id: Long, deleteFromDisk: Boolean = true): Boolean = withContext(Dispatchers.IO) {
@@ -513,11 +529,10 @@ class FilesManager(
             return@withContext true
         }
 
-        repository.listByFolder(folder).first().forEach { entity ->
-            if (!getFile(entity).exists()) {
-                repository.deleteById(entity.id)
-            }
-        }
+        val orphanIds = repository.listByFolder(folder).first().filter { entity ->
+            !getFile(entity).exists()
+        }.map { it.id }
+        repository.deleteByIds(orphanIds)
         false
     }
 
@@ -526,6 +541,7 @@ class FilesManager(
         cutoffMillis: Long,
     ): Boolean = withContext(Dispatchers.IO) {
         var allDeleted = true
+        val deletedIds = mutableListOf<Long>()
         repository.listByFolder(folder).first()
             .filter { it.createdAt < cutoffMillis }
             .forEach { entity ->
@@ -535,13 +551,14 @@ class FilesManager(
                 }.getOrDefault(false)
 
                 if (deletedFromDisk) {
-                    if (repository.deleteById(entity.id) == 0) {
-                        allDeleted = false
-                    }
+                    deletedIds += entity.id
                 } else {
                     allDeleted = false
                 }
             }
+        if (repository.deleteByIds(deletedIds) != deletedIds.size) {
+            allDeleted = false
+        }
         allDeleted
     }
 

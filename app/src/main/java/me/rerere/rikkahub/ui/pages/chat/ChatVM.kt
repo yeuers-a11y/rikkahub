@@ -177,7 +177,7 @@ class ChatVM(
         }
     }
 
-    private fun createIncomingParts(files: List<Uri>): List<UIMessagePart> {
+    private suspend fun createIncomingParts(files: List<Uri>): List<UIMessagePart> {
         val localFiles = filesManager.createChatFilesByContents(files)
         val contentTypes = files.mapNotNull { file -> filesManager.getFileMimeType(file) }
         return buildList {

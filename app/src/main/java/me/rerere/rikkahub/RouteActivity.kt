@@ -71,12 +71,10 @@ import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.context.Navigator
 import me.rerere.rikkahub.ui.hooks.readBooleanPreference
 import me.rerere.rikkahub.ui.hooks.readStringPreference
-import me.rerere.rikkahub.ui.pages.memory.AssistantMemoryPage
 import me.rerere.rikkahub.ui.pages.backup.BackupPage
 import me.rerere.rikkahub.ui.pages.chat.ChatPage
 import me.rerere.rikkahub.ui.pages.extensions.PromptPage
 import me.rerere.rikkahub.ui.pages.extensions.skills.SkillDetailPage
-import me.rerere.rikkahub.ui.pages.memory.MemoryFilePage
 import me.rerere.rikkahub.ui.pages.extensions.skills.SkillsPage
 import me.rerere.rikkahub.ui.pages.favorite.FavoritePage
 import me.rerere.rikkahub.ui.pages.history.HistoryPage
@@ -340,14 +338,6 @@ class RouteActivity : ComponentActivity() {
                                 FavoritePage()
                             }
 
-                            entry<Screen.AssistantMemory> { key ->
-                                AssistantMemoryPage(key.id)
-                            }
-
-                            entry<Screen.MemoryFile> { key ->
-                                MemoryFilePage(memoryId = key.memoryId, path = key.path)
-                            }
-
                             entry<Screen.Translator> {
                                 TranslatorPage()
                             }
@@ -477,13 +467,6 @@ sealed interface Screen : NavKey {
 
     @Serializable
     data object Favorite : Screen
-
-    @Serializable
-    data class AssistantMemory(val id: String) : Screen
-
-    /** 记忆库 [memoryId] 里的一个文件，[path] 为 null 时新建 */
-    @Serializable
-    data class MemoryFile(val memoryId: String, val path: String? = null) : Screen
 
     @Serializable
     data object Translator : Screen

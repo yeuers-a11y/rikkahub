@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.data.ai.tools
 
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -8,17 +9,17 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
-import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
-import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.db.fts.MessageSearchResult
 import me.rerere.rikkahub.data.db.fts.MessageSearchSort
-import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.repository.ConversationRepository
-import me.rerere.rikkahub.utils.JsonInstantPretty
 import me.rerere.rikkahub.utils.toLocalDate
 import kotlin.uuid.Uuid
+
+private const val CONVERSATION_OUTPUT_BUDGET_CHARS = 16 * 1024
+private const val MAX_CONVERSATION_TITLE_CHARS = 160
+private const val MAX_CONVERSATION_SNIPPET_CHARS = 500
 
 /**
  * Tools that let the assistant query the user's past conversations on demand, instead of
@@ -33,10 +34,8 @@ fun createConversationTools(
         // 只读，同一批里可以和其他只读调用并发执行
         concurrencySafe = { true },
         description = """
-            List the user's recent conversations with you to understand their preferences and ongoing topics.
-            Returns conversation titles and the date of last activity, ordered by pinned first then most recently updated.
-            Use this when you need quick context about what the user has been discussing lately.
-            Only titles and dates are returned; use `conversation_search` to look up the actual content.
+            List the user's recent conversations with you (pinned first, then newest), returning titles and last activity dates.
+            Use for quick context about ongoing topics; use `conversation_search` to look up message content.
         """.trimIndent(),
         parameters = {
             InputSchema.Obj(
@@ -45,7 +44,7 @@ fun createConversationTools(
                         put("type", "integer")
                         put(
                             "description",
-                            "Maximum number of recent conversations to return (default: 10, max: 30)"
+                            "Max conversations to return (default 10, max 30)"
                         )
                     })
                 }
@@ -57,16 +56,15 @@ fun createConversationTools(
                 assistantId = assistantId,
                 limit = limit,
             )
-            val payload = buildJsonArray {
-                recent.forEach { conversation ->
-                    add(buildJsonObject {
-                        put("id", conversation.id.toString())
-                        put("title", conversation.title.ifBlank { "Untitled" })
-                        put("last_chat", conversation.updateAt.toLocalDate())
-                    })
+            val payload = formatRecentChatsOutput(
+                recent.map { conversation ->
+                    RecentChatItem(
+                        title = conversation.title.ifBlank { "Untitled" },
+                        lastChat = conversation.updateAt.toLocalDate(),
+                    )
                 }
-            }
-            listOf(UIMessagePart.Text(JsonInstantPretty.encodeToString(payload)))
+            )
+            listOf(UIMessagePart.Text(payload))
         }
     ),
     // 和 recent_chats 一样只查当前助手的对话，否则会搜到其他助手的私人聊天 (#2372)
@@ -75,27 +73,30 @@ fun createConversationTools(
     },
 )
 
-private fun conversationSearchTool(search: suspend (query: String) -> List<MessageSearchResult>) = Tool(
+private fun conversationSearchTool(
+    search: suspend (query: String) -> List<MessageSearchResult>,
+) = Tool(
     name = "conversation_search",
     // 只读，同一批里可以和其他只读调用并发执行
     concurrencySafe = { true },
     description = """
-        Full-text search across the user's past conversations to recall specific information they mentioned before.
-        Use focused keywords. Run multiple searches with different keywords if needed.
-        Each result includes the conversation title, a snippet with matched keywords wrapped in [brackets], and the date.
+        Full-text search across the user's past conversations with you.
+        Returns conversation title, date, and snippets with matched keywords in [brackets];
+        repeated hits from one conversation may be grouped.
+        Large pages may be trimmed; run focused searches with more specific keywords as needed.
     """.trimIndent(),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
                 put("query", buildJsonObject {
                     put("type", "string")
-                    put("description", "Keywords to search for in past conversation messages")
+                    put("description", "Keywords to search in past messages")
                 })
                 put("limit", buildJsonObject {
                     put("type", "integer")
                     put(
                         "description",
-                        "Maximum number of results to return (default: 15, max: 50)"
+                        "Max results (default 15, max 50)"
                     )
                 })
             },
@@ -107,93 +108,127 @@ private fun conversationSearchTool(search: suspend (query: String) -> List<Messa
             ?: error("query is required")
         val limit = (it.jsonObject["limit"]?.jsonPrimitive?.intOrNull ?: 15).coerceIn(1, 50)
         val results = search(query).take(limit)
-        val payload = buildJsonArray {
-            results.forEach { result ->
-                add(buildJsonObject {
-                    put("conversation_id", result.conversationId)
-                    put("title", result.title.ifBlank { "Untitled" })
-                    put("snippet", result.snippet)
-                    put("date", result.updateAt.toLocalDate())
-                })
-            }
-        }
-        listOf(UIMessagePart.Text(JsonInstantPretty.encodeToString(payload)))
+        val payload = formatConversationSearchOutput(
+            items = results.map { result ->
+                ConversationSearchItem(
+                    conversationId = result.conversationId,
+                    title = result.title.ifBlank { "Untitled" },
+                    snippet = result.snippet,
+                    date = result.updateAt.toLocalDate(),
+                )
+            },
+        )
+        listOf(UIMessagePart.Text(payload))
     }
 )
 
-private const val READ_DEFAULT_LIMIT = 20
-private const val READ_MAX_LIMIT = 40
-private const val READ_MESSAGE_LENGTH = 12_000
-
-/**
- * 给后台记忆整理用的对话查询工具，只能看到 [assistantIds] 这些助手的对话：
- * 独立记忆库的助手不该读到别的助手的对话内容。
- */
-fun createMemoryConversationTools(
-    conversationRepo: ConversationRepository,
-    assistantIds: Set<Uuid>,
-): List<Tool> = listOf(
-    conversationSearchTool { query -> conversationRepo.searchMessagesOfAssistants(query, assistantIds) },
-    Tool(
-        name = "conversation_read",
-        // 只读，同一批里可以和其他只读调用并发执行
-        concurrencySafe = { true },
-        description = """
-            Read the messages of one conversation in full, by position.
-            Use it when a message you were given was cut off, or a search snippet needs its surrounding context.
-            Positions are the #numbers shown next to each message.
-        """.trimIndent(),
-        parameters = {
-            InputSchema.Obj(
-                properties = buildJsonObject {
-                    put("conversation_id", buildJsonObject {
-                        put("type", "string")
-                        put("description", "Id of the conversation")
-                    })
-                    put("offset", buildJsonObject {
-                        put("type", "integer")
-                        put("description", "Position of the first message to return (default: 0)")
-                    })
-                    put("limit", buildJsonObject {
-                        put("type", "integer")
-                        put(
-                            "description",
-                            "Maximum number of messages to return (default: $READ_DEFAULT_LIMIT, max: $READ_MAX_LIMIT)"
-                        )
-                    })
-                },
-                required = listOf("conversation_id")
-            )
-        },
-        execute = {
-            val args = it.jsonObject
-            val conversation = args["conversation_id"]?.jsonPrimitive?.contentOrNull
-                ?.let { id -> runCatching { Uuid.parse(id) }.getOrNull() }
-                ?.let { id -> conversationRepo.getConversationById(id) }
-                ?.takeIf { conversation -> conversation.assistantId in assistantIds }
-                ?: error("conversation not found")
-            val offset = (args["offset"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
-            val limit = (args["limit"]?.jsonPrimitive?.intOrNull ?: READ_DEFAULT_LIMIT).coerceIn(1, READ_MAX_LIMIT)
-            val messages = conversation.dialogueMessages()
-            val payload = buildJsonObject {
-                put("title", conversation.title.ifBlank { "Untitled" })
-                put("total", messages.size)
-                put("messages", buildJsonArray {
-                    messages.drop(offset).take(limit).forEachIndexed { index, message ->
-                        add(buildJsonObject {
-                            put("position", offset + index)
-                            put("role", message.role.name)
-                            put("date", message.createdAt.date.toString())
-                            put("text", message.toText().take(READ_MESSAGE_LENGTH))
-                        })
-                    }
-                })
-            }
-            listOf(UIMessagePart.Text(payload.toString()))
-        }
-    ),
+internal data class RecentChatItem(
+    val title: String,
+    val lastChat: String,
 )
 
-/** 当前分支上用户和助手的消息，位置编号以这个列表为准 */
-internal fun Conversation.dialogueMessages(): List<UIMessage> =
-    currentMessages.filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
+internal data class ConversationSearchItem(
+    val conversationId: String,
+    val title: String,
+    val snippet: String,
+    val date: String,
+)
+
+internal fun formatRecentChatsOutput(
+    items: List<RecentChatItem>,
+    maxChars: Int = CONVERSATION_OUTPUT_BUDGET_CHARS,
+): String {
+    val bounded = items.map { item ->
+        item.copy(title = item.title.capConversationField(MAX_CONVERSATION_TITLE_CHARS))
+    }
+    fun render(count: Int): String = buildJsonArray {
+        bounded.take(count).forEach { item ->
+            add(buildJsonObject {
+                put("title", item.title)
+                put("last_chat", item.lastChat)
+            })
+        }
+    }.toString()
+
+    for (count in bounded.size downTo 0) {
+        val candidate = render(count)
+        if (candidate.length <= maxChars) return candidate
+    }
+    return "[]"
+}
+
+internal fun formatConversationSearchOutput(
+    items: List<ConversationSearchItem>,
+    maxChars: Int = CONVERSATION_OUTPUT_BUDGET_CHARS,
+): String {
+    val bounded = items.map { item ->
+        item.copy(
+            title = item.title.capConversationField(MAX_CONVERSATION_TITLE_CHARS),
+            snippet = item.snippet.capConversationField(MAX_CONVERSATION_SNIPPET_CHARS),
+        )
+    }
+    fun renderFlat(count: Int): String = buildJsonArray {
+        bounded.take(count).forEach { item ->
+            add(buildJsonObject {
+                put("title", item.title)
+                put("snippet", item.snippet)
+                put("date", item.date)
+            })
+        }
+    }.toString()
+
+    var flat = "[]"
+    for (count in bounded.size downTo 0) {
+        val candidate = renderFlat(count)
+        if (candidate.length <= maxChars) {
+            flat = candidate
+            break
+        }
+    }
+    if (bounded.isEmpty()) return flat
+
+    val grouped = LinkedHashMap<String, MutableList<ConversationSearchItem>>()
+    bounded.forEach { item ->
+        grouped.getOrPut(item.conversationId) { mutableListOf() } += item
+    }
+    if (grouped.size == bounded.size) return flat
+
+    fun renderGrouped(groupCount: Int, matchesPerGroup: Int): String = buildJsonArray {
+        grouped.entries.take(groupCount).forEach { (_, rows) ->
+            val first = rows.first()
+            add(buildJsonObject {
+                put("title", first.title)
+                put("date", first.date)
+                put("matches", buildJsonArray {
+                    rows.take(matchesPerGroup).forEach { add(JsonPrimitive(it.snippet)) }
+                })
+            })
+        }
+    }.toString()
+
+    var groupedCandidate: String? = null
+    for (matchesPerGroup in listOf(Int.MAX_VALUE, 16, 8, 4, 2, 1)) {
+        val candidate = renderGrouped(grouped.size, matchesPerGroup)
+        if (candidate.length <= maxChars) {
+            groupedCandidate = candidate
+            break
+        }
+    }
+    if (groupedCandidate == null) {
+        for (groupCount in grouped.size - 1 downTo 1) {
+            val candidate = renderGrouped(groupCount, matchesPerGroup = 1)
+            if (candidate.length <= maxChars) {
+                groupedCandidate = candidate
+                break
+            }
+        }
+    }
+    return if (groupedCandidate != null && (flat == "[]" || groupedCandidate.length < flat.length)) {
+        groupedCandidate
+    } else {
+        flat
+    }
+}
+
+private fun String.capConversationField(maxChars: Int): String =
+    if (length <= maxChars) this else take(maxChars - 1).trimEnd() + "…"

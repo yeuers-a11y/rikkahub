@@ -11,17 +11,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.files.FileUtils
+import me.rerere.rikkahub.data.files.readBytesAtMost
 import me.rerere.rikkahub.data.skills.InvalidSkillDir
 import me.rerere.rikkahub.data.skills.SkillManager
 import me.rerere.rikkahub.data.skills.SkillMetadata
 import me.rerere.rikkahub.data.skills.SkillValidationException
 import me.rerere.rikkahub.data.skills.SkillValidator
+import me.rerere.rikkahub.data.skills.SkillZipArchive
 import org.json.JSONArray
-import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.LinkedHashMap
-import java.util.zip.ZipInputStream
 import kotlin.collections.iterator
 
 class SkillsVM(
@@ -77,7 +76,9 @@ class SkillsVM(
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 val fileName = FileUtils.getFileNameFromUri(context, uri).orEmpty()
-                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                val bytes = context.contentResolver.openInputStream(uri)?.use {
+                    it.readBytesAtMost(MAX_SKILL_IMPORT_BYTES, "Skill import")
+                }
                     ?: run {
                         withContext(Dispatchers.Main) {
                             onResult(false, context.getString(R.string.skills_page_import_error_read_file))
@@ -147,8 +148,17 @@ class SkillsVM(
 
                 // 按字节下载保存，避免图片等二进制附属文件被当作 UTF-8 文本解码而损坏
                 val fileContents = LinkedHashMap<String, ByteArray>()
+                var totalBytes = skillMdBytes.size.toLong()
+                if (totalBytes > MAX_SKILL_UNPACKED_BYTES) {
+                    error("Skill exceeds the $MAX_SKILL_UNPACKED_BYTES byte limit")
+                }
                 for ((relativePath, downloadUrl) in files) {
-                    val content = if (relativePath == "SKILL.md") skillMdBytes else downloadBytes(downloadUrl)
+                    val content = if (relativePath == "SKILL.md") {
+                        skillMdBytes
+                    } else {
+                        val remaining = MAX_SKILL_UNPACKED_BYTES - totalBytes
+                        downloadBytes(downloadUrl, maxBytes = remaining)
+                    }
                     if (content == null) {
                         withContext(
                             Dispatchers.Main
@@ -160,6 +170,7 @@ class SkillsVM(
                         }
                         return@launch
                     }
+                    totalBytes += content.size
                     fileContents[relativePath] = content
                 }
 
@@ -200,22 +211,12 @@ class SkillsVM(
     }
 
     private fun importSkillsFromZip(bytes: ByteArray): List<String> {
-        val files = LinkedHashMap<String, ByteArray>()
-        ZipInputStream(ByteArrayInputStream(bytes)).use { zipInput ->
-            while (true) {
-                val entry = zipInput.nextEntry ?: break
-                try {
-                    if (!entry.isDirectory) {
-                        val path = normalizeZipEntryPath(entry.name)
-                        if (path != null) {
-                            files[path] = zipInput.readBytes()
-                        }
-                    }
-                } finally {
-                    zipInput.closeEntry()
-                }
-            }
-        }
+        val files = SkillZipArchive.read(
+            bytes = bytes,
+            maxFiles = MAX_SKILL_IMPORT_FILES,
+            maxTotalBytes = MAX_SKILL_UNPACKED_BYTES,
+            normalizePath = ::normalizeZipEntryPath,
+        )
 
         val skillMdPaths = files.keys
             .filter { it.substringAfterLast('/').equals("SKILL.md", ignoreCase = true) }
@@ -314,6 +315,9 @@ class SkillsVM(
                 "file" -> {
                     val downloadUrl = item.optString("download_url").takeIf { it.isNotBlank() }
                         ?: return false
+                    if (result.size >= MAX_SKILL_IMPORT_FILES) {
+                        error("Repository contains more than $MAX_SKILL_IMPORT_FILES files")
+                    }
                     result.add(relativePath to downloadUrl)
                 }
 
@@ -347,7 +351,10 @@ class SkillsVM(
         return GitHubRepoInfo(owner, repo, branch, subPath)
     }
 
-    private fun downloadBytes(url: String): ByteArray? {
+    private fun downloadBytes(
+        url: String,
+        maxBytes: Long = MAX_GITHUB_METADATA_BYTES,
+    ): ByteArray? {
         val connection = URL(url).openConnection() as HttpURLConnection
         connection.connectTimeout = 10_000
         connection.readTimeout = 30_000
@@ -358,9 +365,20 @@ class SkillsVM(
             if ((code == 403 || code == 429) && connection.getHeaderField("X-RateLimit-Remaining") == "0") {
                 error(context.getString(R.string.skills_page_import_error_github_rate_limit))
             }
-            if (code == 200) connection.inputStream.use { it.readBytes() } else null
+            if (code == 200) {
+                connection.inputStream.use { it.readBytesAtMost(maxBytes, "GitHub response") }
+            } else {
+                null
+            }
         } finally {
             connection.disconnect()
         }
+    }
+
+    private companion object {
+        const val MAX_SKILL_IMPORT_BYTES = 16L * 1024 * 1024
+        const val MAX_SKILL_UNPACKED_BYTES = 16L * 1024 * 1024
+        const val MAX_SKILL_IMPORT_FILES = 512
+        const val MAX_GITHUB_METADATA_BYTES = 4L * 1024 * 1024
     }
 }

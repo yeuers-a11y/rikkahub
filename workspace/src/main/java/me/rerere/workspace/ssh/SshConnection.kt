@@ -83,11 +83,10 @@ internal class SshConnection private constructor(
             try {
                 return block(channel)
             } catch (e: Exception) {
-                // 被打断的请求的回应可能稍后才到, 继续用这个 channel 会读到错位的回应, 关掉下次重开
-                if (e.isInterruption()) {
-                    channel.disconnect()
-                    sftpChannel = null
-                }
+                // 请求中途失败时服务端可能还会补发回应；继续复用会让下一条命令读到错位的数据。
+                // 出错本来就少，统一丢弃这条 SFTP channel，下次访问重建，避免按异常类型猜测协议是否还同步。
+                channel.disconnect()
+                sftpChannel = null
                 throw e
             }
         } finally {

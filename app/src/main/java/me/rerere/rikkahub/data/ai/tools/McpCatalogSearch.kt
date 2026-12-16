@@ -10,11 +10,15 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import me.rerere.rikkahub.data.ai.mcp.McpResourceListing
+import me.rerere.rikkahub.data.ai.mcp.matchesUriTail
 import kotlin.uuid.Uuid
 
 private const val MAX_EXTRA_MATCHES = 10
+private const val MAX_EXTRA_QUERY_TERMS = 32
 private const val RESOURCE_LIST_TIMEOUT_MS = 5_000L
-private const val EXTRA_DESCRIPTION_MAX_CHARS = 200
+private const val EXTRA_DESCRIPTION_MAX_CHARS = 160
+internal const val MAX_MCP_CATALOG_EXTRAS_CHARS = 6 * 1024
+private val EXTRA_DESCRIPTION_WHITESPACE = Regex("\\s+")
 
 /**
  * search_tools 的统一搜索（参考 mcpfs 的 `search`）：按关键词同时找 MCP 资源和 MCP 技能，
@@ -25,6 +29,7 @@ internal class McpCatalogExtras(
     val resourceServers: List<Pair<String, Uuid>>,
     val listResources: suspend (serverId: Uuid) -> McpResourceListing,
     val skillSources: List<McpSkillSource>,
+    val extraSynonyms: Map<String, List<String>> = emptyMap(),
 ) {
     val isEmpty: Boolean get() = resourceServers.isEmpty() && skillSources.isEmpty()
 }
@@ -36,7 +41,9 @@ internal suspend fun searchMcpCatalogExtras(
     query: String,
     servers: List<String> = emptyList(),
 ): JsonObject? {
-    val terms = catalogQueryTerms(query)
+    val terms = (catalogQueryTerms(query) + expandSynonyms(query, extras.extraSynonyms))
+        .distinct()
+        .take(MAX_EXTRA_QUERY_TERMS)
     if (terms.isEmpty() || extras.isEmpty) return null
     fun serverAllowed(name: String) = servers.isEmpty() || servers.any { it.equals(name, ignoreCase = true) }
 
@@ -62,20 +69,42 @@ internal suspend fun searchMcpCatalogExtras(
             ExtraHit(score, buildJsonObject {
                 put("server", server)
                 put("uri", resource.uri)
-                put("name", resource.title ?: resource.name)
-                resource.description?.let { put("description", it.take(EXTRA_DESCRIPTION_MAX_CHARS)) }
+                val label = resource.title ?: resource.name
+                if (label != resource.uri && !label.matchesUriTail(resource.uri)) {
+                    put("name", label)
+                }
+                compactExtraDescription(
+                    resource.description,
+                    resource.uri,
+                    resource.title,
+                    resource.name,
+                )?.let { put("description", it) }
                 resource.mimeType?.let { put("mimeType", it) }
             })
         } + listing.templates.mapNotNull { template ->
             val score = matchedTermCount(
-                terms, template.uriTemplate, template.name, template.title, template.description
+                terms,
+                template.uriTemplate,
+                template.name,
+                template.title,
+                template.description
             )
             if (score == 0) return@mapNotNull null
             ExtraHit(score, buildJsonObject {
                 put("server", server)
                 put("uriTemplate", template.uriTemplate)
-                put("name", template.title ?: template.name)
-                template.description?.let { put("description", it.take(EXTRA_DESCRIPTION_MAX_CHARS)) }
+                val label = template.title ?: template.name
+                if (label != template.uriTemplate && !label.matchesUriTail(template.uriTemplate)) {
+                    put("name", label)
+                }
+                compactExtraDescription(
+                    template.description,
+                    template.uriTemplate,
+                    template.title,
+                    template.name,
+                )?.let {
+                    put("description", it)
+                }
             })
         }
     }.sortedByDescending { it.score }
@@ -88,20 +117,57 @@ internal suspend fun searchMcpCatalogExtras(
                 put("server", source.serverName)
                 put("name", skill.name)
                 put("uri", skill.uri)
-                put("description", skill.description.take(EXTRA_DESCRIPTION_MAX_CHARS))
+                compactExtraDescription(skill.description, skill.uri, skill.name)?.let {
+                    put("description", it)
+                }
             })
         }
     }.sortedByDescending { it.score }
 
     if (resourceHits.isEmpty() && skillHits.isEmpty()) return null
-    return buildJsonObject {
-        if (resourceHits.isNotEmpty()) {
-            put("resources", buildJsonArray { resourceHits.take(MAX_EXTRA_MATCHES).forEach { add(it.json) } })
-            put("resourcesHint", "Read with `$MCP_READ_RESOURCE_TOOL_NAME` (fill in {placeholders} of a uriTemplate).")
+    fun render(resources: List<ExtraHit>, skills: List<ExtraHit>): JsonObject = buildJsonObject {
+        if (resources.isNotEmpty()) {
+            put("resources", buildJsonArray { resources.forEach { add(it.json) } })
         }
-        if (skillHits.isNotEmpty()) {
-            put("skills", buildJsonArray { skillHits.take(MAX_EXTRA_MATCHES).forEach { add(it.json) } })
-            put("skillsHint", "Load with `$USE_MCP_SKILL_TOOL_NAME`.")
+        if (skills.isNotEmpty()) {
+            put("skills", buildJsonArray { skills.forEach { add(it.json) } })
         }
+    }
+
+    var resources = resourceHits.take(MAX_EXTRA_MATCHES)
+    var skills = skillHits.take(MAX_EXTRA_MATCHES)
+    var payload = render(resources, skills)
+    while (payload.toString().length > MAX_MCP_CATALOG_EXTRAS_CHARS &&
+        (resources.isNotEmpty() || skills.isNotEmpty())
+    ) {
+        val dropResource = when {
+            resources.isEmpty() -> false
+            skills.isEmpty() -> true
+            resources.last().score != skills.last().score -> resources.last().score < skills.last().score
+            else -> resources.size >= skills.size
+        }
+        if (dropResource) {
+            resources = resources.dropLast(1)
+        } else {
+            skills = skills.dropLast(1)
+        }
+        payload = render(resources, skills)
+    }
+    if (resources.isEmpty() && skills.isEmpty()) return null
+    return payload
+}
+
+private fun compactExtraDescription(raw: String?, vararg redundantWith: String?): String? {
+    val text = raw?.trim()?.replace(EXTRA_DESCRIPTION_WHITESPACE, " ")?.takeIf { it.isNotEmpty() } ?: return null
+    val alreadyVisible = redundantWith.filterNotNull().any { field ->
+        val candidate = field.trim().replace(EXTRA_DESCRIPTION_WHITESPACE, " ")
+        candidate.equals(text, ignoreCase = true) ||
+            (candidate.length > text.length && candidate.contains(text, ignoreCase = true))
+    }
+    if (alreadyVisible) return null
+    return if (text.length <= EXTRA_DESCRIPTION_MAX_CHARS) {
+        text
+    } else {
+        text.take(EXTRA_DESCRIPTION_MAX_CHARS - 1).trimEnd() + "…"
     }
 }

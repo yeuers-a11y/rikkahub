@@ -232,10 +232,11 @@ private fun applyExifTransform(bitmap: Bitmap, transform: ExifTransformType): Bi
 }
 
 private fun File.encodeToBase64Streaming(): String {
-    val byteArrayOutputStream = ByteArrayOutputStream()
+    val estimatedBytes = ((length() + 2) / 3 * 4).coerceAtMost(32L * 1024 * 1024)
+    val byteArrayOutputStream = ByteArrayOutputStream(estimatedBytes.toInt())
     Base64OutputStream(byteArrayOutputStream, Base64.NO_WRAP).use { base64Stream ->
         inputStream().use { input ->
-            input.copyTo(base64Stream, bufferSize = 8 * 1024)
+            input.copyTo(base64Stream, bufferSize = 32 * 1024)
         }
     }
     return byteArrayOutputStream.toString(Charsets.ISO_8859_1.name())

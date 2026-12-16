@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.data.repository
 
 import android.database.sqlite.SQLiteBlobTooBigException
+import android.net.Uri
 import android.util.Log
 import androidx.paging.Pager
 import androidx.paging.PagingConfig
@@ -60,28 +61,30 @@ class ConversationRepository(
         messageNodeDAO.hasFileReference(JsonInstant.encodeToString(fileUrl))
 
     suspend fun getRecentConversations(assistantId: Uuid, limit: Int = 10): List<Conversation> {
-        return conversationDAO.getRecentConversationsOfAssistant(
-            assistantId = assistantId.toString(),
-            limit = limit
-        ).map { entity ->
-            val nodes = loadMessageNodes(entity.id)
-            conversationEntityToConversation(entity, nodes)
+        return database.withTransaction {
+            conversationDAO.getRecentConversationsOfAssistant(
+                assistantId = assistantId.toString(),
+                limit = limit
+            ).map { entity ->
+                val nodes = loadMessageNodes(entity.id)
+                conversationEntityToConversation(entity, nodes)
+            }
         }
     }
 
     fun getConversationsOfAssistant(assistantId: Uuid): Flow<List<Conversation>> {
         return conversationDAO
-            .getConversationsOfAssistant(assistantId.toString())
+            .getConversationsOfAssistantLight(assistantId.toString())
             .map { flow ->
-                flow.map { entity ->
-                    // 列表视图不需要完整的 nodes，使用空列表
-                    conversationEntityToConversation(entity, emptyList())
-                }
+                flow.map(::conversationSummaryToConversation)
             }
     }
 
     suspend fun getTitlesOfAssistant(assistantId: Uuid): Set<String> =
         conversationDAO.getTitlesOfAssistant(assistantId.toString()).toSet()
+
+    suspend fun getConversationIdsOfAssistant(assistantId: Uuid): List<Uuid> =
+        conversationDAO.getIdsOfAssistant(assistantId.toString()).map(Uuid::parse)
 
     fun getConversationsOfAssistantPaging(assistantId: Uuid): Flow<PagingData<Conversation>> = Pager(
         config = PagingConfig(
@@ -307,15 +310,14 @@ class ConversationRepository(
         }
 
     /** 只取标题，不加载消息 */
-    suspend fun getConversationTitle(id: Uuid): String? = conversationDAO.getConversationById(id.toString())?.title
+    suspend fun getConversationTitle(id: Uuid): String? =
+        conversationDAO.getConversationTitleById(id.toString())
 
     suspend fun getConversationById(uuid: Uuid): Conversation? {
-        val entity = conversationDAO.getConversationById(uuid.toString())
-        return if (entity != null) {
+        return database.withTransaction {
+            val entity = conversationDAO.getConversationById(uuid.toString()) ?: return@withTransaction null
             val nodes = loadMessageNodes(entity.id)
             conversationEntityToConversation(entity, nodes)
-        } else {
-            null
         }
     }
 
@@ -372,9 +374,11 @@ class ConversationRepository(
     }
 
     /** 删除会话和它引用的附件。消息读不出来时也要删得掉，只是找不到附件、没法一起清理 */
-    suspend fun deleteConversation(conversationId: Uuid) {
+    suspend fun deleteConversation(conversationId: Uuid, knownFiles: Collection<Uri>? = null) {
         val id = conversationId.toString()
-        val files = ignoreFailure("read files of $id") { getConversationById(conversationId)?.files }.orEmpty()
+        val files = knownFiles ?: ignoreFailure("read files of $id") {
+            getConversationById(conversationId)?.files
+        }.orEmpty()
         // 会话的搜索索引、里面被索引的大工具输出一起删掉；索引出问题不影响删除会话
         ignoreFailure("delete message index of $id") { messageFtsManager.deleteConversation(id) }
         ignoreFailure("delete tool output index of $id") { toolOutputStore.deleteConversation(id) }
@@ -385,7 +389,7 @@ class ConversationRepository(
             conversationDAO.deleteById(id)
         }
         unreadableNodeIds.remove(id)
-        filesManager.deleteChatFiles(files)
+        filesManager.deleteChatFilesNow(files.toList())
     }
 
     // 搜索索引可以重建，更新失败不能算成会话没保存上
@@ -415,10 +419,6 @@ class ConversationRepository(
         sort: MessageSearchSort = MessageSearchSort.RELEVANCE,
         assistantId: Uuid? = null,
     ) = messageFtsManager.search(keyword, sort, assistantId?.let { listOf(it.toString()) })
-
-    /** 只在 [assistantIds] 这些助手的对话里搜索 */
-    suspend fun searchMessagesOfAssistants(keyword: String, assistantIds: Set<Uuid>) =
-        messageFtsManager.search(keyword, MessageSearchSort.RELEVANCE, assistantIds.map { it.toString() })
 
     suspend fun rebuildAllIndexes(onProgress: (current: Int, total: Int) -> Unit = { _, _ -> }) {
         messageFtsManager.deleteAll()

@@ -80,6 +80,7 @@ import me.rerere.hugeicons.stroke.Share08
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.data.files.writeFileAtomicallySuspending
 import me.rerere.rikkahub.ui.components.message.WorkspaceFileActionSheet
 import me.rerere.rikkahub.ui.context.LocalSettings
 import me.rerere.rikkahub.ui.context.LocalWorkspaceId
@@ -325,19 +326,8 @@ private suspend fun fetchRemoteWorkspaceImageToCache(
     if (target.isFile && target.length() == size) {
         return@withContext target.absolutePath
     }
-    val tmp = File(dir, "$hash.$ext.tmp")
-    try {
-        tmp.outputStream().use { output ->
-            workspaceRepository.exportAbsoluteFile(workspaceId, path, output)
-        }
-        if (target.exists()) target.delete()
-        if (!tmp.renameTo(target)) {
-            tmp.copyTo(target, overwrite = true)
-            tmp.delete()
-        }
-    } catch (e: Throwable) {
-        runCatching { tmp.delete() }
-        throw e
+    writeFileAtomicallySuspending(target) { output ->
+        workspaceRepository.exportAbsoluteFile(workspaceId, path, output)
     }
     target.absolutePath
 }

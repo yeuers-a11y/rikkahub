@@ -14,12 +14,15 @@ import me.rerere.ai.ui.toMetadata
 
 internal const val CODE_MODE_ENVELOPE_BUDGET_CHARS = MAX_TOOL_OUTPUT_CHARS
 private const val CODE_MODE_MIN_COMPACT_FIELD_CHARS = 4 * 1024
+internal const val MAX_CODE_MODE_LABEL_CHARS = 240
 
 // Python 回溯的异常信息在末尾，Node 的在开头，头尾都要留
 private const val CODE_MODE_ERROR_HEAD_CHARS = 4 * 1024
 private const val CODE_MODE_ERROR_TAIL_CHARS = 4 * 1024
 private const val CODE_MODE_MAX_TRACE_ERROR_CHARS = 2 * 1024
+private const val CODE_MODE_MAX_PAYLOAD_TRACE_ERROR_CHARS = 512
 private const val CODE_MODE_MAX_FAILED_CALLS = 10
+private val CODE_MODE_LABEL_WHITESPACE = Regex("\\s+")
 
 internal enum class CodeModeLanguage(val id: String) {
     PYTHON("python"),
@@ -72,6 +75,9 @@ internal data class CodeModeExecutionResult(
     val resetReason: String? = null,
     val reusedSession: Boolean = false,
     val variables: JsonObject? = null,
+    val includeVariablesInPayload: Boolean = true,
+    val variablesForPayload: JsonObject? = null,
+    val removedVariables: List<String> = emptyList(),
 ) {
     /**
      * 当 JSON 信封总长超过 [maxEnvelopeChars] 时，截短超长的 `error`，并对 `stdout` / `result` / `stderr` 做索引或落盘压缩，
@@ -85,7 +91,7 @@ internal data class CodeModeExecutionResult(
         if (toPayloadJson().toString().length <= maxEnvelopeChars) return this
         val fieldLimit = (maxEnvelopeChars / 2).coerceAtLeast(CODE_MODE_MIN_COMPACT_FIELD_CHARS)
 
-        var nextStdout = stdout
+        var nextStdout = if (stdoutMirrorsResult()) "" else stdout
         var nextResult = result
         var nextStderr = stderr
 
@@ -112,24 +118,28 @@ internal data class CodeModeExecutionResult(
         }
         candidate = candidate.copy(stdout = nextStdout, result = nextResult, stderr = nextStderr)
         if (candidate.toPayloadJson().toString().length <= maxEnvelopeChars) return candidate
-        return candidate.copy(variables = null)
+        return candidate.copy(variables = null, removedVariables = emptyList())
     }
 
     internal fun toPayloadJson(): JsonObject = buildJsonObject {
+        val topLevelError = error?.takeIf { it.isNotBlank() }
         put("ok", ok)
-        put("language", language.id)
         if (timedOut) put("timedOut", true)
-        if (reusedSession) put("reusedSession", true)
         if (sessionReset) {
             put("sessionReset", true)
             resetReason?.let { put("resetReason", it) }
         }
-        if (stdout.isNotEmpty()) put("stdout", stdout)
+        if (stdout.isNotEmpty() && !stdoutMirrorsResult()) put("stdout", stdout)
         if (stderr.isNotEmpty()) put("stderr", stderr)
         if (result !is JsonNull) put("result", result)
         error?.takeIf { it.isNotBlank() }?.let { put("error", it) }
-        if (variables != null && variables.isNotEmpty()) {
-            put("variables", variables)
+        if (variables != null && includeVariablesInPayload) {
+            put("variables", variablesForPayload ?: variables)
+            if (removedVariables.isNotEmpty()) {
+                put("variablesRemoved", buildJsonArray {
+                    removedVariables.forEach { add(JsonPrimitive(it)) }
+                })
+            }
         }
         // 完整轨迹（含毫秒耗时）放进 part.metadata 给 UI 展示，发给模型的正文只留总次数与失败明细，省上下文
         if (toolCalls.isNotEmpty()) {
@@ -140,7 +150,11 @@ internal data class CodeModeExecutionResult(
                     failed.take(CODE_MODE_MAX_FAILED_CALLS).forEach { trace ->
                         add(buildJsonObject {
                             put("name", trace.name)
-                            trace.error?.let { put("error", it.limitTraceError()) }
+                            trace.error?.takeIf { it.isNotBlank() }?.let { traceError ->
+                                if (topLevelError?.containsTraceError(traceError) != true) {
+                                    put("error", traceError.limitPayloadTraceError())
+                                }
+                            }
                         })
                     }
                 })
@@ -155,8 +169,14 @@ internal data class CodeModeExecutionResult(
                     add(buildJsonObject {
                         put("kind", item.kind)
                         put("path", item.path)
-                        put("fileName", item.fileName)
-                        item.caption?.takeIf { it.isNotBlank() }?.let { put("caption", it) }
+                        val baseName = item.path.trimEnd('/').substringAfterLast('/')
+                        if (item.fileName.isNotEmpty() && item.fileName != baseName) {
+                            put("fileName", item.fileName)
+                        }
+                        item.caption
+                            ?.let(::normalizeCodeModeLabel)
+                            ?.takeIf { it.isNotEmpty() }
+                            ?.let { put("caption", it) }
                     })
                 }
             })
@@ -168,7 +188,9 @@ internal data class CodeModeExecutionResult(
                         put("index", action.index)
                         put("name", action.name)
                         put("arguments", action.arguments)
-                        if (action.summary.isNotBlank()) put("summary", action.summary)
+                        normalizeCodeModeLabel(action.summary)
+                            .takeIf { it.isNotEmpty() }
+                            ?.let { put("summary", it) }
                         if (action.requiresApproval) put("requiresApproval", true)
                     })
                 }
@@ -178,19 +200,68 @@ internal data class CodeModeExecutionResult(
 
     fun toMessageParts(): List<UIMessagePart> {
         val payload = toPayloadJson()
-        val metadata = toolCalls.takeIf { it.isNotEmpty() }?.let { traces ->
+        val metadata = if (toolCalls.isNotEmpty() || variables != null || reusedSession) {
             CodeModeMetadata(
-                toolCalls = traces.map { trace ->
+                toolCalls = toolCalls.takeIf { it.isNotEmpty() }?.map { trace ->
                     CodeModeToolTraceItem(
                         name = trace.name,
                         durationMs = trace.durationMs,
                         ok = trace.ok,
                         error = trace.error?.limitTraceError(),
                     )
-                }
+                },
+                variables = variables?.takeIf { it.isNotEmpty() },
+                reusedSession = reusedSession.takeIf { it },
             ).toMetadata()
+        } else {
+            null
         }
         return listOf(UIMessagePart.Text(text = payload.toString(), metadata = metadata)) + extraParts
+    }
+
+    private fun stdoutMirrorsResult(): Boolean {
+        if (result is JsonNull) return false
+        val printed = stdout.trim()
+        if (printed.isEmpty()) return false
+        val resultText = when (result) {
+            is JsonPrimitive -> if (result.isString) result.content else result.toString()
+            else -> result.toString()
+        }
+        if (printed == resultText) return true
+        if (result is JsonPrimitive) return false
+        return parseJsonContainer(printed) == result
+    }
+}
+
+private fun String.containsTraceError(traceError: String): Boolean {
+    val normalized = traceError.trim()
+    if (normalized.isEmpty()) return false
+    if (contains(normalized)) return true
+    val withoutCode = if (normalized.startsWith('[')) {
+        normalized.substringAfter("] ", missingDelimiterValue = normalized)
+    } else {
+        normalized
+    }
+    return withoutCode != normalized && withoutCode.isNotEmpty() && contains(withoutCode)
+}
+
+internal fun normalizeCodeModeLabel(
+    raw: String,
+    maxChars: Int = MAX_CODE_MODE_LABEL_CHARS,
+): String {
+    val normalized = raw.trim().replace(CODE_MODE_LABEL_WHITESPACE, " ")
+    if (normalized.length <= maxChars) return normalized
+    return normalized.take((maxChars - 1).coerceAtLeast(0)).trimEnd() + "…"
+}
+
+internal fun formatUnexpectedExitError(stderr: String, exitCode: Int?): String = buildString {
+    if (stderr.isBlank()) {
+        append("Process exited unexpectedly without returning a result")
+    } else {
+        append("Code execution exited without returning a result")
+    }
+    if (exitCode != null && exitCode != 0) {
+        append(" (exitCode=$exitCode)")
     }
 }
 
@@ -198,5 +269,12 @@ private fun String.limitTraceError(): String =
     if (length <= CODE_MODE_MAX_TRACE_ERROR_CHARS) {
         this
     } else {
-        take(CODE_MODE_MAX_TRACE_ERROR_CHARS) + "... [$length characters total]"
+        take(CODE_MODE_MAX_TRACE_ERROR_CHARS) + "... [$length chars]"
+    }
+
+private fun String.limitPayloadTraceError(): String =
+    if (length <= CODE_MODE_MAX_PAYLOAD_TRACE_ERROR_CHARS) {
+        this
+    } else {
+        take(CODE_MODE_MAX_PAYLOAD_TRACE_ERROR_CHARS).trimEnd() + "…"
     }

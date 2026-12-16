@@ -78,6 +78,7 @@ internal object CodeModeBridge {
     internal const val MAX_STDERR_CHARS = 16 * 1024
     internal const val MAX_SINGLE_TOOL_TEXT_CHARS = 512 * 1024
     private const val MAX_RPC_ERROR_MESSAGE_CHARS = 16 * 1024
+    private const val MAX_RPC_ERROR_HINT_CHARS = 4 * 1024
     private const val MAX_RPC_ERROR_DATA_CHARS = 64 * 1024
     private const val DEFAULT_SINGLE_CALL_TIMEOUT_MS = 30_000L
     private const val MIN_SINGLE_CALL_TIMEOUT_MS = 1_000L
@@ -527,16 +528,7 @@ internal object CodeModeBridge {
             )
         }
 
-        val fallbackError = buildString {
-            if (stderrText.isNotBlank()) {
-                append(stderrText)
-            } else {
-                append("Process exited unexpectedly without returning a result")
-            }
-            if (exitCode != null && exitCode != 0) {
-                append(" (exitCode=$exitCode)")
-            }
-        }
+        val fallbackError = formatUnexpectedExitError(stderrText, exitCode)
         return CodeModeExecutionResult(
             ok = false,
             language = language,
@@ -613,7 +605,9 @@ internal object CodeModeBridge {
             return rpcError(reqId, code = "invalid_arguments", message = "emit kind must be 'image' or 'file'")
         }
         val rawPath = frame["path"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val caption = frame["caption"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val caption = frame["caption"]?.jsonPrimitive?.contentOrNull?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let(::normalizeCodeModeLabel)
 
         val effectiveWsDir = workspaceDir?.takeIf { it.isNotBlank() }
             ?: return rpcError(
@@ -697,7 +691,9 @@ internal object CodeModeBridge {
     ): JsonObject {
         val toolName = frame["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
         val rawArgs = frame["args"] as? JsonObject ?: JsonObject(emptyMap())
-        val summary = frame["summary"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+        val rawSummary = frame["summary"]?.jsonPrimitive?.contentOrNull
+            ?.let(::normalizeCodeModeLabel)
+            ?.takeIf { it.isNotEmpty() }
 
         val tool = resolveAllowedTool(toolName, allowedTools)
             ?: return rpcError(
@@ -706,6 +702,12 @@ internal object CodeModeBridge {
                 message = "Tool '$toolName' is not available to stage inside $CODE_EXECUTE_TOOL_NAME.",
                 tool = toolName,
             )
+
+        // 默认摘要可由工具名还原（UI 已同样回退），不重复发给模型。
+        val defaultSummary = formatDisplayToolName(tool.name)
+        val summary = rawSummary
+            ?.takeUnless { it == defaultSummary || it == shortNameOf(tool.name) }
+            .orEmpty()
 
         val targetSchema = tool.parameters()
         val normalized = normalizeArgumentsForSchema(targetSchema, rawArgs)
@@ -746,7 +748,7 @@ internal object CodeModeBridge {
                     index = nextIdx,
                     name = tool.name,
                     arguments = args,
-                    summary = summary.ifBlank { formatStageDefaultSummary(tool.name) },
+                    summary = summary,
                     requiresApproval = requiresApproval,
                 )
             )
@@ -764,11 +766,6 @@ internal object CodeModeBridge {
                 put("requiresApproval", requiresApproval)
             })
         }
-    }
-
-    private fun formatStageDefaultSummary(toolName: String): String {
-        val (server, short) = parseMcpToolParts(toolName)
-        return if (server != null) "$server / $short" else short
     }
 
     private suspend fun handleToolCall(
@@ -886,7 +883,7 @@ internal object CodeModeBridge {
                 } else {
                     null
                 }
-                val shouldInspectStructuredError = tool.name.startsWith("mcp__") || tool.name in MemoryToolNames.WRITES
+                val shouldInspectStructuredError = tool.name.startsWith("mcp__")
                 val structuredErr = if (shouldInspectStructuredError) {
                     rawParsedJson?.let(::detectStructuredToolError)
                 } else {
@@ -1157,25 +1154,19 @@ internal object CodeModeBridge {
         put("type", "response")
         put("id", reqId)
         put("ok", false)
-        val boundedMsg = if (message.length > MAX_RPC_ERROR_MESSAGE_CHARS) {
-            message.take(MAX_RPC_ERROR_MESSAGE_CHARS) + "... [error truncated]"
-        } else {
-            message
-        }
-        val display = if (!hint.isNullOrBlank() && hint !in boundedMsg) {
-            "$boundedMsg\n[Hint] $hint"
-        } else {
-            boundedMsg
-        }
-        put("error", display)
+        put("error", message.boundRpcErrorText(MAX_RPC_ERROR_MESSAGE_CHARS, "... [error truncated]"))
         put("errorCode", code)
-        put("errorMessage", boundedMsg)
-        if (!hint.isNullOrBlank()) put("hint", hint)
+        if (!hint.isNullOrBlank()) {
+            put("hint", hint.boundRpcErrorText(MAX_RPC_ERROR_HINT_CHARS, "... [hint truncated]"))
+        }
         if (data != null && data.toString().length <= MAX_RPC_ERROR_DATA_CHARS) {
             put("data", data)
         }
         if (!tool.isNullOrBlank()) put("tool", tool)
     }
+
+    private fun String.boundRpcErrorText(maxChars: Int, marker: String): String =
+        if (length <= maxChars) this else take(maxChars) + marker
 
     internal fun buildLaunchCommand(
         language: CodeModeLanguage,

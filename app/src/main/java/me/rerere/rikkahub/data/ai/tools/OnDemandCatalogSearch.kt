@@ -164,6 +164,7 @@ internal fun searchCatalog(
     liveMetadata: Map<String, McpToolLocalMetadata> = emptyMap(),
     includeDependencies: Boolean = false,
     extraSynonyms: Map<String, List<String>> = emptyMap(),
+    queryOnlyDeferred: Boolean = false,
 ): SearchCatalogResult = searchCatalog(
     indexedCatalog = IndexedCatalog(catalog, cleanedCatalog),
     query = query,
@@ -174,6 +175,7 @@ internal fun searchCatalog(
     liveMetadata = liveMetadata,
     includeDependencies = includeDependencies,
     extraSynonyms = extraSynonyms,
+    queryOnlyDeferred = queryOnlyDeferred,
 )
 
 internal fun searchCatalog(
@@ -186,6 +188,7 @@ internal fun searchCatalog(
     liveMetadata: Map<String, McpToolLocalMetadata> = emptyMap(),
     includeDependencies: Boolean = false,
     extraSynonyms: Map<String, List<String>> = emptyMap(),
+    queryOnlyDeferred: Boolean = false,
 ): SearchCatalogResult {
     val serverFilter = servers.mapTo(HashSet()) { it.lowercase(Locale.ROOT) }
     val filteredIndexed = indexedCatalog.indexedEntries.filter { indexed ->
@@ -201,6 +204,11 @@ internal fun searchCatalog(
         true
     }
     val filteredCatalog = filteredIndexed.map { it.entry }
+    val queryCandidates = if (queryOnlyDeferred) {
+        filteredIndexed.filter { it.entry.deferred }
+    } else {
+        filteredIndexed
+    }
 
     val allMatched = LinkedHashMap<String, CatalogToolEntry>()
     val unmatchedNames = mutableListOf<UnmatchedToolName>()
@@ -226,7 +234,7 @@ internal fun searchCatalog(
                     emptyList()
                 }
                 val reason = if (ambiguous.isNotEmpty()) {
-                    "ambiguous: matches ${ambiguous.joinToString(", ")}; use the full tool name"
+                    "ambiguous: ${ambiguous.joinToString(", ")}; use full name"
                 } else if (unfiltered == null) {
                     "not_found"
                 } else {
@@ -239,7 +247,7 @@ internal fun searchCatalog(
                         else -> "filtered_out"
                     }
                 }
-                unmatchedNames += UnmatchedToolName(name = trimmed, reason = reason)
+                unmatchedNames += UnmatchedToolName(name = normalizeDisplayedToolQuery(trimmed), reason = reason)
             }
         }
     }
@@ -252,7 +260,7 @@ internal fun searchCatalog(
         val expandedTokens = expandCrossLingualTokens(rawLower, tokens, extraSynonyms)
         val cjkBigrams = extractCjkBigrams(rawLower)
 
-        val scored = filteredIndexed
+        val scored = queryCandidates
             .asSequence()
             .filter { it.entry.tool.name !in allMatched }
             .mapNotNull { indexed ->
@@ -273,8 +281,9 @@ internal fun searchCatalog(
         scored.forEach { (entry, _) -> allMatched[entry.tool.name] = entry }
     } else if (names.isEmpty()) {
         // 3. 若未给 query 也未给 names，按序返回延迟加载的工具列表
-        filteredCatalog
+        queryCandidates
             .asSequence()
+            .map { it.entry }
             .filter { it.deferred }
             .sortedBy { it.tool.name }
             .forEach { allMatched[it.tool.name] = it }

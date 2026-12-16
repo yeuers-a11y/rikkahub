@@ -5,7 +5,6 @@ import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
-import me.rerere.rikkahub.data.ai.tools.MemoryToolNames
 import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -98,13 +97,13 @@ class ChatLoadingIndicatorTest {
             deriveChatLoadingActivity(searchMsg, compressing = false, processingStatus = null).kind,
         )
 
-        val memoryMsg = UIMessage(
+        val recentChatsMsg = UIMessage(
             role = MessageRole.ASSISTANT,
-            parts = listOf(UIMessagePart.Tool(toolCallId = "2", toolName = MemoryToolNames.READ, input = "{}")),
+            parts = listOf(UIMessagePart.Tool(toolCallId = "2", toolName = "recent_chats", input = "{}")),
         )
         assertEquals(
             WorkingKind.RECALLING,
-            deriveChatLoadingActivity(memoryMsg, compressing = false, processingStatus = null).kind,
+            deriveChatLoadingActivity(recentChatsMsg, compressing = false, processingStatus = null).kind,
         )
 
         val serverSearchMsg = UIMessage(

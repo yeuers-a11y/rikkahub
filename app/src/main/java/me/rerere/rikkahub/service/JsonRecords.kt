@@ -2,9 +2,9 @@ package me.rerere.rikkahub.service
 
 import android.util.Log
 import kotlinx.serialization.KSerializer
+import me.rerere.rikkahub.data.files.writeFileAtomically
 import me.rerere.rikkahub.utils.JsonInstant
 import java.io.File
-import java.io.IOException
 
 private const val TAG = "JsonRecords"
 
@@ -24,12 +24,11 @@ internal class JsonRecords<T>(
         }
 
     fun save(record: T) {
-        dir.mkdirs()
-        // 先写临时文件再改名，写到一半被杀不会留下损坏的记录
         val target = fileOf(idOf(record))
-        val tmp = dir.resolve("${target.name}.tmp")
-        tmp.writeText(JsonInstant.encodeToString(serializer, record))
-        if (!tmp.renameTo(target)) throw IOException("Failed to save ${target.path}")
+        val encoded = JsonInstant.encodeToString(serializer, record).toByteArray(Charsets.UTF_8)
+        writeFileAtomically(target) { output ->
+            output.write(encoded)
+        }
     }
 
     fun delete(id: String) {

@@ -21,6 +21,9 @@ import kotlin.uuid.Uuid
 const val MCP_LIST_RESOURCES_TOOL_NAME = "mcp_list_resources"
 const val MCP_READ_RESOURCE_TOOL_NAME = "mcp_read_resource"
 
+private const val MAX_LIST_RESOURCES_OUTPUT_CHARS = 16 * 1024
+private const val MAX_RESOURCE_SERVER_ERROR_CHARS = 512
+
 /**
  * MCP resources 的读取工具：服务器在连接时声明了 resources 能力才提供。
  * 只读、可并发；读出来的大内容和其他工具输出一样进上下文索引。
@@ -66,7 +69,7 @@ internal fun createMcpResourceTools(
         putJsonArray("enum") { names.forEach { add(it) } }
         put(
             "description",
-            if (required) "MCP server that owns the resource." else "Only list this MCP server. Omit to list every server."
+            if (required) "MCP server" else "Limit to this server; omit for all."
         )
     }
 
@@ -74,19 +77,19 @@ internal fun createMcpResourceTools(
         Tool(
             name = MCP_LIST_RESOURCES_TOOL_NAME,
             description = """
-                List the resources (files, documents, records…) that connected MCP servers expose, with their URIs and
-                URI templates. Pass `query` to keep only matching entries. Read one with $MCP_READ_RESOURCE_TOOL_NAME.
+                List MCP resources (files, docs, records…) with URIs/templates.
+                `query` filters; read with $MCP_READ_RESOURCE_TOOL_NAME.
             """.trimIndent().replace("\n", " "),
             concurrencySafe = { true },
             parameters = {
                 InputSchema.Obj(
                     properties = buildJsonObject {
-                        put("server", serverProperty(required = false))
+                        if (names.size > 1) put("server", serverProperty(required = false))
                         putJsonObject("query") {
                             put("type", "string")
                             put(
                                 "description",
-                                "Optional keywords; keeps resources whose URI, name, title or description contains any of them (case-insensitive)."
+                                "Match URI/name/title/description (any keyword)."
                             )
                         }
                     },
@@ -98,28 +101,39 @@ internal fun createMcpResourceTools(
                 val requested = (params["server"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
                 val query = (params["query"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
                 val targets = if (requested != null) listOf(resolveServer(requested)) else serverIdsByName.toList()
+                val separators = ((targets.size - 1).coerceAtLeast(0)) * 2
+                val perServerBudget = ((MAX_LIST_RESOURCES_OUTPUT_CHARS - separators) / targets.size)
+                    .coerceAtLeast(1)
                 // map 是内联的，挂起调用要放在它里面，joinToString 的 lambda 不行
                 val text = targets.map { (name, id) ->
                     val listing = runCatching { listResources(id) }
                     listing.fold(
-                        onSuccess = { formatResourceListing(name, filterResourceListing(it, query)) },
+                        onSuccess = {
+                            formatResourceListing(
+                                serverName = name,
+                                listing = filterResourceListing(it, query),
+                                maxChars = perServerBudget,
+                            )
+                        },
                         onFailure = { error ->
                             if (error is kotlinx.coroutines.CancellationException) throw error
-                            "Server \"$name\": failed to list resources: ${error.message}"
+                            val reason = error.message?.takeIf { it.isNotBlank() }
+                                ?.take(MAX_RESOURCE_SERVER_ERROR_CHARS)
+                                ?: error.javaClass.simpleName
+                            "Server \"$name\": failed to list resources: $reason"
                         },
                     )
-                }.joinToString("\n\n")
+                }.joinToString("\n\n").take(MAX_LIST_RESOURCES_OUTPUT_CHARS)
                 listOf(UIMessagePart.Text(text))
             },
         ),
         Tool(
             name = MCP_READ_RESOURCE_TOOL_NAME,
             description = buildString {
-                append("Read an MCP resource by URI. Text is returned as is, images as images.")
+                append("Read MCP resource by URI; text/images preserved.")
                 if (saveTarget != null) {
                     append(
-                        " Pass `save_to` to write the resource into the workspace instead of returning it, then " +
-                            "process the file with shell tools (grep, jq…) without loading it into context."
+                        " `save_to` writes to workspace instead (process with shell; saves context)."
                     )
                 }
             },
@@ -128,12 +142,12 @@ internal fun createMcpResourceTools(
             parameters = {
                 InputSchema.Obj(
                     properties = buildJsonObject {
-                        put("server", serverProperty(required = true))
+                        if (names.size > 1) put("server", serverProperty(required = true))
                         putJsonObject("uri") {
                             put("type", "string")
                             put(
                                 "description",
-                                "Resource URI from $MCP_LIST_RESOURCES_TOOL_NAME, or a URI template with its placeholders filled in."
+                                "URI from $MCP_LIST_RESOURCES_TOOL_NAME, or a filled URI template."
                             )
                         }
                         if (saveTarget != null) {
@@ -141,9 +155,8 @@ internal fun createMcpResourceTools(
                                 put("type", "string")
                                 put(
                                     "description",
-                                    "Optional absolute path inside Rootfs to save the resource to (overwrites). " +
-                                        "Use the workspace directory shown in <workspace> for the workspace files area. Text only; " +
-                                        "multi-part resources are saved as a JSON array."
+                                    "Absolute path (overwrites), text only; use <workspace>. " +
+                                        "Multi-part saves as JSON array."
                                 )
                             }
                         }
@@ -193,9 +206,21 @@ internal fun filterResourceListing(listing: McpResourceListing, query: String): 
     )
 }
 
-/** 查询拆成关键词：按空白切开，去掉空串，小写 */
-internal fun catalogQueryTerms(query: String): List<String> =
-    query.lowercase(Locale.ROOT).split(Regex("\\s+")).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+private const val MAX_CATALOG_QUERY_TERMS = 24
+
+/**
+ * 查询拆成关键词：既保留空白分隔的原词，也复用工具输出索引的中英文分词，
+ * 让"请帮我找发票识别工具"这类没有空格的查询也能拆出可召回的中文二元词。
+ */
+internal fun catalogQueryTerms(query: String): List<String> {
+    val explicit = query.lowercase(Locale.ROOT)
+        .split(Regex("\\s+"))
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+    return (explicit + extractQueryTerms(query, keepSingleCjk = false, maxTerms = MAX_CATALOG_QUERY_TERMS))
+        .distinct()
+        .take(MAX_CATALOG_QUERY_TERMS)
+}
 
 /** 命中的关键词个数，0 表示不匹配 */
 internal fun matchedTermCount(terms: List<String>, vararg fields: String?): Int {

@@ -61,6 +61,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -86,6 +87,7 @@ import androidx.compose.ui.window.DialogProperties
 import dev.chrisbanes.haze.HazeState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Add01
@@ -144,6 +146,7 @@ fun ChatInput(
 
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
+    val scope = rememberCoroutineScope()
 
     fun sendMessage() {
         focusManager.clearFocus(force = true)
@@ -172,11 +175,13 @@ fun ChatInput(
                     transferableContent.consume { item ->
                         val uri = item.uri
                         if (uri != null) {
-                            state.addImages(
-                                filesManager.createChatFilesByContents(
-                                    listOf(uri)
+                            scope.launch {
+                                state.addImages(
+                                    filesManager.createChatFilesByContents(
+                                        listOf(uri)
+                                    )
                                 )
-                            )
+                            }
                         }
                         uri != null
                     }
@@ -186,8 +191,10 @@ fun ChatInput(
                     transferableContent.consume { item ->
                         val text = item.text?.toString()
                         if (text != null && text.length > settings.displaySetting.pasteLongTextThreshold) {
-                            val document = filesManager.createChatTextFile(text)
-                            state.addFiles(listOf(document))
+                            scope.launch {
+                                val document = filesManager.createChatTextFile(text)
+                                state.addFiles(listOf(document))
+                            }
                             true
                         } else {
                             false

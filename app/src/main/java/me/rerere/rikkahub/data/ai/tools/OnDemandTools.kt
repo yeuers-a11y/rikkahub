@@ -16,7 +16,9 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
+import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.limitContext
 import me.rerere.rikkahub.data.ai.mcp.McpToolLocalMetadata
 import me.rerere.rikkahub.utils.JsonInstant
 import java.util.Locale
@@ -40,9 +42,34 @@ private const val DEFAULT_FULL_LIMIT = 10
 
 private const val MAX_FULL_LIMIT = 25
 
+private const val COMPACT_DESCRIPTION_MAX_CHARS = 800
+
+private const val COMPACT_MAX_PARAM_NOTES = 12
+
 private const val RECENT_MISS_RING_SIZE = 3
 
 private const val RECENT_MISS_TTL_MS = 3 * 60 * 1000L
+
+private const val SEARCH_COMPACT_PAYLOAD_BUDGET_CHARS = 16 * 1024
+
+private const val SEARCH_NON_COMPACT_PAYLOAD_BUDGET_CHARS = 24 * 1024
+
+private const val SEARCH_SERVER_INSTRUCTIONS_BUDGET_CHARS = 4 * 1024
+
+private const val MAX_UNMATCHED_NAMES_IN_PAYLOAD = 20
+
+private data class CompactResultBudget(
+    val descriptionChars: Int,
+    val paramNoteCount: Int,
+)
+
+private val COMPACT_RESULT_BUDGETS = listOf(
+    CompactResultBudget(COMPACT_DESCRIPTION_MAX_CHARS, COMPACT_MAX_PARAM_NOTES),
+    CompactResultBudget(400, 8),
+    CompactResultBudget(200, 5),
+    CompactResultBudget(80, 3),
+    CompactResultBudget(0, 0),
+)
 
 private data class MissedQuery(
     val query: String,
@@ -75,6 +102,7 @@ internal fun createOnDemandTools(
             metadata: McpToolLocalMetadata?
         ) -> Boolean
     )? = null,
+    deliveredServerInstructions: MutableSet<String> = mutableSetOf(),
 ): List<Tool> {
     val deferredEntries = catalog.filter { it.deferred }
     if (deferredEntries.isEmpty()) return emptyList()
@@ -161,6 +189,7 @@ internal fun createOnDemandTools(
             onQueryExecuted = ::recordRecentQuery,
             onExactNamesResolved = ::autoPersistAliasesForResolvedTools,
             catalogExtras = catalogExtras?.takeUnless { it.isEmpty },
+            deliveredServerInstructions = deliveredServerInstructions,
         ),
         buildCallToolTool(
             state = state,
@@ -176,11 +205,24 @@ internal fun createOnDemandTools(
     )
 }
 
-internal fun matchesPinnedToolPattern(entry: CatalogToolEntry, patterns: List<String>): Boolean {
+internal fun matchesPinnedToolPattern(entry: CatalogToolEntry, patterns: List<String>): Boolean =
+    matchesPinnedToolPattern(
+        fullToolName = entry.tool.name,
+        shortName = entry.shortName,
+        server = entry.server,
+        patterns = patterns,
+    )
+
+internal fun matchesPinnedToolPattern(
+    fullToolName: String,
+    shortName: String,
+    server: String?,
+    patterns: List<String>,
+): Boolean {
     if (patterns.isEmpty()) return false
-    val fullLower = entry.tool.name.lowercase(Locale.ROOT)
-    val shortLower = entry.shortName.lowercase(Locale.ROOT)
-    val serverLower = entry.server?.lowercase(Locale.ROOT).orEmpty()
+    val fullLower = fullToolName.lowercase(Locale.ROOT)
+    val shortLower = shortName.lowercase(Locale.ROOT)
+    val serverLower = server?.lowercase(Locale.ROOT).orEmpty()
 
     for (raw in patterns) {
         val pattern = raw.trim().lowercase(Locale.ROOT)
@@ -214,6 +256,7 @@ private fun buildSearchToolsTool(
     onQueryExecuted: (query: String, matched: List<CatalogToolEntry>, totalMatched: Int) -> Unit,
     onExactNamesResolved: suspend (List<CatalogToolEntry>) -> Unit,
     catalogExtras: McpCatalogExtras? = null,
+    deliveredServerInstructions: MutableSet<String> = mutableSetOf(),
 ): Tool {
     val catalogPrompt = buildDeferredCatalogPrompt(
         deferredIndexed = state.deferredIndexed,
@@ -222,12 +265,9 @@ private fun buildSearchToolsTool(
     return Tool(
         name = SEARCH_TOOLS_NAME,
         description = """
-            Search available deferred tools or fetch their parameter schemas before calling them.
-            Prefer `names` for exact lookup (defaults to `compact` typed signatures + auto-expanding prerequisite dependencies, saving ~70% tokens; pass `detail="full"` for raw JSON Schema).
-            Use `query` for keyword search across names, servers, aliases/tags, descriptions, and parameters (defaults to `summary` with concise signatures).
-            Supports `servers` filtering, strict `read_only` filtering (fail-closed), `include_dependencies`, and `detail` ("summary" | "compact" | "full").
+            Search deferred tools or fetch schemas. Prefer exact `names` for known tools and `query` for discovery; parameters define defaults, filters, and detail.
         """.trimIndent().replace("\n", " ") + if (catalogExtras != null) {
-            " A `query` also matches MCP resources and MCP skills, returned under `resources` / `skills`."
+            " `query` also matches MCP resources/skills under `resources`/`skills`."
         } else {
             ""
         },
@@ -239,7 +279,7 @@ private fun buildSearchToolsTool(
                         put("type", "string")
                         put(
                             "description",
-                            "Optional keywords (Chinese or English) to search tools by name, server, tags, description, or parameters"
+                            "ZH/EN keywords for names, servers, tags, descriptions, parameters"
                         )
                     })
                     put("names", buildJsonObject {
@@ -247,7 +287,7 @@ private fun buildSearchToolsTool(
                         put("items", buildJsonObject { put("type", "string") })
                         put(
                             "description",
-                            "Optional list of exact tool names to fetch signatures/schemas for (e.g. [\"mcp__github__list_issues\"])"
+                            "Exact names, e.g. [\"mcp__github__list_issues\"]"
                         )
                     })
                     put("servers", buildJsonObject {
@@ -255,14 +295,14 @@ private fun buildSearchToolsTool(
                         put("items", buildJsonObject { put("type", "string") })
                         put(
                             "description",
-                            "Optional list of server names to restrict search scope (e.g. [\"Finance\", \"OCR\"])"
+                            "Server filter, e.g. [\"Finance\", \"OCR\"]"
                         )
                     })
                     put("read_only", buildJsonObject {
                         put("type", "boolean")
                         put(
                             "description",
-                            "When true, strictly keep only tools identified as read-only without approval requirements (excludes mutating, destructive, and unknown-access tools)"
+                            "Read-only, no approval"
                         )
                     })
                     put("detail", buildJsonObject {
@@ -274,21 +314,22 @@ private fun buildSearchToolsTool(
                         })
                         put(
                             "description",
-                            "Response detail level: 'summary' (default for query/browse), 'compact' (default for names, typed signature + concise param notes), or 'full' (complete raw JSON Schema)"
+                            "summary (query default) | compact (names default) | full (+ JSON Schema)"
                         )
                     })
                     put("include_dependencies", buildJsonObject {
                         put("type", "boolean")
                         put(
                             "description",
-                            "Whether to automatically expand prerequisite dependency tools (depth <= 2). Defaults to true when `names` is provided, false for `query`."
+                            "Prerequisites (depth <=2); default true for `names`, false for `query`."
                         )
                     })
                     put("limit", buildJsonObject {
                         put("type", "integer")
                         put(
                             "description",
-                            "Maximum number of primary tools to return. Summary defaults to $DEFAULT_SUMMARY_LIMIT (max $MAX_SUMMARY_LIMIT); compact defaults to $DEFAULT_COMPACT_LIMIT (max $MAX_COMPACT_LIMIT); full defaults to $DEFAULT_FULL_LIMIT (max $MAX_FULL_LIMIT)."
+                            "Max primary tools; defaults/max: summary $DEFAULT_SUMMARY_LIMIT/$MAX_SUMMARY_LIMIT, " +
+                                "compact $DEFAULT_COMPACT_LIMIT/$MAX_COMPACT_LIMIT, full $DEFAULT_FULL_LIMIT/$MAX_FULL_LIMIT."
                         )
                     })
                 },
@@ -335,6 +376,7 @@ private fun buildSearchToolsTool(
                 liveMetadata = state.liveMetadata,
                 includeDependencies = includeDependencies,
                 extraSynonyms = state.synonymMap,
+                queryOnlyDeferred = true,
             )
             val matched = searchResult.entries
             if (query.isNotBlank()) {
@@ -344,8 +386,25 @@ private fun buildSearchToolsTool(
                 onExactNamesResolved(primaryResolved)
             }
 
+            val unseenInstructions = LinkedHashMap<String, String>()
+            val reusedInstructions = mutableListOf<String>()
+            searchResult.serverInstructions.forEach { (server, instruction) ->
+                if (serverInstructionDeliveryKey(server, instruction) in deliveredServerInstructions) {
+                    reusedInstructions += server
+                } else {
+                    unseenInstructions[server] = instruction
+                }
+            }
+            val payloadSearchResult = if (reusedInstructions.isEmpty()) {
+                searchResult
+            } else {
+                searchResult.copy(
+                    serverInstructions = unseenInstructions,
+                    reusedServerInstructions = reusedInstructions.sorted(),
+                )
+            }
             val payload = formatSearchCatalogPayload(
-                searchResult = searchResult,
+                searchResult = payloadSearchResult,
                 totalDeferred = deferredEntries.size,
                 detail = detail,
                 indexedCatalog = state.indexedCatalog,
@@ -358,7 +417,25 @@ private fun buildSearchToolsTool(
             } else {
                 null
             }
-            val merged = if (extra != null) JsonObject(payload + extra) else payload
+            val merged = if (extra != null) {
+                val combined = JsonObject(payload + extra)
+                if (combined.toString().length <= MAX_TOOL_OUTPUT_CHARS) {
+                    combined
+                } else {
+                    JsonObject(payload + ("extrasOmitted" to JsonPrimitive(true)))
+                }
+            } else {
+                payload
+            }
+            val emittedInstructions = merged["serverInstructions"] as? JsonObject
+            if (emittedInstructions != null) {
+                emittedInstructions.forEach { (server, value) ->
+                    val emitted = (value as? JsonPrimitive)?.contentOrNull ?: return@forEach
+                    if (unseenInstructions[server] == emitted) {
+                        deliveredServerInstructions += serverInstructionDeliveryKey(server, emitted)
+                    }
+                }
+            }
             listOf(UIMessagePart.Text(merged.toString()))
         },
     )
@@ -372,36 +449,208 @@ internal fun formatSearchCatalogPayload(
     liveMetadata: Map<String, McpToolLocalMetadata>,
     query: String = "",
 ): JsonObject {
-    val matched = searchResult.entries
-    val primaryReturned = matched.count { it.tool.name !in searchResult.dependencyOf }
-    val moreAvailable = searchResult.totalMatched > primaryReturned
+    if (detail != SearchDetailMode.COMPACT) {
+        return formatBoundedSearchCatalogPayload(
+            searchResult = searchResult,
+            totalDeferred = totalDeferred,
+            detail = detail,
+            indexedCatalog = indexedCatalog,
+            liveMetadata = liveMetadata,
+            query = query,
+        )
+    }
 
+    val matched = searchResult.entries
+    var payload: JsonObject? = null
+    var detailTrimmed = false
+    var omittedTools = 0
+
+    fun render(budget: CompactResultBudget, entries: List<CatalogToolEntry>): JsonObject =
+        buildSearchCatalogPayload(
+            searchResult = searchResult,
+            totalDeferred = totalDeferred,
+            detail = detail,
+            indexedCatalog = indexedCatalog,
+            liveMetadata = liveMetadata,
+            query = query,
+            compactBudget = budget,
+            entries = entries,
+        )
+
+    for ((index, budget) in COMPACT_RESULT_BUDGETS.withIndex()) {
+        val candidate = render(budget, matched)
+        payload = candidate
+        if (index > 0) detailTrimmed = true
+        if (candidate.toString().length <= SEARCH_COMPACT_PAYLOAD_BUDGET_CHARS) break
+    }
+
+    if (payload!!.toString().length > SEARCH_COMPACT_PAYLOAD_BUDGET_CHARS) {
+        val minimal = COMPACT_RESULT_BUDGETS.last()
+        for (count in matched.size - 1 downTo 0) {
+            val candidate = render(minimal, matched.take(count))
+            if (candidate.toString().length <= SEARCH_COMPACT_PAYLOAD_BUDGET_CHARS) {
+                payload = candidate
+                detailTrimmed = true
+                omittedTools = matched.size - count
+                break
+            }
+        }
+    }
+
+    var result = payload!!
+    if (result.toString().length > SEARCH_COMPACT_PAYLOAD_BUDGET_CHARS) {
+        result = buildSearchCatalogPayload(
+            searchResult = searchResult,
+            totalDeferred = totalDeferred,
+            detail = detail,
+            indexedCatalog = indexedCatalog,
+            liveMetadata = liveMetadata,
+            query = query,
+            compactBudget = COMPACT_RESULT_BUDGETS.last(),
+            entries = emptyList(),
+            includeServerInstructions = false,
+        )
+        detailTrimmed = true
+        omittedTools = matched.size
+    }
+
+    if (!detailTrimmed && omittedTools == 0) return result
+    return JsonObject(
+        result + buildMap {
+            if (detailTrimmed) put("detailTrimmed", JsonPrimitive(true))
+            if (omittedTools > 0) {
+                put("toolsOmitted", JsonPrimitive(omittedTools))
+                put("hint", JsonPrimitive("Payload capped; narrow query or lower limit."))
+            }
+        }
+    )
+}
+
+private fun formatBoundedSearchCatalogPayload(
+    searchResult: SearchCatalogResult,
+    totalDeferred: Int,
+    detail: SearchDetailMode,
+    indexedCatalog: IndexedCatalog,
+    liveMetadata: Map<String, McpToolLocalMetadata>,
+    query: String,
+): JsonObject {
+    fun render(entries: List<CatalogToolEntry>, includeServerInstructions: Boolean = true): JsonObject =
+        buildSearchCatalogPayload(
+            searchResult = searchResult,
+            totalDeferred = totalDeferred,
+            detail = detail,
+            indexedCatalog = indexedCatalog,
+            liveMetadata = liveMetadata,
+            query = query,
+            compactBudget = null,
+            entries = entries,
+            includeServerInstructions = includeServerInstructions,
+        )
+
+    var payload = render(searchResult.entries)
+    if (payload.toString().length <= SEARCH_NON_COMPACT_PAYLOAD_BUDGET_CHARS) return payload
+
+    var returned = 0
+    var requestedDetail: String? = null
+    var fitted: JsonObject? = null
+    for (count in searchResult.entries.size downTo 1) {
+        val candidate = render(searchResult.entries.take(count))
+        if (candidate.toString().length <= SEARCH_NON_COMPACT_PAYLOAD_BUDGET_CHARS) {
+            fitted = candidate
+            returned = count
+            break
+        }
+    }
+
+    if (fitted == null && searchResult.entries.isNotEmpty()) {
+        val compactFallback = buildSearchCatalogPayload(
+            searchResult = searchResult,
+            totalDeferred = totalDeferred,
+            detail = SearchDetailMode.COMPACT,
+            indexedCatalog = indexedCatalog,
+            liveMetadata = liveMetadata,
+            query = query,
+            compactBudget = COMPACT_RESULT_BUDGETS.last(),
+            entries = searchResult.entries.take(1),
+        )
+        if (compactFallback.toString().length <= SEARCH_NON_COMPACT_PAYLOAD_BUDGET_CHARS) {
+            fitted = compactFallback
+            returned = 1
+            requestedDetail = detail.wireName
+        }
+    }
+
+    if (fitted == null) {
+        payload = render(emptyList(), includeServerInstructions = false)
+        returned = 0
+    } else {
+        payload = fitted
+    }
+
+    val omittedTools = searchResult.entries.size - returned
+    return JsonObject(
+        payload + buildMap {
+            put("detailTrimmed", JsonPrimitive(true))
+            requestedDetail?.let { put("requestedDetail", JsonPrimitive(it)) }
+            if (omittedTools > 0) {
+                put("toolsOmitted", JsonPrimitive(omittedTools))
+                put("hint", JsonPrimitive("Payload capped; narrow query or lower limit."))
+            }
+        }
+    )
+}
+
+private fun buildSearchCatalogPayload(
+    searchResult: SearchCatalogResult,
+    totalDeferred: Int,
+    detail: SearchDetailMode,
+    indexedCatalog: IndexedCatalog,
+    liveMetadata: Map<String, McpToolLocalMetadata>,
+    query: String,
+    compactBudget: CompactResultBudget?,
+    entries: List<CatalogToolEntry>,
+    includeServerInstructions: Boolean = true,
+): JsonObject {
     return buildJsonObject {
         put("totalDeferred", totalDeferred)
         put("matchedTotal", searchResult.totalMatched)
-        put("returned", matched.size)
-        put("matchedCount", matched.size)
-        put("moreAvailable", moreAvailable)
         put("detail", detail.wireName)
-        if (searchResult.serverInstructions.isNotEmpty()) {
-            put("serverInstructions", buildJsonObject {
-                searchResult.serverInstructions.forEach { (server, text) ->
-                    put(server, text)
-                }
+        if (includeServerInstructions) {
+            val (instructions, truncated) = fitServerInstructions(searchResult.serverInstructions)
+            if (instructions.isNotEmpty()) {
+                put("serverInstructions", buildJsonObject {
+                    instructions.forEach { (server, text) ->
+                        put(server, text)
+                    }
+                })
+            }
+            if (truncated) {
+                put("serverInstructionsTruncated", true)
+            }
+        } else {
+            put("serverInstructionsOmitted", true)
+        }
+        if (searchResult.reusedServerInstructions.isNotEmpty()) {
+            put("serverInstructionsReused", buildJsonArray {
+                searchResult.reusedServerInstructions.forEach { add(JsonPrimitive(it)) }
             })
         }
         if (searchResult.unmatchedNames.isNotEmpty()) {
+            val displayed = searchResult.unmatchedNames.take(MAX_UNMATCHED_NAMES_IN_PAYLOAD)
             put("unmatchedNames", buildJsonArray {
-                searchResult.unmatchedNames.forEach { item ->
+                displayed.forEach { item ->
                     add(buildJsonObject {
                         put("name", item.name)
                         put("reason", item.reason)
                     })
                 }
             })
+            if (searchResult.unmatchedNames.size > displayed.size) {
+                put("unmatchedNamesOmitted", searchResult.unmatchedNames.size - displayed.size)
+            }
         }
         put("tools", buildJsonArray {
-            matched.forEach { entry ->
+            entries.forEach { entry ->
                 val indexed = indexedCatalog.indexedByName[entry.tool.name]
                 add(
                     entry.toResultJson(
@@ -409,17 +658,78 @@ internal fun formatSearchCatalogPayload(
                         indexed = indexed,
                         localMetadata = liveMetadata[entry.tool.name],
                         includedAsDependencyOf = searchResult.dependencyOf[entry.tool.name].orEmpty(),
+                        compactBudget = compactBudget,
                     )
                 )
             }
         })
-        if (matched.isEmpty() && query.isNotBlank()) {
+        if (entries.isEmpty() && query.isNotBlank()) {
             put(
                 "hint",
-                "No tools matched '$query'. Try English/broader keywords, relax `servers`/`read_only` filters, check <available_mcp_tools> and fetch with `names`, then save aliases via `$ANNOTATE_TOOL_NAME` for future queries."
+                "No match for '${normalizeDisplayedToolQuery(query)}'. Try broader/English terms or relax filters; " +
+                    "see <available_mcp_tools>, then save aliases via `$ANNOTATE_TOOL_NAME`."
             )
         }
     }
+}
+
+private fun fitServerInstructions(
+    instructions: Map<String, String>,
+): Pair<Map<String, String>, Boolean> {
+    if (instructions.isEmpty()) return emptyMap<String, String>() to false
+    val sorted = instructions.toSortedMap()
+    val perServerLimit = SEARCH_SERVER_INSTRUCTIONS_BUDGET_CHARS / sorted.size
+    if (perServerLimit <= 0) return emptyMap<String, String>() to true
+
+    var truncated = false
+    val fitted = sorted.mapValues { (_, text) ->
+        if (text.length <= perServerLimit) {
+            text
+        } else {
+            truncated = true
+            text.take(perServerLimit - 1).trimEnd() + "…"
+        }
+    }
+    return fitted to truncated
+}
+
+internal fun serverInstructionDeliveryKey(server: String, instruction: String): String =
+    "$server\u0000$instruction"
+
+/**
+ * 从活跃对话历史里找出已经完整返回给模型的 server instructions。
+ * 分支切换、重新生成或压缩后旧工具结果不在上下文里，这里不会误判为已送达；
+ * 曾经被截断的指令也不会被标记，确保模型能重新拿到完整内容。
+ */
+internal fun collectDeliveredServerInstructions(
+    messages: List<UIMessage>,
+    contextMessageLimit: Int = 0,
+): MutableSet<String> {
+    val delivered = HashSet<String>()
+    for (message in messages.limitContext(contextMessageLimit)) {
+        for (tool in message.getTools()) {
+            if (tool.toolName != SEARCH_TOOLS_NAME || !tool.isExecuted) continue
+            val text = tool.output
+                .filterIsInstance<UIMessagePart.Text>()
+                .joinToString("\n") { it.text }
+                .trim()
+            if (text.isEmpty()) continue
+            val payload = runCatching {
+                JsonInstant.parseToJsonElement(text) as? JsonObject
+            }.getOrNull() ?: continue
+            if ((payload["serverInstructionsTruncated"] as? JsonPrimitive)?.booleanOrNull == true) {
+                continue
+            }
+            val instructions = payload["serverInstructions"] as? JsonObject ?: continue
+            for ((server, value) in instructions) {
+                val instruction = (value as? JsonPrimitive)?.contentOrNull ?: continue
+                if (instruction.isNotEmpty()) {
+                    delivered += serverInstructionDeliveryKey(server, instruction)
+                }
+            }
+        }
+    }
+    return delivered
 }
 
 internal fun coerceArgumentsObject(element: JsonElement): JsonObject = when (element) {
@@ -442,6 +752,7 @@ private fun CatalogToolEntry.toResultJson(
     indexed: IndexedCatalog.IndexedEntry?,
     localMetadata: McpToolLocalMetadata?,
     includedAsDependencyOf: List<String> = emptyList(),
+    compactBudget: CompactResultBudget? = null,
 ): JsonObject = buildJsonObject {
     val cleanedDescription = indexed?.cleanedDescription ?: tool.description
     val requiresApproval = indexed?.requiresApproval
@@ -449,11 +760,12 @@ private fun CatalogToolEntry.toResultJson(
     val accessKind = indexed?.accessKind ?: classifyToolAccess(this@toResultJson, requiresApproval)
     val schema = tool.parameters()
     val compactSchema = indexed?.compactSchema ?: formatCompactSchema(schema)
+    val implicitlyNamespaced = server?.let { tool.name.startsWith("mcp__${it}__") } == true
 
     put("name", tool.name)
-    server?.let { put("server", it) }
-    put("shortName", shortName)
-    put("deferred", deferred)
+    if (!implicitlyNamespaced) server?.let { put("server", it) }
+    if (!implicitlyNamespaced && shortName != tool.name) put("shortName", shortName)
+    if (!deferred) put("deferred", false)
 
     if (requiresApproval) put("requiresApproval", true)
     if (includedAsDependencyOf.isNotEmpty()) {
@@ -463,7 +775,7 @@ private fun CatalogToolEntry.toResultJson(
     }
 
     when (accessKind) {
-        ToolAccessKind.READ_ONLY -> put("readOnly", true)
+        ToolAccessKind.READ_ONLY -> Unit
         ToolAccessKind.MUTATING -> put("mutating", true)
         ToolAccessKind.DESTRUCTIVE -> {
             put("mutating", true)
@@ -475,7 +787,6 @@ private fun CatalogToolEntry.toResultJson(
     val summary = localMetadata?.summary?.trim()?.takeIf { it.isNotEmpty() }
         ?: indexed?.defaultSummary
         ?: resolveStaticSummary(this@toResultJson, cleanedDescription)
-    if (summary.isNotBlank()) put("summary", summary)
 
     val mergedTags = buildMergedTags(this@toResultJson, localMetadata)
     if (mergedTags.isNotEmpty()) {
@@ -491,24 +802,35 @@ private fun CatalogToolEntry.toResultJson(
 
     when (detail) {
         SearchDetailMode.SUMMARY -> {
+            if (summary.isNotBlank()) put("summary", summary)
             put("signature", compactSchema.signature)
-            val required = (schema as? InputSchema.Obj)?.required.orEmpty()
-            if (required.isNotEmpty()) {
-                put("requiredParams", buildJsonArray { required.forEach { add(JsonPrimitive(it)) } })
-            }
         }
         SearchDetailMode.COMPACT -> {
-            if (cleanedDescription.isNotBlank()) put("description", cleanedDescription)
+            val descriptionLimit = compactBudget?.descriptionChars ?: COMPACT_DESCRIPTION_MAX_CHARS
+            val description = if (cleanedDescription.isNotBlank() && descriptionLimit > 0) {
+                cleanedDescription.limitPromptText(descriptionLimit)
+            } else {
+                ""
+            }
+            if (description.isNotEmpty()) {
+                put("description", description)
+                if (description.length < cleanedDescription.length) put("descriptionTruncated", true)
+            }
+            if (summary.isNotBlank() && summary !in description) put("summary", summary)
             put("signature", compactSchema.signature)
-            if (compactSchema.paramNotes.isNotEmpty()) {
+            val maxParamNotes = compactBudget?.paramNoteCount ?: COMPACT_MAX_PARAM_NOTES
+            val retainedNotes = compactSchema.paramNotes.entries.take(maxParamNotes)
+            if (retainedNotes.isNotEmpty()) {
                 put("paramNotes", buildJsonObject {
-                    compactSchema.paramNotes.forEach { (k, v) -> put(k, v) }
+                    retainedNotes.forEach { (k, v) -> put(k, v) }
                 })
             }
+            val omittedNotes = compactSchema.paramNotes.size - retainedNotes.size
+            if (omittedNotes > 0) put("omittedParamNotes", omittedNotes)
         }
         SearchDetailMode.FULL -> {
             if (cleanedDescription.isNotBlank()) put("description", cleanedDescription)
-            put("signature", compactSchema.signature)
+            if (summary.isNotBlank() && summary !in cleanedDescription) put("summary", summary)
             when (schema) {
                 is InputSchema.Obj -> put(
                     "parameters",
@@ -532,19 +854,25 @@ private fun CatalogToolEntry.toResultJson(
     }
 }
 
+private fun String.limitPromptText(maxChars: Int): String {
+    if (length <= maxChars) return this
+    return take(maxChars - 1).trimEnd() + "…"
+}
+
 internal fun buildUnknownToolError(name: String, candidates: IndexedCatalog): String {
     val ambiguous = ambiguousToolCandidates(name, candidates.catalog)
+    val displayedName = normalizeDisplayedToolQuery(name)
     if (ambiguous.isNotEmpty()) {
-        return "Tool name '$name' is ambiguous: it matches ${ambiguous.joinToString(", ")}. Call it by its full name."
+        return "Ambiguous tool '$displayedName': matches ${ambiguous.joinToString(", ")}; use full name."
     }
     val suggestions = searchCatalog(candidates, query = name, names = emptyList(), limit = 5)
         .entries
         .map { it.tool.name }
     return if (suggestions.isNotEmpty()) {
-        "Tool '$name' not found. Did you mean: ${suggestions.joinToString(
+        "Tool '$displayedName' not found. Did you mean: ${suggestions.joinToString(
             ", "
-        )}? Use $SEARCH_TOOLS_NAME to inspect available tools."
+        )}? Use $SEARCH_TOOLS_NAME."
     } else {
-        "Tool '$name' not found. Use $SEARCH_TOOLS_NAME to inspect available tools."
+        "Tool '$displayedName' not found. Use $SEARCH_TOOLS_NAME."
     }
 }

@@ -184,4 +184,108 @@ class StagedActionExecutorTest {
 
         assertEquals(Status.INTERRUPTED, executor.executionResults.value[batchKey]!![0]!!.status)
     }
+
+    @Test
+    fun `notice keeps statuses distinct and normalizes fields`() {
+        val notice = buildStagedActionNotice(
+            listOf(
+                StagedToolAction(
+                    index = 0,
+                    name = "write_file",
+                    summary = "first\n  action",
+                ) to StagedActionExecutionItemState(
+                    index = 0,
+                    status = Status.SUCCEEDED,
+                    outputPreview = "ok\nline",
+                ),
+                StagedToolAction(
+                    index = 1,
+                    name = "delete_file",
+                    summary = "second\tstaged",
+                ) to StagedActionExecutionItemState(
+                    index = 1,
+                    status = Status.FAILED,
+                    error = "boom\nstack",
+                ),
+                StagedToolAction(
+                    index = 2,
+                    name = "apply_patch",
+                    summary = "third\nline",
+                ) to StagedActionExecutionItemState(
+                    index = 2,
+                    status = Status.INTERRUPTED,
+                    error = "result\nunknown",
+                ),
+            )
+        )
+
+        val text = notice.text
+        assertTrue(text.contains("User confirmed 3 staged action(s): 1 succeeded, 1 failed, 1 interrupted."))
+        assertTrue(text.contains("- #0 `write_file` (first action) succeeded: ok line"))
+        assertTrue(text.contains("- #1 `delete_file` (second staged) failed: boom stack"))
+        assertTrue(text.contains("- #2 `apply_patch` (third line) interrupted: result unknown"))
+        assertFalse(text.contains("failed: result unknown"))
+        assertFalse(text.contains("Details omitted"))
+        assertTrue(text.contains("Unselected staged actions were not run. Do not repeat succeeded actions."))
+    }
+
+    @Test
+    fun `notice budget prioritizes failures and truncates large fields`() {
+        val huge = "x".repeat(12_000)
+        val executed = buildList {
+            repeat(120) { index ->
+                add(
+                    StagedToolAction(
+                        index = index,
+                        name = "tool_$index",
+                        summary = "summary $huge",
+                    ) to StagedActionExecutionItemState(
+                        index = index,
+                        status = Status.SUCCEEDED,
+                        outputPreview = huge,
+                    )
+                )
+            }
+            add(
+                StagedToolAction(
+                    index = 120,
+                    name = "critical_write",
+                    summary = huge,
+                ) to StagedActionExecutionItemState(
+                    index = 120,
+                    status = Status.FAILED,
+                    error = "root cause $huge",
+                )
+            )
+            add(
+                StagedToolAction(
+                    index = 121,
+                    name = "uncertain_delete",
+                    summary = huge,
+                ) to StagedActionExecutionItemState(
+                    index = 121,
+                    status = Status.INTERRUPTED,
+                    error = "result unknown $huge",
+                )
+            )
+        }
+
+        val first = buildStagedActionNotice(executed)
+        val second = buildStagedActionNotice(executed)
+
+        assertEquals(first.text, second.text)
+        assertTrue(first.text.length <= STAGED_ACTION_NOTICE_BUDGET_CHARS)
+        assertTrue(
+            first.text.contains(
+                "User confirmed 122 staged action(s): 120 succeeded, 1 failed, 1 interrupted."
+            )
+        )
+        assertTrue(first.text.contains("`critical_write`"))
+        assertTrue(first.text.contains("`uncertain_delete`"))
+        assertTrue(first.text.contains("root cause x"))
+        assertTrue(first.text.contains("result unknown x"))
+        assertTrue(first.text.contains("Details omitted for"))
+        assertTrue(first.text.contains("…"))
+        assertFalse(first.text.contains(huge))
+    }
 }

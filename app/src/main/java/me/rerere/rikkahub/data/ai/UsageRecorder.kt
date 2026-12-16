@@ -26,7 +26,6 @@ enum class UsageSource {
     TITLE,
     SUGGESTION,
     TRANSLATION,
-    MEMORY,
     OCR,
 }
 

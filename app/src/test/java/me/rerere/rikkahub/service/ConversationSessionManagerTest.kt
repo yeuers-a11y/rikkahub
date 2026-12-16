@@ -7,6 +7,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -23,7 +24,7 @@ import org.junit.Test
 import kotlin.uuid.Uuid
 
 class ConversationSessionManagerTest {
-    private class Rig {
+    private class Rig(idleTimeoutMs: Long = 5_000L) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
         val completions = mutableListOf<ConversationSession>()
         val manager = ConversationSessionManager(
@@ -31,11 +32,63 @@ class ConversationSessionManagerTest {
             store = FakeConversationStore(),
             createInitialConversation = { Conversation.ofId(it) },
             onGenerationFinished = { session, _ -> completions.add(session) },
+            idleTimeoutMs = idleTimeoutMs,
         )
 
         fun close() {
             manager.cleanup()
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun `released session is reclaimed after idle timeout`() = runBlocking {
+        val rig = Rig(idleTimeoutMs = 20)
+        try {
+            val id = Uuid.random()
+            val session = rig.manager.acquire(id)
+            rig.manager.release(id)
+            withTimeout(2_000) {
+                while (rig.manager.get(id) === session) delay(5)
+            }
+            assertNull(rig.manager.get(id))
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test
+    fun `query-created session is reclaimed when nobody acquires it`() = runBlocking {
+        val rig = Rig(idleTimeoutMs = 20)
+        try {
+            val id = Uuid.random()
+            rig.manager.getConversationFlow(id)
+            val created = requireNotNull(rig.manager.get(id))
+            withTimeout(2_000) {
+                while (rig.manager.get(id) === created) delay(5)
+            }
+            assertNull(rig.manager.get(id))
+        } finally {
+            rig.close()
+        }
+    }
+
+    @Test
+    fun `flow lookup stays alive while its owner holds a reference`() = runBlocking {
+        val rig = Rig(idleTimeoutMs = 20)
+        try {
+            val id = Uuid.random()
+            rig.manager.getConversationFlow(id)
+            val session = rig.manager.acquire(id)
+            delay(80)
+            assertSame(session, rig.manager.get(id))
+            rig.manager.release(id)
+            withTimeout(2_000) {
+                while (rig.manager.get(id) === session) delay(5)
+            }
+            assertNull(rig.manager.get(id))
+        } finally {
+            rig.close()
         }
     }
 

@@ -50,6 +50,48 @@ class WorkspaceReminderTransformerTest {
     }
 
     @Test
+    fun `workspace agents prompt bounds large files and keeps a read hint`() {
+        val content = buildString {
+            append("START_RULE\n")
+            append("a".repeat(30_000))
+            append("\nMIDDLE_RULE\n")
+            append("b".repeat(30_000))
+            append("\nEND_RULE")
+        }
+        val prompt = formatWorkspaceAgentsPrompt(
+            instructions = listOf("/workspace/AGENTS.md" to content),
+            maxTotalChars = 4_096,
+        )
+        val bounded = prompt
+            .substringAfter("AGENTS.md source: /workspace/AGENTS.md\n")
+            .substringBefore("\n</workspace_instructions>")
+
+        assertTrue(bounded.length <= 4_096)
+        assertTrue(bounded.contains("START_RULE"))
+        assertTrue(bounded.contains("END_RULE"))
+        assertFalse(bounded.contains("MIDDLE_RULE"))
+        assertTrue(bounded.contains("AGENTS.md truncated: ${content.length} chars total"))
+        assertTrue(bounded.contains("workspace_read_file(path=\"/workspace/AGENTS.md\")"))
+        assertEquals("", formatWorkspaceAgentsPrompt(emptyList()))
+    }
+
+    @Test
+    fun `workspace agents prompt keeps identical content once and lists all sources`() {
+        val shared = "SAME_RULE"
+        val prompt = formatWorkspaceAgentsPrompt(
+            instructions = listOf(
+                "/workspace/AGENTS.md" to shared,
+                "/workspace/subdir/AGENTS.md" to shared,
+                "/root/.agents/AGENTS.md" to "OTHER_RULE",
+            ),
+        )
+
+        assertEquals(1, Regex("SAME_RULE").findAll(prompt).count())
+        assertTrue(prompt.contains("AGENTS.md sources: /workspace/AGENTS.md, /workspace/subdir/AGENTS.md"))
+        assertTrue(prompt.contains("AGENTS.md source: /root/.agents/AGENTS.md"))
+    }
+
+    @Test
     fun `remote environment should be loaded once per config`() = runTest {
         val cache = RemoteEnvironmentCache()
         var loads = 0
@@ -80,6 +122,36 @@ class WorkspaceReminderTransformerTest {
         now = 60_000
         val recovered = cache.get("w", "config") { RemoteEnvironment("/bin/sh", null) }
         assertEquals("/bin/sh", recovered.getOrThrow().shell)
+    }
+
+    @Test
+    fun `workspace dynamic prompt keeps stable segments before cwd for prefix caching`() {
+        val existingDynamic = "CODE_MODE_ENV\n\n<runtime_state>state</runtime_state>"
+        val agentsPrompt = "\n\n<workspace_instructions>\nFollow rules.\n</workspace_instructions>"
+        val workspaceEnvironment = "<workspace>\nWorkspace details.\n</workspace>"
+
+        val first = appendWorkspaceDynamicPrompt(
+            existingDynamic,
+            composeLocalWorkspaceDynamicPrompt(
+                baseEnvironment = workspaceEnvironment,
+                agentsPrompt = agentsPrompt,
+                cwd = "src/main",
+            ),
+        )
+        val second = appendWorkspaceDynamicPrompt(
+            existingDynamic,
+            composeLocalWorkspaceDynamicPrompt(
+                baseEnvironment = workspaceEnvironment,
+                agentsPrompt = agentsPrompt,
+                cwd = "src/test",
+            ),
+        )
+
+        assertTrue(first.startsWith(existingDynamic))
+        assertTrue(first.startsWith("$existingDynamic\n\n<workspace_instructions>"))
+        assertEquals(first.substringBefore("- CWD:"), second.substringBefore("- CWD:"))
+        assertTrue(first.indexOf("<workspace_instructions>") < first.indexOf("- CWD:"))
+        assertTrue(first.endsWith("</workspace>"))
     }
 
     @Test
@@ -114,8 +186,7 @@ class WorkspaceReminderTransformerTest {
         assertTrue(promptWith.contains("READ-ONLY"))
         assertTrue(promptWith.contains("/srv/rikkahub/892355/uploads/"))
         assertTrue(promptWith.contains("workspace_send_file"))
-        // 写文件、编辑和后台命令的工具都已经提供, 提示词不能再说没有
-        assertTrue(promptWith.contains("workspace_write_file"))
+        // 工具级说明由顶层 schema 提供, 提示词只保留使用约束, 且不能再说没有写文件能力
         assertTrue(promptWith.contains("workspace_edit_file"))
         assertTrue(promptWith.contains("run_in_background"))
         assertFalse(promptWith.contains("no file write"))

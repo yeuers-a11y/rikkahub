@@ -68,6 +68,8 @@ import me.rerere.rikkahub.ui.components.ui.icon
 import me.rerere.rikkahub.ui.components.ui.tileColors
 import me.rerere.rikkahub.data.ai.tools.CODE_EXECUTE_TOOL_NAME
 import me.rerere.rikkahub.data.ai.tools.WORKSPACE_SEND_FILE_TOOL_NAME
+import me.rerere.rikkahub.data.files.writeFileAtomically
+import me.rerere.rikkahub.data.files.writeFileAtomicallySuspending
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.ui.components.richtext.ChatReplyImage
@@ -881,7 +883,9 @@ private suspend fun materializeWorkspaceFile(
     }
     if (existingLocal != null) {
         if (!staged.isFile || staged.length() != existingLocal.length() || staged.lastModified() < existingLocal.lastModified()) {
-            existingLocal.copyTo(staged, overwrite = true)
+            writeFileAtomically(staged) { output ->
+                existingLocal.inputStream().use { input -> input.copyTo(output) }
+            }
         }
         return@withContext staged
     }
@@ -889,19 +893,8 @@ private suspend fun materializeWorkspaceFile(
     require(!workspaceId.isNullOrBlank() && !workspacePath.isNullOrBlank()) {
         "文件已不存在"
     }
-    val tmp = File(dir, "$safeName.tmp")
-    try {
-        tmp.outputStream().use { output ->
-            workspaceRepository.exportAbsoluteFile(workspaceId, workspacePath, output)
-        }
-        if (staged.exists()) staged.delete()
-        if (!tmp.renameTo(staged)) {
-            tmp.copyTo(staged, overwrite = true)
-            tmp.delete()
-        }
-    } catch (e: Throwable) {
-        runCatching { tmp.delete() }
-        throw e
+    writeFileAtomicallySuspending(staged) { output ->
+        workspaceRepository.exportAbsoluteFile(workspaceId, workspacePath, output)
     }
     staged
 }

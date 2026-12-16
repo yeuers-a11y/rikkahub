@@ -4,7 +4,7 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.uuid.Uuid
 
 /**
- * 冻结请求前缀里会自己变化的片段（记忆、占位符、AGENTS.md、运行时探测、按需工具目录等）。
+ * 冻结请求前缀里会自己变化的片段（占位符、AGENTS.md、运行时探测、按需工具目录等）。
  *
  * 这些内容放在系统提示词或工具定义里，一变整段提示词缓存就失效。冻结后同一会话在缓存还热的时候一直沿用旧值，
  * 只在缓存反正已经冷了、或者前缀本来就要变（压缩生成了新的检查点）时才重新计算。
@@ -27,8 +27,7 @@ interface PromptFreezer {
  * - 距这个值上次被用到已超过 [PromptFreezer] 的 ttl：提供商那边的提示词缓存也过期了，这时改前缀不额外损失什么；
  * - epoch 变了：上下文检查点（压缩摘要）换了，请求前缀反正要变。
  *
- * 只要会话一直在用（每一步请求都会读到这些值），值就保持不变。模型自己在会话里做的修改（例如写记忆）
- * 已经在历史里的工具调用中，不靠系统提示词告诉它。
+ * 只要会话一直在用（每一步请求都会读到这些值），值就保持不变。
  */
 class ConversationPromptSnapshots(
     private val nowMillis: () -> Long = { System.nanoTime() / 1_000_000 },

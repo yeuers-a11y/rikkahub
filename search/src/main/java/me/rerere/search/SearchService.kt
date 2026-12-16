@@ -21,9 +21,8 @@ import kotlin.reflect.KClass
 import kotlin.uuid.Uuid
 
 internal const val SEARCH_QUERY_DESCRIPTION =
-    "Concise search keywords, not a full sentence. Write them in the language the best sources on the topic " +
-        "are written in: usually English for technology, science and international topics; the local language " +
-        "for region-specific topics such as local news, policies, communities or products. " +
+    "Concise keywords, not a full sentence. Match the main source language (usually English for tech/science/global; " +
+        "local for local news, policies, communities or products). " +
         "Keep proper nouns, product names and error messages verbatim."
 
 interface SearchService<T : SearchServiceOptions> {

@@ -26,6 +26,8 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 import me.rerere.ai.core.Tool
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.files.readBytesAtMost
+import me.rerere.rikkahub.data.files.writeFileAtomically
 import me.rerere.rikkahub.utils.JsonInstant
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
@@ -197,6 +199,7 @@ internal data class StagedActionNotice(
 internal object CodeModeStagedActionExecutor {
     private const val TAG = "StagedActionExecutor"
     private const val MAX_PERSISTED_BATCHES = 200
+    private const val MAX_PERSISTED_STATE_BYTES = 16L * 1024 * 1024
 
     private val toolsByConversation = ConcurrentHashMap<Uuid, Map<String, Tool>>()
 
@@ -218,7 +221,7 @@ internal object CodeModeStagedActionExecutor {
 
     /**
      * 会话的工具还没注册（例如重启后直接点旧卡片）时用来按该会话的配置重建工具，
-     * 由 `ChatService` 设置；绝不借用其他会话的工具，它们绑定的是别的工作区和记忆。
+     * 由 `ChatService` 设置；绝不借用其他会话的工具，它们绑定的是别的工作区。
      */
     @Volatile
     var toolLoader: (suspend (Uuid) -> Unit)? = null
@@ -228,7 +231,11 @@ internal object CodeModeStagedActionExecutor {
         stateFile = file
         val loaded = runCatching {
             if (file.exists()) {
-                JsonInstant.decodeFromString<Map<String, Map<Int, StagedActionExecutionItemState>>>(file.readText())
+                val json = file.inputStream().use {
+                    it.readBytesAtMost(MAX_PERSISTED_STATE_BYTES, "Staged action state")
+                        .toString(Charsets.UTF_8)
+                }
+                JsonInstant.decodeFromString<Map<String, Map<Int, StagedActionExecutionItemState>>>(json)
             } else {
                 emptyMap()
             }
@@ -423,12 +430,10 @@ internal object CodeModeStagedActionExecutor {
         val file = stateFile ?: return
         synchronized(persistLock) {
             runCatching {
-                file.parentFile?.mkdirs()
-                val tmp = File(file.parentFile, "${file.name}.tmp")
-                tmp.writeText(JsonInstant.encodeToString(_executionResults.value))
-                if (!tmp.renameTo(file)) {
-                    file.writeText(tmp.readText())
-                    tmp.delete()
+                val encoded = JsonInstant.encodeToString(_executionResults.value)
+                    .toByteArray(Charsets.UTF_8)
+                writeFileAtomically(file) { output ->
+                    output.write(encoded)
                 }
             }.onFailure { Log.w(TAG, "Failed to persist staged action states", it) }
         }
@@ -439,22 +444,109 @@ internal fun buildStagedActionNotice(
     executed: List<Pair<StagedToolAction, StagedActionExecutionItemState>>,
 ): UIMessagePart.Notice {
     val succeeded = executed.count { it.second.status == StagedActionExecutionItemState.Status.SUCCEEDED }
-    val text = buildString {
-        appendLine("<staged_actions_result>")
-        appendLine("The user confirmed and ran ${executed.size} staged action(s); $succeeded succeeded.")
-        executed.forEach { (action, state) ->
-            val detail = when (state.status) {
-                StagedActionExecutionItemState.Status.SUCCEEDED -> "succeeded" +
-                    (state.outputPreview?.let { ": ${it.replace('\n', ' ')}" } ?: "")
-                else -> "failed: ${state.error.orEmpty().replace('\n', ' ')}"
-            }
-            appendLine("- #${action.index} `${action.name}` ${action.summary.takeIf { it.isNotBlank() }?.let { "($it) " } ?: ""}$detail")
+    val failed = executed.count { it.second.status == StagedActionExecutionItemState.Status.FAILED }
+    val interrupted = executed.count { it.second.status == StagedActionExecutionItemState.Status.INTERRUPTED }
+    val skipped = executed.count { it.second.status == StagedActionExecutionItemState.Status.SKIPPED }
+    val running = executed.size - succeeded - failed - interrupted - skipped
+    val header = if (executed.isEmpty()) {
+        "No staged actions ran."
+    } else {
+        val counts = buildList {
+            if (succeeded > 0) add("$succeeded succeeded")
+            if (failed > 0) add("$failed failed")
+            if (interrupted > 0) add("$interrupted interrupted")
+            if (skipped > 0) add("$skipped skipped")
+            if (running > 0) add("$running running")
         }
-        appendLine("Actions not listed were not run. Do not stage or run the succeeded ones again.")
-        append("</staged_actions_result>")
+        "User confirmed ${executed.size} staged action(s): ${counts.joinToString(", ")}."
     }
-    return UIMessagePart.Notice(
+    val footer = "Unselected staged actions were not run. Do not repeat succeeded actions."
+    val prefix = "<staged_actions_result>\n$header\n"
+    val suffix = "$footer\n</staged_actions_result>"
+    val entries = executed.mapIndexed { order, (action, state) ->
+        StagedActionNoticeEntry(
+            order = order,
+            succeeded = state.status == StagedActionExecutionItemState.Status.SUCCEEDED,
+            line = formatStagedActionNoticeLine(action, state),
+        )
+    }
+    val allDetailsLength = entries.sumOf { it.line.length + 1 }
+    if (prefix.length + allDetailsLength + suffix.length <= STAGED_ACTION_NOTICE_BUDGET_CHARS) {
+        return stagedActionNotice(
+            title = "批量操作已执行：成功 $succeeded/${executed.size}",
+            text = buildString {
+                append(prefix)
+                entries.forEach { append(it.line).append('\n') }
+                append(suffix)
+            },
+        )
+    }
+
+    val maxOmissionLine = "[Details omitted for ${entries.size} of ${entries.size} actions.]"
+    val detailBudget = STAGED_ACTION_NOTICE_BUDGET_CHARS - prefix.length - suffix.length -
+        maxOmissionLine.length - 1
+    var used = 0
+    val selected = buildList {
+        for (entry in entries.sortedWith(
+            compareBy<StagedActionNoticeEntry> { it.succeeded }.thenBy { it.order }
+        )) {
+            val cost = entry.line.length + 1
+            if (used + cost <= detailBudget) {
+                used += cost
+                add(entry)
+            }
+        }
+    }
+    val omitted = entries.size - selected.size
+    return stagedActionNotice(
         title = "批量操作已执行：成功 $succeeded/${executed.size}",
-        text = text,
+        text = buildString {
+            append(prefix)
+            selected.forEach { append(it.line).append('\n') }
+            append("[Details omitted for $omitted of ${entries.size} actions.]\n")
+            append(suffix)
+        },
     )
+}
+
+internal const val STAGED_ACTION_NOTICE_BUDGET_CHARS = 8 * 1024
+private const val STAGED_ACTION_NAME_MAX_CHARS = 120
+private const val STAGED_ACTION_SUMMARY_MAX_CHARS = 120
+private const val STAGED_ACTION_PREVIEW_MAX_CHARS = 240
+private const val STAGED_ACTION_ERROR_MAX_CHARS = 512
+
+private data class StagedActionNoticeEntry(
+    val order: Int,
+    val succeeded: Boolean,
+    val line: String,
+)
+
+private fun stagedActionNotice(title: String, text: String) = UIMessagePart.Notice(
+    title = title,
+    text = text,
+)
+
+private fun formatStagedActionNoticeLine(
+    action: StagedToolAction,
+    state: StagedActionExecutionItemState,
+): String {
+    val status = when (state.status) {
+        StagedActionExecutionItemState.Status.SUCCEEDED -> "succeeded"
+        StagedActionExecutionItemState.Status.FAILED -> "failed"
+        StagedActionExecutionItemState.Status.INTERRUPTED -> "interrupted"
+        StagedActionExecutionItemState.Status.SKIPPED -> "skipped"
+        StagedActionExecutionItemState.Status.RUNNING -> "running"
+    }
+    val name = normalizeCodeModeLabel(action.name, STAGED_ACTION_NAME_MAX_CHARS)
+    val summary = normalizeCodeModeLabel(action.summary, STAGED_ACTION_SUMMARY_MAX_CHARS)
+        .takeIf { it.isNotEmpty() }
+        ?.let { " ($it)" }
+        .orEmpty()
+    val detail = when (state.status) {
+        StagedActionExecutionItemState.Status.SUCCEEDED ->
+            state.outputPreview?.let { normalizeCodeModeLabel(it, STAGED_ACTION_PREVIEW_MAX_CHARS) }
+
+        else -> state.error?.let { normalizeCodeModeLabel(it, STAGED_ACTION_ERROR_MAX_CHARS) }
+    }?.takeIf { it.isNotEmpty() }?.let { ": $it" }.orEmpty()
+    return "- #${action.index} `$name`$summary $status$detail"
 }

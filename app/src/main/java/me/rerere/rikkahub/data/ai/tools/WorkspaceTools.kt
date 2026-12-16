@@ -22,6 +22,7 @@ import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.service.BackgroundShellTask
 import me.rerere.rikkahub.utils.generateUnifiedDiff
 import me.rerere.workspace.WorkspaceCapabilities
+import me.rerere.workspace.WorkspaceCommandResult
 import me.rerere.workspace.WorkspaceFileEntry
 import me.rerere.workspace.WorkspaceLayout
 import me.rerere.workspace.WorkspaceManager
@@ -104,9 +105,8 @@ private fun createReadFileTool(
     // 只读，同一批里可以和其他只读调用并发执行
     concurrencySafe = { true },
     description = """
-        Read a file using the assistant's bound workspace Rootfs. Paths must be absolute inside Rootfs.
-        Use the workspace directory shown in <workspace> for the workspace files area.
-        Supports UTF-8 text files and image files (png, jpg, jpeg, gif, webp, bmp, svg, heic, heif, avif, ico).
+        Read a UTF-8 text or image file by absolute Rootfs path.
+        Images: png/jpg/jpeg/gif/webp/bmp/svg/heic/heif/avif/ico.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
@@ -145,8 +145,7 @@ private fun createWriteFileTool(
 ) = Tool(
     name = "workspace_write_file",
     description = """
-        Write a UTF-8 text file using the assistant's bound workspace Rootfs. Paths must be absolute inside Rootfs.
-        Use the workspace directory shown in <workspace> for the workspace files area.
+        Write a UTF-8 text file at an absolute Rootfs path.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
@@ -154,11 +153,11 @@ private fun createWriteFileTool(
                 putPathProperty(required = true)
                 put("text", buildJsonObject {
                     put("type", "string")
-                    put("description", "UTF-8 text content to write")
+                    put("description", "UTF-8 content")
                 })
                 put("overwrite", buildJsonObject {
                     put("type", "boolean")
-                    put("description", "Whether to overwrite an existing file. Defaults to true.")
+                    put("description", "Overwrite an existing file. Defaults to true.")
                 })
             },
             required = listOf("path", "text"),
@@ -183,10 +182,8 @@ private fun createEditFileTool(
 ) = Tool(
     name = "workspace_edit_file",
     description = """
-        Edit a UTF-8 text file using the assistant's bound workspace Rootfs. Paths must be absolute inside Rootfs.
-        Use the workspace directory shown in <workspace> for the workspace files area.
-        Provide old_text and new_text. By default old_text must occur exactly once; set replace_all=true to replace every occurrence.
-        If no exact match is found, whitespace-tolerant line matching is attempted automatically.
+        Edit a UTF-8 file at an absolute Rootfs path via `old_text`/`new_text`.
+        `old_text` must match once unless `replace_all=true`; falls back to whitespace-tolerant line matching.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
@@ -194,7 +191,7 @@ private fun createEditFileTool(
                 putPathProperty(required = true)
                 put("old_text", buildJsonObject {
                     put("type", "string")
-                    put("description", "Exact text to replace")
+                    put("description", "Text to replace")
                 })
                 put("new_text", buildJsonObject {
                     put("type", "string")
@@ -202,7 +199,7 @@ private fun createEditFileTool(
                 })
                 put("replace_all", buildJsonObject {
                     put("type", "boolean")
-                    put("description", "Whether to replace every occurrence. Defaults to false.")
+                    put("description", "Replace every occurrence. Defaults to false.")
                 })
             },
             required = listOf("path", "old_text", "new_text"),
@@ -255,36 +252,35 @@ private fun createShellTool(
     name = "workspace_shell",
     description = buildString {
         append(
-            "Run a shell command in the assistant's bound workspace Rootfs. The workspace files area is at the workspace directory shown in <workspace>. "
+            "Run a shell command in Rootfs; "
         )
-        append("Use cwd for a path relative to the workspace files root (defaults to the conversation's current working directory). ")
+        append("`cwd` is relative to the workspace files root and defaults to conversation cwd. ")
         if (background != null) {
             append(
-                "Set run_in_background for long-running commands such as dev servers, watchers or long builds instead of appending `&`. "
+                "Prefer `run_in_background` (not `&`) for long-running servers/watchers/builds. "
             )
         }
-        append("Requires Rootfs to be installed and ready.")
+        append("Requires Rootfs.")
     },
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
                 put("command", buildJsonObject {
                     put("type", "string")
-                    put("description", "Shell command to run")
+                    put("description", "Shell command")
                 })
                 put("description", buildJsonObject {
                     put("type", "string")
                     put(
                         "description",
-                        "Clear, concise description of what this command does in active voice, usually 5-10 words, " +
-                            "written in the user's language. It is shown to the user in place of the raw command."
+                        "Short UI description (5-10 words, user's language)."
                     )
                 })
                 put("cwd", buildJsonObject {
                     put("type", "string")
                     put(
                         "description",
-                        "Working directory relative to the workspace files root. Defaults to the conversation's current working directory."
+                        "Relative to workspace files root; defaults to conversation cwd."
                     )
                 })
                 put("timeout", buildJsonObject {
@@ -292,8 +288,8 @@ private fun createShellTool(
                     put(
                         "description",
                         buildString {
-                            append("Command timeout in seconds. Defaults to 30, max $SHELL_TIMEOUT_MAX_SECONDS.")
-                            if (background != null) append(" Ignored when running in the background.")
+                            append("Timeout seconds; default 30, max $SHELL_TIMEOUT_MAX_SECONDS.")
+                            if (background != null) append(" Ignored when run in background.")
                         }
                     )
                 })
@@ -302,9 +298,8 @@ private fun createShellTool(
                         put("type", "boolean")
                         put(
                             "description",
-                            "Start the command in the background and return a task id immediately instead of waiting for it. " +
-                                "You will be notified with its exit code and the last lines of its output when it finishes, so do not poll it. " +
-                                "Use workspace_shell_output to check on it earlier and workspace_shell_kill to stop it. Defaults to false."
+                            "Run in background; returns task id and notifies exit code + tail output. " +
+                                "Check/stop with workspace_shell_output/kill. Default false."
                         )
                     })
                 }
@@ -325,26 +320,25 @@ private fun createShellTool(
                 ?.coerceIn(1L, SHELL_TIMEOUT_MAX_SECONDS)
                 ?.times(1_000L)
                 ?: WorkspaceManager.DEFAULT_COMMAND_TIMEOUT_MS
-            val result = workspaceRepository.executeCommand(workspaceId, command, cwd, timeoutMillis)
-            buildJsonObject {
-                put("exitCode", result.exitCode)
-                put("stdout", result.stdout)
-                put("stderr", result.stderr)
-                put("timedOut", result.timedOut)
-                if (result.truncated) put("truncated", true)
-            }
+            formatShellCommandResult(workspaceRepository.executeCommand(workspaceId, command, cwd, timeoutMillis))
         }
         listOf(UIMessagePart.Text(output.toString()))
     },
 )
 
+internal fun formatShellCommandResult(result: WorkspaceCommandResult) = buildJsonObject {
+    put("exitCode", result.exitCode)
+    if (result.stdout.isNotEmpty()) put("stdout", result.stdout)
+    if (result.stderr.isNotEmpty()) put("stderr", result.stderr)
+    if (result.timedOut) put("timedOut", true)
+    if (result.truncated) put("truncated", true)
+}
+
 private fun createShellOutputTool(background: BackgroundShell) = Tool(
     name = "workspace_shell_output",
     description = """
-        Read the output of a background command started by workspace_shell with run_in_background.
-        Returns the combined stdout and stderr produced since the previous read, the command status,
-        and the exit code once it has finished. You are notified automatically when a background command
-        finishes, so only use this when you need its output before then, such as checking that a server started.
+        Read new output since last read plus status/exit code of a background workspace_shell task
+        (e.g. to confirm a server started).
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
@@ -357,7 +351,7 @@ private fun createShellOutputTool(background: BackgroundShell) = Tool(
                     put("type", "integer")
                     put(
                         "description",
-                        "Seconds to wait for the command to finish before returning. Defaults to 0 (return immediately), max $SHELL_TIMEOUT_MAX_SECONDS."
+                        "Seconds to wait; default 0, max $SHELL_TIMEOUT_MAX_SECONDS."
                     )
                 })
             },
@@ -376,7 +370,7 @@ private fun createShellOutputTool(background: BackgroundShell) = Tool(
                     put("output", result.output)
                     if (result.skippedBytes > 0) {
                         put("skippedBytes", result.skippedBytes)
-                        put("note", "Earlier output was omitted. The full log is at ${result.task.logPath}.")
+                        put("note", "Earlier output omitted.")
                     }
                 }.toString()
             )
@@ -386,7 +380,7 @@ private fun createShellOutputTool(background: BackgroundShell) = Tool(
 
 private fun createShellKillTool(background: BackgroundShell) = Tool(
     name = "workspace_shell_kill",
-    description = "Stop a background command started by workspace_shell with run_in_background, together with every process it started.",
+    description = "Stop a background workspace_shell task and its children.",
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
@@ -431,7 +425,7 @@ private suspend fun WorkspaceRepository.readRootfsBuffer(
 ): ByteArrayOutputStream {
     val size = absoluteFileSize(workspaceId, path)
     require(size <= MAX_READ_FILE_BYTES) {
-        "File is too large to read: $path (${size / 1024 / 1024}MB, max ${MAX_READ_FILE_BYTES / 1024 / 1024}MB). Use shell commands like head, tail, or grep to read parts of it."
+        "File too large: $path (${size / 1024 / 1024}MB, max ${MAX_READ_FILE_BYTES / 1024 / 1024}MB). Use head/tail/grep."
     }
     return ByteArrayOutputStream(size.toInt()).also { exportAbsoluteFile(workspaceId, path, it) }
 }
@@ -449,7 +443,7 @@ private suspend fun WorkspaceRepository.readImageInRootfs(
         UIMessagePart.Text(
             buildJsonObject {
                 put("path", path)
-                put("description", "Image file read successfully")
+                put("description", "Image read")
             }.toString()
         ),
     )
@@ -464,10 +458,8 @@ private fun createSendFileTool(
 ) = Tool(
     name = WORKSPACE_SEND_FILE_TOOL_NAME,
     description = """
-        Deliver a file from the workspace directly to the user in chat so they can open, preview, save, or share it.
-        Always call this tool whenever you create, generate, or export a file for the user (such as documents, spreadsheets, PDFs, images, archives, or scripts);
-        the user cannot access workspace paths directly.
-        Paths should be absolute inside the workspace (use the workspace directory shown in <workspace> for the workspace files area).
+        Deliver a workspace file to the user in chat (open/preview/save/share).
+        Always use for user-facing files; users cannot access workspace paths directly.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
@@ -477,7 +469,7 @@ private fun createSendFileTool(
                     put("type", "string")
                     put(
                         "description",
-                        "Optional friendly filename shown to the user (e.g. 'report.xlsx'). Defaults to the file's basename."
+                        "Optional display name (e.g. 'report.xlsx'); defaults to basename."
                     )
                 })
             },
@@ -494,12 +486,16 @@ private fun createSendFileTool(
         val entity = withRetry(
             policy = RetryPolicy.TOOL,
             onRetry = { attempt ->
-                Log.w(TAG, "workspace_send_file($path) failed, retrying (${attempt.retry}/${attempt.maxRetries})", attempt.cause)
+                Log.w(
+                    TAG,
+                    "workspace_send_file($path) failed, retrying (${attempt.retry}/${attempt.maxRetries})",
+                    attempt.cause
+                )
             },
         ) {
             val size = workspaceRepository.absoluteFileSize(workspaceId, path)
             require(size <= MAX_SEND_FILE_BYTES) {
-                "File is too large to deliver: $path (${size / 1024 / 1024}MB, max ${MAX_SEND_FILE_BYTES / 1024 / 1024}MB)."
+                "File too large: $path (${size / 1024 / 1024}MB, max ${MAX_SEND_FILE_BYTES / 1024 / 1024}MB)."
             }
             filesManager.saveManagedByWriter(
                 folder = FileFolders.UPLOAD,
@@ -514,10 +510,11 @@ private fun createSendFileTool(
                 buildJsonObject {
                     put("success", true)
                     put("path", path)
-                    put("fileName", entity.displayName)
+                    val baseName = path.trimEnd('/').substringAfterLast('/').ifBlank { "/" }
+                    if (entity.displayName != baseName) put("fileName", entity.displayName)
                     put("mimeType", entity.mimeType)
                     put("sizeBytes", entity.sizeBytes)
-                    put("message", "File delivered to the user in chat. They can open, save, or share it directly.")
+                    put("message", "Delivered in chat; user can open/save/share.")
                 }.toString()
             ),
             UIMessagePart.Document(
@@ -578,17 +575,18 @@ private fun JsonObjectBuilder.putPathProperty(required: Boolean) {
         put(
             "description",
             if (required) {
-                "Absolute path inside Rootfs. Use the workspace directory shown in <workspace> for the workspace files area."
+                "Absolute Rootfs path."
             } else {
-                "Optional absolute path inside Rootfs. Use the workspace directory shown in <workspace> for the workspace files area."
+                "Optional absolute Rootfs path."
             }
         )
     })
 }
 
-private fun WorkspaceFileEntry.toJson() = buildJsonObject {
+internal fun WorkspaceFileEntry.toJson() = buildJsonObject {
     put("path", path)
-    put("name", name)
+    val baseName = path.trimEnd('/').substringAfterLast('/').ifBlank { "/" }
+    if (name != baseName) put("name", name)
     put("isDirectory", isDirectory)
     put("sizeBytes", sizeBytes)
     put("updatedAt", updatedAt)

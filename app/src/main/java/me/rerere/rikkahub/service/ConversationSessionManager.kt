@@ -22,6 +22,7 @@ class ConversationSessionManager(
     private val onGenerationFinished: (ConversationSession, Throwable?) -> Unit,
     // 会话没有页面引用也不在生成，被回收了
     private val onSessionRemoved: (Uuid) -> Unit = {},
+    private val idleTimeoutMs: Long = 5_000L,
 ) {
     private val lock = Any()
     private val sessions = MutableStateFlow<Map<Uuid, ConversationSession>>(emptyMap())
@@ -42,6 +43,7 @@ class ConversationSessionManager(
             onGenerationFinished = { id, cause ->
                 if (get(id) === session) onGenerationFinished(session, cause)
             },
+            idleTimeoutMs = idleTimeoutMs,
         )
         // Publish the actual registry, so collectors never observe a version before insertion.
         sessions.value = sessions.value + (conversationId to session)
@@ -92,19 +94,26 @@ class ConversationSessionManager(
     }
 
     fun getConversationFlow(conversationId: Uuid): StateFlow<Conversation> =
-        getOrCreate(conversationId).state
+        getQuerySession(conversationId).state
 
     fun getProcessingStatusFlow(conversationId: Uuid): StateFlow<String?> =
-        getOrCreate(conversationId).processingStatus
+        getQuerySession(conversationId).processingStatus
 
     fun getReplyMessageIdFlow(conversationId: Uuid): StateFlow<Uuid?> =
-        getOrCreate(conversationId).replyMessageId
+        getQuerySession(conversationId).replyMessageId
 
     fun getGenerationStartedAtFlow(conversationId: Uuid): StateFlow<Long?> =
-        getOrCreate(conversationId).generationStartedAt
+        getQuerySession(conversationId).generationStartedAt
 
     fun getInboxFlow(conversationId: Uuid): StateFlow<InboxState> =
-        getOrCreate(conversationId).inbox.state
+        getQuerySession(conversationId).inbox.state
+
+    private fun getQuerySession(conversationId: Uuid): ConversationSession =
+        getOrCreate(conversationId).also {
+            // A query may create before its owner acquires it. If the owner never comes back,
+            // use the normal idle path instead of retaining this conversation forever.
+            it.scheduleIdleCheck()
+        }
 
     fun getGenerationJobStateFlow(conversationId: Uuid): Flow<Job?> =
         sessions.map { it[conversationId] }.distinctUntilChanged().flatMapLatest { session ->

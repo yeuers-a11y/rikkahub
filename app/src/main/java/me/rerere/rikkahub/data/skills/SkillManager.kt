@@ -6,6 +6,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.files.FileFolders
+import me.rerere.rikkahub.data.files.writeFileAtomically
 import java.io.File
 
 class SkillManager(
@@ -171,19 +172,12 @@ class SkillManager(
     fun saveSkillFile(skillName: String, relativePath: String, content: String): Boolean {
         val skillDir = resolveSkillDir(skillName) ?: return false
         val target = SkillPaths.resolveSkillFile(skillDir, relativePath) ?: return false
-        val parent = target.parentFile ?: return false
-        // 先写同目录临时文件再 rename 覆盖，避免写到一半失败时损坏原文件；
-        // IO 异常（如 mkdirs 失败导致 FileNotFoundException）转为返回 false，不向调用方抛出
-        val tempFile = parent.resolve(".${target.name}.tmp")
         return try {
-            if (!parent.exists() && !parent.mkdirs()) return false
-            tempFile.writeText(content)
-            tempFile.renameTo(target)
+            writeFileAtomically(target) { it.write(content.toByteArray(Charsets.UTF_8)) }
+            true
         } catch (e: Exception) {
             Log.w(TAG, "saveSkillFile: Failed to save $skillName/$relativePath", e)
             false
-        } finally {
-            if (tempFile.exists()) tempFile.delete()
         }
     }
 
@@ -202,8 +196,7 @@ class SkillManager(
         try {
             for ((relativePath, content) in files) {
                 val target = SkillPaths.resolveSkillFile(stagingDir, relativePath) ?: return false
-                target.parentFile?.mkdirs()
-                target.writeBytes(content)
+                writeFileAtomically(target) { it.write(content) }
             }
 
             if (!stagingDir.resolve("SKILL.md").exists()) return false

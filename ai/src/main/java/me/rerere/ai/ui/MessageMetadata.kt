@@ -138,6 +138,10 @@ data class CodeModeToolTraceItem(
 data class CodeModeMetadata(
     @SerialName("code_mode_tool_calls")
     val toolCalls: List<CodeModeToolTraceItem>? = null,
+    @SerialName("code_mode_variables")
+    val variables: JsonObject? = null,
+    @SerialName("code_mode_reused_session")
+    val reusedSession: Boolean? = null,
 ) : PartMetadata
 
 /**

@@ -74,6 +74,7 @@ class BackupManager(
                     }
                 }
             }
+            FileOutputStream(archive, true).use { it.fd.sync() }
             archive
         } catch (e: Throwable) {
             archive.delete()
@@ -94,9 +95,11 @@ class BackupManager(
                     val stagedWal = File(stagedDatabase.path + "-wal")
                     val seen = mutableSetOf<String>()
                     var restoredEntries = 0
+                    val budget = RestoreExtractionBudget.forArchive(archive.length(), staging.usableSpace)
                     ZipFile(archive).use { zip ->
                         for (entry in zip.entries()) {
                             currentCoroutineContext().ensureActive()
+                            budget.startEntry()
                             if (entry.isDirectory) continue
                             val target = when (entry.name) {
                                 "settings.json" -> File(staging, "settings.json")
@@ -115,7 +118,7 @@ class BackupManager(
                             }
                             zip.getInputStream(entry).use { input ->
                                 FileOutputStream(target).use { output ->
-                                    input.copyTo(output)
+                                    budget.copy(input, output, entry.size)
                                     output.fd.sync()
                                 }
                             }
@@ -138,6 +141,9 @@ class BackupManager(
 
                     val settingsFile = File(staging, "settings.json")
                     if (settingsFile.exists()) {
+                        require(settingsFile.length() <= MAX_BACKUP_SETTINGS_BYTES) {
+                            "Backup settings file is too large"
+                        }
                         val migrated = SettingsJsonMigrator.migrate(settingsFile.readText())
                         val settings = json.decodeFromString<Settings>(migrated)
                         require(!settings.init) { "Backup contains uninitialized settings" }
@@ -185,10 +191,21 @@ class BackupManager(
         return true
     }
 
-    private fun addFile(zip: ZipOutputStream, file: File, name: String) {
+    private suspend fun addFile(zip: ZipOutputStream, file: File, name: String) {
         zip.putNextEntry(ZipEntry(name))
-        file.inputStream().use { it.copyTo(zip) }
-        zip.closeEntry()
+        try {
+            file.inputStream().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    zip.write(buffer, 0, read)
+                }
+            }
+        } finally {
+            zip.closeEntry()
+        }
     }
 
     companion object {

@@ -1,8 +1,6 @@
 package me.rerere.rikkahub.di
 
 import android.content.Context
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.ProcessLifecycleOwner
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.http.HttpHeaders
@@ -15,8 +13,6 @@ import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.data.ai.AIRequestInterceptor
 import me.rerere.rikkahub.data.ai.ConversationMetaGenerator
-import me.rerere.rikkahub.data.ai.MemoryConsolidationScheduler
-import me.rerere.rikkahub.data.ai.MemoryConsolidator
 import me.rerere.rikkahub.data.ai.RequestLoggingInterceptor
 import me.rerere.rikkahub.data.ai.TranslationHandler
 import me.rerere.rikkahub.data.ai.UsageRecorder
@@ -42,7 +38,6 @@ import me.rerere.rikkahub.data.sync.BackupManager
 import me.rerere.rikkahub.data.sync.S3Sync
 import me.rerere.rikkahub.data.sync.webdav.WebDavSync
 import me.rerere.rikkahub.service.BackgroundShellManager
-import me.rerere.rikkahub.service.memoryDreamKeepAlive
 import me.rerere.search.SearchService
 import me.rerere.workspace.ssh.SshConnectionPool
 import okhttp3.OkHttpClient
@@ -88,14 +83,6 @@ val dataSourceModule = module {
     }
 
     single {
-        get<AppDatabase>().memoryDao()
-    }
-
-    single {
-        get<AppDatabase>().memoryConsolidationDao()
-    }
-
-    single {
         get<AppDatabase>().messageNodeDao()
     }
 
@@ -136,26 +123,6 @@ val dataSourceModule = module {
     }
 
     single { McpManager(settingsStore = get(), appScope = get(), filesManager = get()) }
-
-    single {
-        MemoryConsolidator(
-            providerManager = get(),
-            usageRecorder = get(),
-            memoryRepository = get(),
-            conversationRepo = get(),
-            consolidationDao = get(),
-            settingsStore = get(),
-        )
-    }
-
-    single {
-        MemoryConsolidationScheduler(
-            scope = get<AppScope>(),
-            worker = get<MemoryConsolidator>(),
-            keepAlive = memoryDreamKeepAlive(get<Context>()),
-            isAppVisible = { ProcessLifecycleOwner.get().lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) },
-        )
-    }
 
     single {
         TranslationHandler(providerManager = get(), usageRecorder = get())

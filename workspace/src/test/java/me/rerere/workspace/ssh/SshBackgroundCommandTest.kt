@@ -97,6 +97,25 @@ class SshBackgroundCommandTest {
     }
 
     @Test
+    fun mainCommandExitDoesNotWaitForBackgroundChildHoldingOutput() {
+        val childPid = AtomicReference<String>()
+        val startedAt = System.currentTimeMillis()
+        val command = start("sleep 10 & child=\$!; echo \$child; exit 4")
+        try {
+            assertEquals(4, command.waitFor())
+            assertTrue(System.currentTimeMillis() - startedAt < 5_000)
+            assertTrue(waitUntil { command.output().trim().isNotEmpty() })
+            childPid.set(command.output().trim())
+            val pid = childPid.get()
+            assertTrue("Child $pid should still exist", isAlive(pid))
+        } finally {
+            childPid.get()?.let { pid ->
+                runCatching { ProcessBuilder("kill", "-TERM", pid).start().waitFor() }
+            }
+        }
+    }
+
+    @Test
     fun killStopsEveryProcessAndWakesWaiter() {
         val command = start("sleep 60 & echo \$!; (sleep 61 & echo \$!; wait) & wait")
         assertTrue(waitUntil { command.output().trim().lines().size == 2 })
@@ -171,6 +190,25 @@ class SshBackgroundCommandTest {
         assertEquals(head.decodeToString().substring(40), middle.decodeToString().take(60))
         command.kill()
         assertEquals(0, command.readOutput(command.outputSize() + 10, 100).size)
+    }
+
+    @Test
+    fun hugeOutputIsCappedAndStillDrained() {
+        val command = start("yes 0123456789abcdef")
+        try {
+            assertTrue(waitUntil(10_000) {
+                command.outputSize() in 8_000_000L..(8 * 1024 * 1024L)
+            })
+            val size = command.outputSize()
+            assertTrue(size <= 8 * 1024 * 1024L)
+            val tail = command.readOutput(size - 128, 128).decodeToString()
+            assertTrue(tail, tail.contains("[output truncated at 8 MiB]"))
+
+            command.kill()
+            assertEquals(128 + 15, command.waitFor())
+        } finally {
+            runCatching { command.kill() }
+        }
     }
 
     @Test

@@ -11,6 +11,7 @@ import io.modelcontextprotocol.kotlin.sdk.types.TextContent
 import io.modelcontextprotocol.kotlin.sdk.types.TextResourceContents
 import me.rerere.rikkahub.data.ai.tools.uniqueServerNames
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -69,12 +70,105 @@ class McpResourcesTest {
         val text = formatResourceListing(
             "docs",
             McpResourceListing(
-                resources = listOf(McpResourceInfo(uri = "file:///readme.md", name = "README", mimeType = "text/markdown", size = 12)),
+                resources = listOf(
+                    McpResourceInfo(uri = "file:///readme.md", name = "README", mimeType = "text/markdown", size = 12)
+                ),
                 templates = listOf(McpResourceTemplateInfo(uriTemplate = "file:///{path}", name = "Any file")),
             ),
         )
-        assertTrue(text, text.contains("file:///readme.md  README [text/markdown, 12 bytes]"))
+        assertTrue(text, text.contains("file:///readme.md  README [text/markdown, 12B]"))
         assertTrue(text, text.contains("file:///{path}  Any file"))
-        assertEquals("Server \"empty\":\n  (no resources)", formatResourceListing("empty", McpResourceListing(emptyList(), emptyList())))
+        assertEquals(
+            "MCP \"empty\":\n(no resources)",
+            formatResourceListing("empty", McpResourceListing(emptyList(), emptyList()))
+        )
+    }
+
+    @Test
+    fun listingOmitsLabelsAlreadyDerivableFromUri() {
+        val text = formatResourceListing(
+            "docs",
+            McpResourceListing(
+                resources = listOf(
+                    McpResourceInfo(
+                        uri = "file:///docs/invoice.pdf",
+                        name = "invoice.pdf",
+                        mimeType = "application/pdf",
+                    ),
+                    McpResourceInfo(
+                        uri = "db://customers?limit=10",
+                        name = "customers",
+                        title = "All customers",
+                    ),
+                ),
+                templates = emptyList(),
+            ),
+        )
+
+        assertTrue(text.contains("- file:///docs/invoice.pdf [application/pdf]"))
+        assertFalse(text.contains("invoice.pdf  invoice.pdf"))
+        assertTrue(text.contains("- db://customers?limit=10  All customers"))
+    }
+
+    @Test
+    fun listingKeepsDescriptionsInlineAndBounded() {
+        val description = "First line\n  second   line " + "x".repeat(220)
+        val text = formatResourceListing(
+            "docs",
+            McpResourceListing(
+                resources = listOf(
+                    McpResourceInfo(uri = "file:///a.md", name = "a", description = description)
+                ),
+                templates = emptyList(),
+            ),
+        )
+
+        val entry = text.lineSequence().single { it.startsWith("- file:///a.md") }
+        assertTrue(entry.contains(" - First line second line "))
+        assertTrue(entry.endsWith("…"))
+        assertFalse(entry.contains("\n"))
+        assertTrue(entry.length < 240)
+    }
+
+    @Test
+    fun `large listing drops descriptions before omitting uris and stays within budget`() {
+        val listing = McpResourceListing(
+            resources = (1..300).map {
+                McpResourceInfo(
+                    uri = "file:///docs/report-$it.md",
+                    name = "report-$it",
+                    mimeType = "text/markdown",
+                    description = "long description ".repeat(20),
+                )
+            },
+            templates = listOf(McpResourceTemplateInfo(uriTemplate = "file:///docs/{name}.md", name = "doc")),
+        )
+        val text = formatResourceListing("docs", listing, maxChars = 4_096)
+
+        assertTrue(text.length <= 4_096)
+        assertTrue(text.startsWith("MCP \"docs\":"))
+        assertTrue(text.contains("- file:///docs/report-1.md"))
+        assertTrue(text.contains("more; filter with `query`."))
+        assertTrue(Regex("… \\d+ more; filter with `query`\\.").containsMatchIn(text))
+    }
+
+    @Test
+    fun `compact listing keeps every uri when only descriptions exceed the budget`() {
+        val listing = McpResourceListing(
+            resources = (1..20).map {
+                McpResourceInfo(
+                    uri = "file:///docs/item-$it.md",
+                    name = "item-$it",
+                    description = "d".repeat(200),
+                )
+            },
+            templates = emptyList(),
+        )
+        val text = formatResourceListing("docs", listing, maxChars = 2_000)
+
+        assertTrue(text.length <= 2_000)
+        assertTrue(text.contains("Descriptions omitted to fit context."))
+        assertTrue(text.contains("- file:///docs/item-20.md"))
+        assertFalse(text.contains("more; filter"))
     }
 }

@@ -12,11 +12,9 @@ const val ASK_USER_TOOL_NAME = "ask_user"
 internal fun buildAskUserTool(): Tool = Tool(
     name = ASK_USER_TOOL_NAME,
     description = """
-        Ask the user one or more questions when you need clarification, additional information, or confirmation.
-        Each question can optionally provide a list of suggested options for the user to choose from.
-        The user may provide a free-text answer for every question, including single and multi selection questions.
-        For multi selection questions, custom text can be combined with selected options.
-        The answers will be returned as a JSON object mapping question IDs to the user's responses.
+        Ask the user one or more questions for clarification, missing information, or confirmation, optionally with suggested options.
+        Every question accepts free text; single/multi selection answers can also combine selected options and custom text.
+        Returns a JSON object mapping question IDs to responses.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
@@ -29,17 +27,17 @@ internal fun buildAskUserTool(): Tool = Tool(
                         put("properties", buildJsonObject {
                             put("id", buildJsonObject {
                                 put("type", "string")
-                                put("description", "Unique identifier for this question")
+                                put("description", "Unique question id")
                             })
                             put("question", buildJsonObject {
                                 put("type", "string")
-                                put("description", "The question text to display to the user")
+                                put("description", "Question text shown to the user")
                             })
                             put("options", buildJsonObject {
                                 put("type", "array")
                                 put(
                                     "description",
-                                    "Optional list of suggested options for the user to choose from"
+                                    "Optional suggested options"
                                 )
                                 put("items", buildJsonObject {
                                     put("type", "string")
@@ -57,7 +55,7 @@ internal fun buildAskUserTool(): Tool = Tool(
                                 )
                                 put(
                                     "description",
-                                    "Answer type: text (free text input, default), single (select one option or enter custom text), multi (select options and/or enter custom text)"
+                                    "text (default), single (one option or custom text), or multi (options and/or custom text)"
                                 )
                             })
                         })

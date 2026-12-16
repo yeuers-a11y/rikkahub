@@ -120,17 +120,6 @@ internal val SETTINGS_FIELDS: List<SettingsField<*, *>> = with(SettingsStore) {
         reasoningLevel(FAST_MODEL_REASONING_LEVEL, Settings::fastModelReasoningLevel) {
             copy(fastModelReasoningLevel = it)
         },
-        SettingsField(
-            MEMORY_MODEL,
-            Settings::memoryModelId,
-            { copy(memoryModelId = it) },
-            // 没设置时不存这个 key
-            encode = { it?.toString() },
-            decode = { Uuid.parse(it) },
-        ),
-        reasoningLevel(MEMORY_MODEL_REASONING_LEVEL, Settings::memoryModelReasoningLevel) {
-            copy(memoryModelReasoningLevel = it)
-        },
         uuid(TRANSLATE_MODEL, Settings::translateModeId) { copy(translateModeId = it) },
         plain(ENABLE_SUGGESTION, Settings::enableSuggestion) { copy(enableSuggestion = it) },
         plain(ENABLE_AUTO_TITLE, Settings::enableAutoTitle) { copy(enableAutoTitle = it) },

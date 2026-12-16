@@ -46,6 +46,7 @@ class ConversationSession(
     private val store: ConversationStore,
     private val onIdle: (Uuid) -> Unit,
     private val onGenerationFinished: (Uuid, Throwable?) -> Unit = { _, _ -> },
+    private val idleTimeoutMs: Long = IDLE_TIMEOUT_MS,
 ) {
     // 会话状态
     private val _state = MutableStateFlow(initial)
@@ -308,10 +309,10 @@ class ConversationSession(
         jobs.asReversed().forEach { it.cancel() }
     }
 
-    private fun scheduleIdleCheck() {
+    internal fun scheduleIdleCheck() {
         idleCheckJob?.cancel()
         idleCheckJob = scope.launch {
-            delay(IDLE_TIMEOUT_MS)
+            delay(idleTimeoutMs)
             if (refCount.get() <= 0 && !isGenerating) {
                 // 回收前把只改了内存的内容落库；落库失败就留在内存里，等下次释放引用或生成结束时再检查。
                 // 还没落过库的会话不在这里新建：只打开过、没发过消息的新会话不该留下记录

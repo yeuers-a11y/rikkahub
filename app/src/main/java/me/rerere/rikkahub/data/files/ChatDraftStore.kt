@@ -36,13 +36,9 @@ class ChatDraftStore(
                 file.delete()
                 return@withLock
             }
-            dir.mkdirs()
-            // 先写临时文件再改名，写到一半被杀不会留下损坏的草稿
-            val tmp = dir.resolve("$conversationId.json.tmp")
-            tmp.writeText(JsonInstant.encodeToString(draft))
-            if (!tmp.renameTo(file)) {
-                file.delete()
-                tmp.renameTo(file)
+            val encoded = JsonInstant.encodeToString(draft).toByteArray(Charsets.UTF_8)
+            writeFileAtomically(file) { output ->
+                output.write(encoded)
             }
         }
     }
@@ -67,10 +63,10 @@ class ChatDraftStore(
         }
     }
 
-    private fun discardLocked(file: File, current: ChatDraft?) {
+    private suspend fun discardLocked(file: File, current: ChatDraft?) {
         val draft = current ?: read(file)
         val urls = draft?.ownedFileUrls().orEmpty()
-        if (urls.isNotEmpty()) filesManager.deleteChatFiles(urls.map { it.toUri() })
+        if (urls.isNotEmpty()) filesManager.deleteChatFilesNow(urls.map { it.toUri() })
         file.delete()
     }
 
