@@ -142,6 +142,8 @@ private fun MarkdownPreview() {
 
                     4. For in that sleep of death what dreams may come [citation](1)
 
+                    上下标：H~2~O、E = mc^2^、x<sub>i</sub><sup>2</sup>，高亮：==重点==
+
                     This is Markdown Test, This <br/> is Markdown Test.
                     ha<br/>ha
 

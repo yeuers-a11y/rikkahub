@@ -13,7 +13,7 @@ import me.rerere.bettertext.markdown.parseMarkdown
  * @return 移除Markdown格式后的纯文本
  */
 fun String.stripMarkdown(): String {
-    return buildString { appendBlocks(parseMarkdown(this@stripMarkdown).blocks) }
+    return buildString { appendBlocks(parseMarkdown(this@stripMarkdown.preprocessMarkdown()).blocks) }
         // 去掉代码等内容后会留下空行和连续空格
         .replace(Regex("[ \t]*\n\\s*"), "\n")
         .replace(Regex("[ \t]{2,}"), " ")
@@ -236,4 +236,187 @@ private fun CharSequence.tagEnd(start: Int): Int? {
     if (!next.isLetter() && next != '/' && next != '!' && next != '?') return null
     val end = indexOf('>', start + 1)
     return if (end == -1) null else end + 1
+}
+
+/**
+ * 渲染前的预处理：先转义数字区间里的波浪线，再把扩展的行内写法转成 HTML 标签。
+ * 界面渲染和朗读用的纯文本都走这里，两边看到的格式一致。
+ */
+internal fun String.preprocessMarkdown(): String = escapeRangeTildes().convertExtendedInlineSyntax()
+
+/**
+ * 把 GFM 不认识、但模型常写的行内扩展写法转成 HTML 标签，交给渲染器按 HTML 显示：
+ * - `x^2^` → `x<sup>2</sup>` 上标
+ * - `H~2~O` → `H<sub>2</sub>O` 下标（`~~删除线~~` 不受影响）
+ * - `==重点==` → `<mark>重点</mark>` 高亮
+ *
+ * 为了不误伤普通文字，规则比 Pandoc 更严：
+ * - 上下标里不能有空白，最长 [MAX_SCRIPT_LENGTH] 个字符，不能有中文标点；
+ *   开头的 `^`/`~` 前面必须紧挨着字母、数字或右括号（不能是汉字），这样 `好的^_^`、`周一~周五、周六~周日` 保持原样；
+ *   结尾的 `^`/`~` 后面不能紧跟数字，这样 `2^10+3^5` 不会被当成上标。
+ * - 高亮的 `==` 前后不能紧挨英文字母或数字，内容首尾不能是空白，避免 `x==1 and y==2` 被误判。
+ * 代码块、行内代码、公式、HTML 标签、链接地址和裸网址里保持原样；反斜杠转义的符号也保持原样。
+ */
+internal fun String.convertExtendedInlineSyntax(): String {
+    if ('^' !in this && '~' !in this && "==" !in this) return this
+
+    val out = StringBuilder(length + 16)
+    var index = 0
+    // 上一个转换出的标签在源码里结束的位置；紧跟在后面的上下标（如 `x~i~^2^`）也算有底字
+    var spanEnd = -1
+    while (index < length) {
+        if ((index == 0 || this[index - 1] == '\n') && fenceAt(index) != null) {
+            index = copyFence(index, out)
+            continue
+        }
+        val char = this[index]
+        val tagEnd = if (char == '<') tagEnd(index) else null
+        when {
+            char == '\\' && index + 1 < length && (this[index + 1] == '(' || this[index + 1] == '[') ->
+                index = copyLatexMath(index, out)
+
+            // 转义的字符原样保留，`\^`、`\~`、`\=` 不参与匹配
+            char == '\\' && index + 1 < length -> {
+                out.append(this, index, index + 2)
+                index += 2
+            }
+
+            char == '`' -> index = copyCodeSpan(index, out)
+            char == '$' -> index = copyMath(index, out)
+
+            tagEnd != null -> {
+                out.append(this, index, tagEnd)
+                index = tagEnd
+            }
+
+            char == ']' && index + 1 < length && this[index + 1] == '(' -> index = copyLinkDestination(index, out)
+            char == 'h' && isUrlStart(index) -> index = copyUrl(index, out)
+
+            else -> {
+                val span = when (char) {
+                    '^' -> scriptAt(index, '^', "sup", afterSpan = index == spanEnd)
+                    '~' -> scriptAt(index, '~', "sub", afterSpan = index == spanEnd)
+                    '=' -> markAt(index)
+                    else -> null
+                }
+                if (span != null) {
+                    out.append('<').append(span.tag).append('>')
+                        .append(this, span.contentStart, span.contentEnd)
+                        .append("</").append(span.tag).append('>')
+                    index = span.end
+                    spanEnd = index
+                } else {
+                    out.append(char)
+                    index++
+                }
+            }
+        }
+    }
+    return out.toString()
+}
+
+private const val MAX_SCRIPT_LENGTH = 32
+private const val MAX_MARK_LENGTH = 200
+
+private class InlineSpan(val tag: String, val contentStart: Int, val contentEnd: Int, val end: Int)
+
+/** 匹配 `^上标^` 或 `~下标~`，[start] 是开头定界符的位置。 */
+private fun CharSequence.scriptAt(start: Int, delimiter: Char, tag: String, afterSpan: Boolean): InlineSpan? {
+    if (!afterSpan && (start == 0 || !isScriptBase(this[start - 1]))) return null
+    if (getOrNull(start + 1) == delimiter) return null
+    var cursor = start + 1
+    while (cursor < length) {
+        val c = this[cursor]
+        if (c == '\\' && cursor + 1 < length) {
+            cursor += 2
+            continue
+        }
+        if (c == delimiter) break
+        if (c.isWhitespace() || c in "`$<[]" || isCjkPunctuation(c)) return null
+        cursor++
+    }
+    if (cursor >= length) return null
+    val contentLength = cursor - start - 1
+    if (contentLength == 0 || contentLength > MAX_SCRIPT_LENGTH) return null
+    val after = getOrNull(cursor + 1)
+    if (after == delimiter || (after != null && after in '0'..'9')) return null
+    if ((start + 1 until cursor).none { this[it].isLetterOrDigit() }) return null
+    return InlineSpan(tag, start + 1, cursor, cursor + 1)
+}
+
+/** 匹配 `==高亮==`，[start] 是第一个 `=` 的位置。 */
+private fun CharSequence.markAt(start: Int): InlineSpan? {
+    if (getOrNull(start + 1) != '=') return null
+    val before = getOrNull(start - 1)
+    if (before != null && (before == '=' || before.isAsciiLetterOrDigit())) return null
+    val first = getOrNull(start + 2) ?: return null
+    if (first == '=' || first.isWhitespace()) return null
+    var cursor = start + 2
+    while (cursor + 1 < length) {
+        val c = this[cursor]
+        if (c == '\\') {
+            cursor += 2
+            continue
+        }
+        if (c == '\n' || c == '`' || c == '$' || c == '<') return null
+        if (c == '=' && this[cursor + 1] == '=') break
+        cursor++
+    }
+    if (cursor + 1 >= length) return null
+    val contentLength = cursor - start - 2
+    if (contentLength > MAX_MARK_LENGTH || this[cursor - 1].isWhitespace()) return null
+    val after = getOrNull(cursor + 2)
+    if (after != null && (after == '=' || after.isAsciiLetterOrDigit())) return null
+    return InlineSpan("mark", start + 2, cursor, cursor + 2)
+}
+
+private fun Char.isAsciiLetterOrDigit(): Boolean = this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
+
+/** 上下标前面的字符：字母、数字（不含汉字、假名、谚文）或右括号 */
+private fun isScriptBase(c: Char): Boolean = c in ")]}" || (c.isLetterOrDigit() && !isCjkLetter(c))
+
+private fun isCjkLetter(c: Char): Boolean = when (Character.UnicodeScript.of(c.code)) {
+    Character.UnicodeScript.HAN,
+    Character.UnicodeScript.HIRAGANA,
+    Character.UnicodeScript.KATAKANA,
+    Character.UnicodeScript.HANGUL,
+    -> true
+
+    else -> false
+}
+
+/** 中文标点和全角符号（、，。；：！？（）等） */
+private fun isCjkPunctuation(c: Char): Boolean = c in '　'..'〿' || c in '＀'..'￯'
+
+/** `](地址)`：链接地址原样复制，地址里允许成对的括号 */
+private fun CharSequence.copyLinkDestination(start: Int, out: StringBuilder): Int {
+    var depth = 0
+    var cursor = start + 1
+    while (cursor < length) {
+        val c = this[cursor]
+        if (c == '\n') break
+        if (c == '(') depth++
+        if (c == ')') {
+            depth--
+            if (depth == 0) {
+                out.append(this, start, cursor + 1)
+                return cursor + 1
+            }
+        }
+        cursor++
+    }
+    out.append(']')
+    return start + 1
+}
+
+private fun CharSequence.isUrlStart(index: Int): Boolean {
+    if (index > 0 && this[index - 1].isLetterOrDigit()) return false
+    return startsWith("http://", index) || startsWith("https://", index)
+}
+
+private fun CharSequence.copyUrl(start: Int, out: StringBuilder): Int {
+    var cursor = start
+    while (cursor < length && !this[cursor].isWhitespace() && this[cursor] != '<') cursor++
+    out.append(this, start, cursor)
+    return cursor
 }

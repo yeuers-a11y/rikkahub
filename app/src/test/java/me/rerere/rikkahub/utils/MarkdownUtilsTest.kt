@@ -1,6 +1,11 @@
 package me.rerere.rikkahub.utils
 
+import androidx.compose.ui.text.style.BaselineShift
+import me.rerere.bettertext.markdown.MarkdownBlock
+import me.rerere.bettertext.markdown.MarkdownInline
+import me.rerere.bettertext.markdown.parseMarkdown
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MarkdownUtilsTest {
@@ -98,5 +103,71 @@ class MarkdownUtilsTest {
             "<a href=\"1~2\">3\\~4</a>",
             "<a href=\"1~2\">3~4</a>".escapeRangeTildes()
         )
+    }
+
+    @Test
+    fun `convert superscript subscript and mark`() {
+        assertEquals("E = mc<sup>2</sup>", "E = mc^2^".convertExtendedInlineSyntax())
+        assertEquals("H<sub>2</sub>O 和 CO<sub>2</sub>", "H~2~O 和 CO~2~".convertExtendedInlineSyntax())
+        assertEquals("x<sub>i</sub><sup>2</sup>", "x~i~^2^".convertExtendedInlineSyntax())
+        assertEquals("10<sup>-3</sup> m", "10^-3^ m".convertExtendedInlineSyntax())
+        assertEquals("(a+b)<sup>n</sup>", "(a+b)^n^".convertExtendedInlineSyntax())
+        assertEquals("这是<mark>重点</mark>内容", "这是==重点==内容".convertExtendedInlineSyntax())
+        assertEquals("这是 <mark>两个 词</mark> 内容", "这是 ==两个 词== 内容".convertExtendedInlineSyntax())
+    }
+
+    @Test
+    fun `leave strikethrough and plain text alone`() {
+        listOf(
+            "~~删除~~",
+            "好的^_^",
+            "好的^o^",
+            "周一~周五、周六~周日",
+            "2^10+3^5",
+            "a ^b c^",
+            "x^ 2^",
+            "x==1 and y==2",
+            "a == b == c",
+            "=====",
+            "脚注[^1]和[^2]",
+            "x^2 和 y^3",
+            "~删除~ 和 ~~删除~~",
+        ).forEach { assertEquals(it, it, it.convertExtendedInlineSyntax()) }
+    }
+
+    @Test
+    fun `leave code math links and urls alone`() {
+        listOf(
+            "`x^2^`",
+            "```\nH~2~O\n```",
+            "\$x^2^\$",
+            "\\(x^2^\\)",
+            "[链接](https://a.com/x^2^)",
+            "见 https://example.com/~a~b 这里",
+            "<a title=\"x^2^\">t</a>",
+            "x\\^2^",
+        ).forEach { assertEquals(it, it, it.convertExtendedInlineSyntax()) }
+    }
+
+    @Test
+    fun `preprocess escapes ranges before subscripts`() {
+        assertEquals("约 3\\~4k，H<sub>2</sub>O", "约 3~4k，H~2~O".preprocessMarkdown())
+        assertEquals("1\\~2", "1~2".preprocessMarkdown())
+    }
+
+    @Test
+    fun `superscript and subscript render as shifted text`() {
+        val paragraph = parseMarkdown("H~2~O 和 E = mc^2^ 和 ==重点==".preprocessMarkdown()).blocks.single()
+        val styled = (paragraph as MarkdownBlock.Paragraph).content.filterIsInstance<MarkdownInline.Styled>()
+        assertEquals(3, styled.size)
+        assertEquals(BaselineShift.Subscript, styled[0].style.baselineShift)
+        assertEquals("2", (styled[0].children.single() as MarkdownInline.Text).text)
+        assertEquals(BaselineShift.Superscript, styled[1].style.baselineShift)
+        assertTrue(styled[2].style.background.alpha > 0f)
+    }
+
+    @Test
+    fun `strip markdown keeps script text`() {
+        assertEquals("H2O 和 x2", "H~2~O 和 x^2^".stripMarkdown())
     }
 }

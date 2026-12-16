@@ -15,7 +15,7 @@ import me.rerere.bettertext.highlight.MAX_HIGHLIGHTED_LENGTH
 import me.rerere.bettertext.markdown.MarkdownDocument
 import me.rerere.bettertext.markdown.MarkdownStreamParser
 import me.rerere.bettertext.markdown.rememberMarkdownDocument
-import me.rerere.rikkahub.utils.escapeRangeTildes
+import me.rerere.rikkahub.utils.preprocessMarkdown
 
 /**
  * 解析好的 Markdown 文档缓存。
@@ -59,7 +59,7 @@ internal object MarkdownDocumentCache {
 
     // 和 BetterText 的 rememberMarkdownDocument 首次组合时的解析方式保持一致
     private fun parse(content: String, softBreakAsLineBreak: Boolean): MarkdownDocument =
-        MarkdownStreamParser(softBreakAsLineBreak).parse(content.escapeRangeTildes(), false)
+        MarkdownStreamParser(softBreakAsLineBreak).parse(content.preprocessMarkdown(), false)
 }
 
 private class DocumentHolder {
@@ -81,7 +81,7 @@ internal fun rememberCachedMarkdownDocument(
 ): MarkdownDocument {
     val holder = remember { DocumentHolder() }
     val document = if (streaming) {
-        val rendered = remember(content) { content.escapeRangeTildes() }
+        val rendered = remember(content) { content.preprocessMarkdown() }
         rememberMarkdownDocument(rendered, softBreakAsLineBreak, true)
     } else {
         val immediate = remember(content, softBreakAsLineBreak) {

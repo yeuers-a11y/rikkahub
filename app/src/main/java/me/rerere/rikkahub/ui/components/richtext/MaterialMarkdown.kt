@@ -78,7 +78,8 @@ fun MaterialMarkdown(
 ) {
     val merged = LocalTextStyle.current.merge(style)
     val resolved = merged.copy(color = merged.color.takeOrElse { LocalContentColor.current })
-    // GFM 把单个 ~ 当成删除线定界符，`3~4k ... 3~5` 会被误渲染成删除线，解析前会先转义数字区间。
+    // 解析前先预处理：转义数字区间里的 ~（GFM 会把 `3~4k ... 3~5` 当成删除线），
+    // 再把 `x^2^`、`H~2~O`、`==重点==` 转成上标、下标和高亮的 HTML 标签
     // 已完成的内容走全局缓存，消息滑出屏幕再滑回来不用在主线程重新解析
     val document = rememberCachedMarkdownDocument(
         content = content,
