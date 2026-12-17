@@ -384,12 +384,6 @@ class ResponseAPI(
                                 if (reasoningId != null && !emittedReasoningIds.add(reasoningId)) {
                                     return@forEach
                                 }
-                                // 先输出累积的文本/图片内容
-                                if (contentBuffer.isNotEmpty()) {
-                                    addContentItem(MessageRole.ASSISTANT, contentBuffer)
-                                    contentBuffer.clear()
-                                }
-                                // 输出 reasoning item
                                 val reasoningParts = if (reasoningId == null) {
                                     listOf(part)
                                 } else {
@@ -397,6 +391,21 @@ class ResponseAPI(
                                         it.metadataAs<OpenAIReasoningMetadata>()?.reasoningId == reasoningId
                                     }
                                 }
+                                // 请求带 store=false，服务端不保存推理项：既没有 encrypted_content 又没有原文时，
+                                // 只带 id 回放会报 404 "Item ... not found"，而这条消息每轮都要回放，整个会话就再也发不出去。
+                                // 没开 include、或在 output_item.done 之前中断的推理都是这样，直接省略
+                                val hasReasoningText = reasoningParts.any {
+                                    it.reasoningType == ReasoningType.REASONING_TEXT && it.reasoning.isNotEmpty()
+                                }
+                                if (reasoningMetadata?.encryptedContent == null && !hasReasoningText) {
+                                    return@forEach
+                                }
+                                // 先输出累积的文本/图片内容
+                                if (contentBuffer.isNotEmpty()) {
+                                    addContentItem(MessageRole.ASSISTANT, contentBuffer)
+                                    contentBuffer.clear()
+                                }
+                                // 输出 reasoning item
                                 add(buildJsonObject {
                                     put("type", "reasoning")
                                     reasoningId?.let { put("id", it) }

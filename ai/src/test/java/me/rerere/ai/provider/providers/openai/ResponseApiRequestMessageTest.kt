@@ -356,6 +356,26 @@ class ResponseApiRequestMessageTest {
     }
 
     @Test
+    fun `summary only reasoning without encrypted content is not replayed`() {
+        val items = invokeBuildMessages(listOf(
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = listOf(
+                    UIMessagePart.Reasoning(
+                        reasoning = "summary",
+                        metadata = OpenAIReasoningMetadata(reasoningId = "rs_1").toMetadata(),
+                        reasoningType = ReasoningType.SUMMARY_TEXT,
+                    ),
+                    UIMessagePart.Text("answer"),
+                ),
+            ),
+        ))
+
+        assertTrue(items.none { it.jsonObject["type"]?.jsonPrimitive?.content == "reasoning" })
+        assertEquals(1, items.size)
+    }
+
+    @Test
     fun `unencrypted reasoning should replay plaintext content`() {
         val reasoningItem = invokeBuildMessages(listOf(
             UIMessage(

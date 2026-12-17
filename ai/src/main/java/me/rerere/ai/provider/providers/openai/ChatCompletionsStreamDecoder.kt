@@ -119,7 +119,8 @@ internal class ChatCompletionsStreamDecoder : StreamChunkDecoder {
                     if (imageObject["type"]?.jsonPrimitive?.contentOrNull != "image_url") return@forEach
                     val url = imageObject["image_url"]?.jsonObjectOrNull
                         ?.get("url")?.jsonPrimitive?.contentOrNull ?: return@forEach
-                    require(url.startsWith("data:image")) { "Only data uri is supported" }
+                    // 只支持 data URI；其他形式跳过这张图，不能让整个回复中断
+                    if (!url.startsWith("data:image")) return@forEach
                     add(UIMessagePart.Image(url.substringAfter("data:image/png;base64,")))
                 }
             },
@@ -154,7 +155,7 @@ internal class ChatCompletionsStreamDecoder : StreamChunkDecoder {
 
     private fun parseAnnotations(array: JsonArray): List<UIMessageAnnotation> = array.mapNotNull { element ->
         val annotation = element.jsonObjectOrNull ?: return@mapNotNull null
-        val type = annotation["type"]?.jsonPrimitive?.contentOrNull ?: error("type is null")
+        val type = annotation["type"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
         when (type) {
             "url_citation" -> UIMessageAnnotation.UrlCitation(
                 title = annotation["url_citation"]?.jsonObjectOrNull
@@ -162,7 +163,8 @@ internal class ChatCompletionsStreamDecoder : StreamChunkDecoder {
                 url = annotation["url_citation"]?.jsonObjectOrNull
                     ?.get("url")?.jsonPrimitive?.contentOrNull ?: "",
             )
-            else -> error("unknown annotation type: $type")
+            // 不认识的注解类型跳过，不能让整个回复中断
+            else -> null
         }
     }
 
@@ -230,10 +232,14 @@ internal class ChatCompletionsStreamDecoder : StreamChunkDecoder {
                         addAll(closeText())
                         addAll(closeReasoning())
                         addAll(closeTools())
-                        val id = imageId ?: nextId(sourceId, "image").also {
-                            imageId = it
-                            add(StreamChunk.ImageStart(it, metadata = part.metadata))
-                        }
+                        // images 里每一项都是一张完整的图：先结束上一张，否则第二张的数据会接在第一张后面变成坏图
+                        addAll(closeImage())
+                        val id = nextId(sourceId, "image").also { imageId = it }
+                        val mimeType = part.url.takeIf { it.startsWith("data:") }
+                            ?.substringAfter("data:")?.substringBefore(';')
+                            ?.takeIf { it.isNotBlank() }
+                            ?: "image/png"
+                        add(StreamChunk.ImageStart(id, mimeType = mimeType, metadata = part.metadata))
                         add(StreamChunk.ImageDelta(id, part.url.substringAfter(";base64,", part.url), part.metadata))
                     }
                     else -> Unit

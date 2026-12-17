@@ -80,8 +80,10 @@ internal fun collectInjections(
         it.enabled && assistant.lorebookIds.contains(it.id)
     }
     if (enabledLorebooks.isNotEmpty()) {
-        // 提取上下文用于匹配（只取非 SYSTEM 消息）
+        // 提取上下文用于匹配（只取非 SYSTEM 消息）。正在生成的回复不参与匹配：
+        // 否则多步工具调用时每一步命中的条目都可能不同，system 跟着变，整段历史的提示词缓存都会失效
         val nonSystemMessages = messages.filter { it.role != MessageRole.SYSTEM }
+            .let { it.dropLast(it.inProgressTailSize()) }
 
         enabledLorebooks.forEach { lorebook ->
             lorebook.entries
@@ -104,6 +106,8 @@ internal fun applyInjections(
     byPosition: Map<InjectionPosition, List<PromptInjection>>
 ): List<UIMessage> {
     val result = messages.toMutableList()
+    // 正在生成的回复始终留在末尾；底部和按深度的注入从它之前数起，同一轮的多个步骤里注入位置不变
+    val tailSize = messages.inProgressTailSize()
 
     // 找到系统消息的索引（通常是第一条）
     val systemIndex = result.indexOfFirst { it.role == MessageRole.SYSTEM }
@@ -195,7 +199,7 @@ internal fun applyInjections(
     // 处理 BOTTOM_OF_CHAT：在最后一条消息之前插入
     val bottomInjections = byPosition[InjectionPosition.BOTTOM_OF_CHAT]
     if (!bottomInjections.isNullOrEmpty()) {
-        var insertIndex = (result.size - 1).coerceAtLeast(0)
+        var insertIndex = (result.size - tailSize - 1).coerceAtLeast(0)
         insertIndex = findSafeInsertIndex(result, insertIndex)
         createMergedInjectionMessages(bottomInjections).forEach { message ->
             result.add(insertIndex, message)
@@ -212,7 +216,7 @@ internal fun applyInjections(
             val injections = byDepth[depth] ?: return@forEach
             // 计算插入位置：result.size - depth，但要确保在有效范围内
             // depth=1 表示在最后一条消息之前，depth=2 表示在倒数第二条之前...
-            var insertIndex = (result.size - depth.coerceAtLeast(1)).coerceIn(0, result.size)
+            var insertIndex = (result.size - tailSize - depth.coerceAtLeast(1)).coerceIn(0, result.size)
             insertIndex = findSafeInsertIndex(result, insertIndex)
             createMergedInjectionMessages(injections).forEach { message ->
                 result.add(insertIndex, message)
@@ -222,6 +226,12 @@ internal fun applyInjections(
     }
 
     return result
+}
+
+/** 最后一条用户消息之后的消息数，即这一轮正在生成（多步工具调用时逐步变长）的回复 */
+internal fun List<UIMessage>.inProgressTailSize(): Int {
+    val lastUser = indexOfLast { it.role == MessageRole.USER }
+    return if (lastUser < 0) 0 else size - lastUser - 1
 }
 
 private val SYNTHETIC_INJECTION_TIME = kotlinx.datetime.LocalDateTime(2000, 1, 1, 0, 0)

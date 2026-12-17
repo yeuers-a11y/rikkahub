@@ -14,6 +14,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonArrayBuilder
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -65,7 +66,6 @@ import me.rerere.ai.util.json
 import me.rerere.ai.util.logRequestBody
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
-import me.rerere.ai.util.removeElements
 import me.rerere.ai.util.shouldMarkKeyFailed
 import me.rerere.ai.util.stringSafe
 import me.rerere.common.http.await
@@ -455,7 +455,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                                     put(
                                         key = "parameters",
                                         element = json.encodeToJsonElement(tool.parameters())
-                                            .removeElements(
+                                            .removeSchemaKeywords(
                                                 listOf(
                                                     "const",
                                                     "exclusiveMaximum",
@@ -956,4 +956,28 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
             cachedTokens = cachedTokens
         )
     }
+}
+
+/** 定义属性名而不是 schema 关键字的字段：它们的键是参数名，只能处理值 */
+private val SCHEMA_NAME_MAPS = setOf("properties", "patternProperties", "\$defs", "definitions")
+
+/**
+ * 去掉 Gemini 不支持的 schema 关键字。和按键名递归删除不同，`properties` 下的键是参数名，
+ * 参数恰好叫 format、enum 时不能把参数本身删掉，否则 required 里还留着它，请求会 400。
+ */
+internal fun JsonElement.removeSchemaKeywords(keywords: List<String>): JsonElement = when (this) {
+    is JsonObject -> JsonObject(
+        entries
+            .filter { (key, _) -> key !in keywords }
+            .associate { (key, value) ->
+                key to if (key in SCHEMA_NAME_MAPS && value is JsonObject) {
+                    JsonObject(value.mapValues { (_, schema) -> schema.removeSchemaKeywords(keywords) })
+                } else {
+                    value.removeSchemaKeywords(keywords)
+                }
+            }
+    )
+
+    is JsonArray -> JsonArray(map { it.removeSchemaKeywords(keywords) })
+    else -> this
 }

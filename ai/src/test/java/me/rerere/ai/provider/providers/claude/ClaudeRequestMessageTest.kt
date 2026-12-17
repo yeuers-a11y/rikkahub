@@ -464,4 +464,37 @@ class ClaudeRequestMessageTest {
             output = listOf(UIMessagePart.Text(output))
         )
     }
+
+    @Test
+    fun `unsigned thinking is dropped for the official endpoint`() {
+        val messages = invokeBuildMessages(listOf(
+            UIMessage.user("hi"),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = listOf(UIMessagePart.Reasoning(reasoning = "stopped while thinking")),
+            ),
+            UIMessage.user("again"),
+            UIMessage(
+                role = MessageRole.ASSISTANT,
+                parts = listOf(
+                    UIMessagePart.Reasoning(
+                        reasoning = "signed",
+                        metadata = ClaudeReasoningMetadata(signature = "sig").toMetadata(),
+                    ),
+                    UIMessagePart.Reasoning(
+                        reasoning = "empty signature",
+                        metadata = ClaudeReasoningMetadata(signature = "").toMetadata(),
+                    ),
+                    UIMessagePart.Text("answer"),
+                ),
+            ),
+        ))
+        val cleaned = with(provider) { messages.withoutUnsignedThinking() }
+
+        // 只剩空思考块的助手消息整条去掉
+        assertEquals(listOf("user", "user", "assistant"), cleaned.map { it.jsonObject["role"]!!.jsonPrimitive.content })
+        val blocks = cleaned.last().jsonObject["content"]!!.jsonArray
+        assertEquals(listOf("thinking", "text"), blocks.map { it.jsonObject["type"]!!.jsonPrimitive.content })
+        assertEquals("sig", blocks.first().jsonObject["signature"]!!.jsonPrimitive.content)
+    }
 }

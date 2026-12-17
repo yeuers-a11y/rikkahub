@@ -360,14 +360,41 @@ class PromptInjectionTransformerTest {
             lorebooks = emptyList()
         )
 
-        // depth=2 means insert before the 2nd message from the end
-        // Original: [System, User1, Asst1, User2, Asst2] (5 messages)
-        // Insert at index 5-2=3, so: [System, User1, Asst1, Injected, User2, Asst2]
+        // Asst2 是正在生成的回复，深度从 User2 往前数，和这一轮第一步（列表以 User2 结尾）的位置一致
+        // [System, User1, Asst1, User2 | Asst2] -> index 4-2=2: [System, User1, Injected, Asst1, User2, Asst2]
         assertEquals(6, result.size)
-        assertEquals(MessageRole.USER, result[3].role)
-        assertEquals("At depth 2 content", getMessageText(result[3]))
-        assertEquals(MessageRole.USER, result[4].role)
+        assertEquals(MessageRole.USER, result[2].role)
+        assertEquals("At depth 2 content", getMessageText(result[2]))
+        assertEquals("Response 1", getMessageText(result[3]))
         assertEquals("Message 2", getMessageText(result[4]))
+    }
+
+    @Test
+    fun `AT_DEPTH position stays the same across steps of one turn`() {
+        val injectionId = Uuid.random()
+        val injection = createModeInjection(
+            id = injectionId,
+            position = InjectionPosition.AT_DEPTH,
+            injectDepth = 2,
+            content = "Depth note"
+        )
+        val history = listOf(
+            UIMessage.system("System prompt"),
+            UIMessage.user("Message 1"),
+            UIMessage.assistant("Response 1"),
+            UIMessage.user("Message 2"),
+        )
+        fun transform(messages: List<UIMessage>) = transformMessages(
+            messages = messages,
+            assistant = createAssistant(modeInjectionIds = setOf(injectionId)),
+            modeInjections = listOf(injection),
+            lorebooks = emptyList()
+        )
+
+        val firstStep = transform(history)
+        val laterStep = transform(history + UIMessage.assistant("Partial reply"))
+
+        assertEquals(firstStep, laterStep.dropLast(1))
     }
 
     @Test
@@ -393,8 +420,10 @@ class PromptInjectionTransformerTest {
             lorebooks = emptyList()
         )
 
+        // "Hi!" 是正在生成的回复，depth=1 落在用户消息之前
         assertEquals(4, result.size)
-        assertEquals("Before last", getMessageText(result[2]))
+        assertEquals("Before last", getMessageText(result[1]))
+        assertEquals("Hello", getMessageText(result[2]))
         assertEquals("Hi!", getMessageText(result[3]))
     }
 
@@ -490,7 +519,8 @@ class PromptInjectionTransformerTest {
         val messages = listOf(
             UIMessage.system("System prompt"),
             UIMessage.user("Hello"),
-            UIMessage.assistant("Hi!")
+            UIMessage.assistant("Hi!"),
+            UIMessage.user("Again")
         )
 
         val result = transformMessages(
@@ -501,8 +531,8 @@ class PromptInjectionTransformerTest {
         )
 
         // Same depth injections should be merged into one message
-        assertEquals(4, result.size)
-        val injectedText = getMessageText(result[1])
+        assertEquals(5, result.size)
+        val injectedText = getMessageText(result[2])
         assertTrue(injectedText.contains("Higher priority"))
         assertTrue(injectedText.contains("Lower priority"))
         // Higher priority should come first

@@ -75,6 +75,7 @@ import me.rerere.common.http.await
 import me.rerere.common.http.awaitAndUse
 import me.rerere.common.http.jsonPrimitiveOrNull
 import me.rerere.common.http.sse.newEventSource
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -446,7 +447,9 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
             put("model", params.model.modelId)
             put(
                 "messages",
-                buildMessages(messages, providerSetting.promptCaching, providerSetting.promptCacheTtl)
+                buildMessages(messages, providerSetting.promptCaching, providerSetting.promptCacheTtl).let {
+                    if (isOfficialAnthropic(providerSetting.baseUrl)) it.withoutUnsignedThinking() else it
+                }
             )
             put("max_tokens", params.maxTokens ?: 64_000)
 
@@ -558,6 +561,31 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
             }
         }.mergeCustomBody(params.customBody)
     }
+
+    /**
+     * 官方接口会以 Invalid signature 拒绝没有签名的思考块：思考中途停止、换模型前留下的推理、
+     * <think> 标签转出来的推理都是这样，而这条消息每轮都要回放，整个会话就再也发不出去。
+     * 旧轮次的思考本来就可以省略，直接去掉；去掉后没内容的助手消息整条不发。
+     * 兼容 Anthropic 格式的第三方服务可能不签名却要求回传思考，所以只对官方地址这样处理。
+     */
+    internal fun JsonArray.withoutUnsignedThinking(): JsonArray = JsonArray(mapNotNull { element ->
+        val message = element.jsonObject
+        if (message["role"]?.jsonPrimitive?.contentOrNull != "assistant") return@mapNotNull message
+        val content = message["content"]?.jsonArray ?: return@mapNotNull message
+        val kept = content.filterNot { block ->
+            val obj = block.jsonObject
+            obj["type"]?.jsonPrimitive?.contentOrNull == "thinking" &&
+                obj["signature"]?.jsonPrimitive?.contentOrNull.isNullOrBlank()
+        }
+        when {
+            kept.size == content.size -> message
+            kept.isEmpty() -> null
+            else -> JsonObject(message + ("content" to JsonArray(kept)))
+        }
+    })
+
+    private fun isOfficialAnthropic(baseUrl: String): Boolean =
+        baseUrl.toHttpUrlOrNull()?.host?.let { it == "api.anthropic.com" } == true
 
     private fun cacheControlEphemeral(promptCacheTtl: ClaudePromptCacheTtl) = buildJsonObject {
         put("type", "ephemeral")
@@ -766,21 +794,28 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                 })
             }.onFailure {
                 Log.w(TAG, "encode image failed: $url", it)
+                // Anthropic 拒绝空的 text 块，图片文件被清理后整个会话都会发不出去
                 put("type", "text")
-                put("text", "")
+                put("text", "[image unavailable]")
             }
         }
 
-        is UIMessagePart.Reasoning -> buildJsonObject {
+        is UIMessagePart.Reasoning -> {
             val claudeMetadata = metadataAs<ClaudeReasoningMetadata>()
             val redactedData = claudeMetadata?.redactedData
+            val signature = claudeMetadata?.signature?.takeIf { it.isNotBlank() }
             if (redactedData != null) {
-                put("type", "redacted_thinking")
-                put("data", redactedData)
+                buildJsonObject {
+                    put("type", "redacted_thinking")
+                    put("data", redactedData)
+                }
             } else {
-                put("type", "thinking")
-                put("thinking", reasoning)
-                claudeMetadata?.signature?.let { put("signature", it) }
+                buildJsonObject {
+                    put("type", "thinking")
+                    put("thinking", reasoning)
+                    // 思考中途停止时 content_block_start 给的空签名不能当成签名发回去
+                    signature?.let { put("signature", it) }
+                }
             }
         }
 

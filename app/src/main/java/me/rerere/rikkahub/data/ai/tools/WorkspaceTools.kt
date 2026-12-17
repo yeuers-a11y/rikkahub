@@ -250,7 +250,6 @@ private fun createEditFileTool(
                     put("replacements", result.replacements)
                     if (result.strategy != ExactReplacer.name) put("matchStrategy", result.strategy)
                     put("sizeBytes", entry.sizeBytes)
-                    put("updatedAt", entry.updatedAt)
                 }.toString(),
                 // diff 存入 metadata 供 UI 渲染 diff view, 不会随工具结果发送给 API
                 metadata = diff?.let { d -> DiffMetadata(diff = d).toMetadata() },
@@ -611,7 +610,7 @@ internal fun WorkspaceFileEntry.toJson() = buildJsonObject {
     put("path", path)
     val baseName = path.trimEnd('/').substringAfterLast('/').ifBlank { "/" }
     if (name != baseName) put("name", name)
-    put("isDirectory", isDirectory)
+    // 只用于写文件的结果：模型用不上毫秒时间戳，目录标记只在确实是目录时才有信息量
+    if (isDirectory) put("isDirectory", true)
     put("sizeBytes", sizeBytes)
-    put("updatedAt", updatedAt)
 }
