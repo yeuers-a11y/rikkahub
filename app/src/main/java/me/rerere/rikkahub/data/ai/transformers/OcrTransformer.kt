@@ -44,12 +44,14 @@ object OcrTransformer : MessageLocalTransformer, KoinComponent {
             valueSerializer = String.serializer(),
             json = json
         )
+        // 识别结果会写进发给模型的历史里：旧图片被挤出缓存后重新识别，模型每次输出都不一样，
+        // 从那条消息起提示词缓存全部失效，还要再付一次识别费用。条目只有几百字，多存一些
         LruCache(
-            capacity = 64,
+            capacity = 512,
             store = store,
             deleteOnEvict = true,
             preloadFromStore = true,
-            expireAfterWriteMillis = 3.days.inWholeMilliseconds,
+            expireAfterWriteMillis = 30.days.inWholeMilliseconds,
         )
     }
 
