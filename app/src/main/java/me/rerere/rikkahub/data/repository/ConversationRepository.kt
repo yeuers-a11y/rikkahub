@@ -370,7 +370,8 @@ class ConversationRepository(
                 )
             }
         }
-        updateMessageIndex(conversation)
+        // 只改了标题、配置这类会话字段时消息没变，不必把整个会话的索引读一遍再比对
+        if (previous?.messageNodes !== conversation.messageNodes) updateMessageIndex(conversation)
     }
 
     /** 删除会话和它引用的附件。消息读不出来时也要删得掉，只是找不到附件、没法一起清理 */

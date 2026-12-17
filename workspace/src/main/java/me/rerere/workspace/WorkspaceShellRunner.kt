@@ -168,11 +168,22 @@ internal class StreamWriter(
     fun join(millis: Long) = thread.join(millis)
 }
 
+/**
+ * 收集一个输出流。超过 [maxChars] 时保留开头和结尾各一半、丢掉中间：
+ * 构建、测试这类命令的报错和汇总都在最后，只留开头会把真正有用的部分丢掉。
+ */
 internal class StreamCollector(
     stream: InputStream,
     private val maxChars: Int = MAX_OUTPUT_CHARS,
 ) {
-    private val builder = StringBuilder()
+    private val headLimit = maxChars - maxChars / 2
+    private val head = StringBuilder()
+
+    // 结尾的环形缓冲，只在开头写满之后使用
+    private val tail = CharArray(maxChars / 2)
+    private var tailStart = 0
+    private var tailSize = 0
+    private var totalChars = 0L
 
     @Volatile
     var truncated = false
@@ -185,16 +196,8 @@ internal class StreamCollector(
                 while (true) {
                     val read = reader.read(buffer)
                     if (read < 0) break
-                    // 超出上限后继续读到 EOF 并丢弃，否则管道写满会阻塞子进程导致其无法退出
-                    synchronized(builder) {
-                        val remaining = maxChars - builder.length
-                        if (remaining > 0) {
-                            builder.append(buffer, 0, minOf(read, remaining))
-                        }
-                        if (read > remaining) {
-                            truncated = true
-                        }
-                    }
+                    // 超出上限后继续读到 EOF，否则管道写满会阻塞子进程导致其无法退出
+                    synchronized(head) { append(buffer, read) }
                 }
             }
         } catch (_: IOException) {
@@ -207,9 +210,42 @@ internal class StreamCollector(
         start()
     }
 
+    private fun append(buffer: CharArray, length: Int) {
+        totalChars += length
+        var offset = 0
+        val toHead = minOf(length, headLimit - head.length)
+        if (toHead > 0) {
+            head.append(buffer, 0, toHead)
+            offset = toHead
+        }
+        if (offset == length) return
+        if (tail.isEmpty()) {
+            truncated = true
+            return
+        }
+        for (i in offset until length) {
+            if (tailSize < tail.size) {
+                tail[(tailStart + tailSize) % tail.size] = buffer[i]
+                tailSize++
+            } else {
+                tail[tailStart] = buffer[i]
+                tailStart = (tailStart + 1) % tail.size
+                truncated = true
+            }
+        }
+    }
+
     fun join(millis: Long) = thread.join(millis)
 
-    fun text(): String = synchronized(builder) { builder.toString() }
+    fun text(): String = synchronized(head) {
+        if (tailSize == 0) return head.toString()
+        val omitted = totalChars - head.length - tailSize
+        buildString(head.length + tailSize + 64) {
+            append(head)
+            if (omitted > 0) append("\n[... ").append(omitted).append(" chars omitted ...]\n")
+            for (i in 0 until tailSize) append(tail[(tailStart + i) % tail.size])
+        }
+    }
 }
 
 /** POSIX shell 单引号转义 */

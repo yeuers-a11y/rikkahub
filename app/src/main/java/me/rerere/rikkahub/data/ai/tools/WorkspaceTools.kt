@@ -107,11 +107,20 @@ private fun createReadFileTool(
     description = """
         Read a UTF-8 text or image file by absolute Rootfs path.
         Images: png/jpg/jpeg/gif/webp/bmp/svg/heic/heif/avif/ico.
+        Large text files return one page with line numbers and `nextOffset`; read more with `offset`/`limit`.
     """.trimIndent().replace("\n", " "),
     parameters = {
         InputSchema.Obj(
             properties = buildJsonObject {
                 putPathProperty(required = true)
+                put("offset", buildJsonObject {
+                    put("type", "integer")
+                    put("description", "1-based start line")
+                })
+                put("limit", buildJsonObject {
+                    put("type", "integer")
+                    put("description", "Max lines to read")
+                })
             },
             required = listOf("path"),
         )
@@ -124,12 +133,23 @@ private fun createReadFileTool(
         if (path.isImagePath()) {
             workspaceRepository.readImageInRootfs(workspaceId, path)
         } else {
-            val text = workspaceRepository.readTextInRootfs(workspaceId, path)
+            val params = it.jsonObject
+            val page = paginateFileText(
+                text = workspaceRepository.readTextInRootfs(workspaceId, path),
+                offset = params.int("offset"),
+                limit = params.int("limit"),
+            )
             listOf(
                 UIMessagePart.Text(
                     buildJsonObject {
                         put("path", path)
-                        put("text", text)
+                        put("text", page.text)
+                        if (!page.wholeFile) {
+                            put("startLine", page.startLine)
+                            put("endLine", page.endLine)
+                            put("totalLines", page.totalLines)
+                            page.nextOffset?.let { next -> put("nextOffset", next) }
+                        }
                     }.toString()
                 )
             )
@@ -316,7 +336,7 @@ private fun createShellTool(
         val output = if (runInBackground && background != null) {
             background.manager.start(background.conversationId, workspaceId, command, cwd).toJson()
         } else {
-            val timeoutMillis = params.string("timeout")?.toLongOrNull()
+            val timeoutMillis = params.int("timeout")?.toLong()
                 ?.coerceIn(1L, SHELL_TIMEOUT_MAX_SECONDS)
                 ?.times(1_000L)
                 ?: WorkspaceManager.DEFAULT_COMMAND_TIMEOUT_MS
@@ -361,7 +381,7 @@ private fun createShellOutputTool(background: BackgroundShell) = Tool(
     execute = {
         val params = it.jsonObject
         val taskId = params.string("task_id") ?: error("task_id is required")
-        val waitMillis = (params.string("wait")?.toLongOrNull() ?: 0L)
+        val waitMillis = (params.int("wait")?.toLong() ?: 0L)
             .coerceIn(0L, SHELL_TIMEOUT_MAX_SECONDS) * 1_000L
         val result = background.manager.readOutput(background.conversationId, taskId, waitMillis)
         listOf(
@@ -409,6 +429,10 @@ private fun BackgroundShellTask.toJson(extra: JsonObjectBuilder.() -> Unit = {})
 
 private fun kotlinx.serialization.json.JsonObject.string(name: String): String? =
     this[name]?.jsonPrimitive?.contentOrNull
+
+// 模型有时把数字写成字符串或小数，都按整数理解
+private fun kotlinx.serialization.json.JsonObject.int(name: String): Int? =
+    string(name)?.trim()?.let { it.toIntOrNull() ?: it.toDoubleOrNull()?.toInt() }
 
 internal suspend fun WorkspaceRepository.readTextInRootfs(
     workspaceId: String,
