@@ -366,7 +366,8 @@ class ChatRequestFactory(
             ),
             cache = transformedMessages,
             conversationId = turn.conversationId,
-            // 只包含 MessageLocalTransformer 真正依赖的字段：annotate_tool / MCP 重连 / 界面设置更新不会清空本地历史转换缓存
+            // 只包含 MessageLocalTransformer 真正依赖的字段：annotate_tool / MCP 重连 / 界面设置更新不会清空本地历史转换缓存；
+            // 工作目录只有不进缓存的 WorkspaceReminderTransformer 用到，切目录不能让历史文档重新解析、重新上传
             fingerprint = LocalTransformFingerprint(
                 modelId = turn.model.id,
                 modelApiId = turn.model.modelId,
@@ -378,7 +379,6 @@ class ChatRequestFactory(
                 workspaceId = assistant.workspaceId,
                 userNickname = turn.settings.displaySetting.userNickname,
                 ocr = ocrFingerprint(turn.model, turn.settings),
-                workspaceCwd = turn.workspaceCwd,
             ),
         ).expandNotices()
         val params = TextGenerationParams(
@@ -463,7 +463,6 @@ private data class LocalTransformFingerprint(
     val workspaceId: Uuid?,
     val userNickname: String,
     val ocr: OcrFingerprint?,
-    val workspaceCwd: String?,
 )
 
 internal data class OcrFingerprint(

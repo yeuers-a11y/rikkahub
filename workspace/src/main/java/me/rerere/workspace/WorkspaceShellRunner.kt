@@ -239,11 +239,26 @@ internal class StreamCollector(
 
     fun text(): String = synchronized(head) {
         if (tailSize == 0) return head.toString()
-        val omitted = totalChars - head.length - tailSize
-        buildString(head.length + tailSize + 64) {
+        if (totalChars <= head.length + tailSize) {
+            return buildString(head.length + tailSize) {
+                append(head)
+                for (i in 0 until tailSize) append(tail[(tailStart + i) % tail.size])
+            }
+        }
+        // 省略标记占用结尾的额度，总长度仍不超过 maxChars；标记里的数字会随占用的长度变化，算到稳定为止
+        var skip = 0
+        var marker: String
+        while (true) {
+            val omitted = totalChars - head.length - (tailSize - skip)
+            marker = "\n[... $omitted chars omitted ...]\n"
+            val needed = marker.length.coerceAtMost(tailSize)
+            if (needed == skip) break
+            skip = needed
+        }
+        buildString(head.length + marker.length + tailSize - skip) {
             append(head)
-            if (omitted > 0) append("\n[... ").append(omitted).append(" chars omitted ...]\n")
-            for (i in 0 until tailSize) append(tail[(tailStart + i) % tail.size])
+            append(marker)
+            for (i in skip until tailSize) append(tail[(tailStart + i) % tail.size])
         }
     }
 }

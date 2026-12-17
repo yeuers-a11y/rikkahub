@@ -9,6 +9,7 @@ import io.modelcontextprotocol.kotlin.sdk.client.Client
 import io.modelcontextprotocol.kotlin.sdk.client.ClientOptions
 import io.modelcontextprotocol.kotlin.sdk.client.SseClientTransport
 import io.modelcontextprotocol.kotlin.sdk.client.StreamableHttpClientTransport
+import io.modelcontextprotocol.kotlin.sdk.client.StreamableHttpError
 import io.modelcontextprotocol.kotlin.sdk.shared.AbstractTransport
 import io.modelcontextprotocol.kotlin.sdk.shared.RequestOptions
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolRequest
@@ -17,8 +18,8 @@ import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.ClientCapabilities
 import io.modelcontextprotocol.kotlin.sdk.types.ElicitRequest
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
-import io.modelcontextprotocol.kotlin.sdk.types.ListToolsRequest
 import io.modelcontextprotocol.kotlin.sdk.types.ListPromptsRequest
+import io.modelcontextprotocol.kotlin.sdk.types.ListToolsRequest
 import io.modelcontextprotocol.kotlin.sdk.types.Method
 import io.modelcontextprotocol.kotlin.sdk.types.PaginatedRequestParams
 import io.modelcontextprotocol.kotlin.sdk.types.Prompt
@@ -70,13 +71,16 @@ private const val TAG = "McpSessionRegistry"
 private const val MAX_RECONNECT_ATTEMPTS = 5
 private const val BASE_RECONNECT_DELAY_MS = 1000L
 private const val MAX_RECONNECT_DELAY_MS = 30000L
+
 // 重连间隔随机缩短的最大比例，网络恢复时多个服务器不会在同一时刻一起重连
 private const val RECONNECT_JITTER = 0.25
+
 // 网络恢复、回到前台这类时机可能接连触发，间隔太近的只处理一次
 private const val RECOVERY_THROTTLE_MS = 10_000L
 private val MCP_CONNECT_TIMEOUT = 45.seconds
 private val MCP_TOKEN_REFRESH_TIMEOUT = 30.seconds
 private val MCP_EXTENSION_REQUEST_TIMEOUT = 30.seconds
+
 // skills/list 分页上限，防止服务器一直返回游标
 private const val MAX_SKILL_LIST_PAGES = 50
 
@@ -298,6 +302,21 @@ internal class McpSessionRegistry(
                 Log.i(TAG, "Recovering MCP server ${session.config.id} (was $status)")
                 appScope.launch { addClient(session.config) }
             }
+        }
+    }
+
+    /**
+     * 默认网络换了之后调用。SSE 传输的结果走一条 HTTP/1.1 的 GET 长连接回来，没有 ping，
+     * 连接还挂在旧网络上时状态仍是已连接，调用发出去以后结果永远回不来，要等读超时才失败；
+     * 这类已连接的会话直接重连。Streamable HTTP 的结果跟着各自的请求回来，不受影响。
+     */
+    fun reconnectSseStreams() {
+        sessions.values.forEach { session ->
+            if (session.config !is McpServerConfig.SseTransportServer) return@forEach
+            if (statusStore.status.value[session.config.id] != McpStatus.Connected) return@forEach
+            val client = session.client ?: return@forEach
+            Log.i(TAG, "Network changed, reconnecting SSE server ${session.config.id}")
+            requestReconnect(session.config.id, client)
         }
     }
 
@@ -677,7 +696,9 @@ internal class McpSessionRegistry(
         }
         transport.onError { error ->
             Log.e(TAG, "Transport error for ${config.id}: ${error.message}")
-            if (!isSseStreamGiveUpError(error)) requestReconnect(config.id, sdkClient)
+            if (!isSseStreamGiveUpError(error) && !isTransientHttpError(error)) {
+                requestReconnect(config.id, sdkClient)
+            }
         }
     }
 
@@ -812,6 +833,19 @@ internal class McpSessionRegistry(
 
     private fun calculateBackoffDelay(attempt: Int): Long = mcpReconnectDelayMs(attempt, Random.nextDouble())
 
+    /**
+     * 服务端对某次请求回了 429、5xx 这类状态码：只是这次调用失败，连接和会话都还有效。
+     * SDK 遇到任何非 2xx 都会先回调 onError，如果这时重连，会关掉旧连接，同一服务器上
+     * 正在进行的其他调用都会以 Connection closed 失败。会话失效（404）和鉴权问题（401/403）仍然要重连。
+     */
+    private fun isTransientHttpError(error: Throwable): Boolean {
+        val code = generateSequence(error) { it.cause }
+            .filterIsInstance<StreamableHttpError>()
+            .firstNotNullOfOrNull { it.code }
+            ?: return false
+        return code !in RECONNECT_HTTP_STATUS_CODES
+    }
+
     private fun isSseStreamGiveUpError(error: Throwable): Boolean {
         val message = generateSequence(error) { it.cause }
             .mapNotNull { it.message }
@@ -819,6 +853,8 @@ internal class McpSessionRegistry(
         return message.contains("Maximum reconnection attempts exceeded", ignoreCase = true)
     }
 }
+
+private val RECONNECT_HTTP_STATUS_CODES = setOf(401, 403, 404)
 
 // 支持表单与链接两种 elicitation；Roots / Sampling 已在 2026-07-28 弃用，不声明
 // Skills 扩展（SEP-2640）：服务器声明后用 skills/list 拉取技能清单

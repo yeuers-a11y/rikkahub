@@ -277,7 +277,17 @@ internal class SshConnection private constructor(
                     // 先关闭 stdin 传递 EOF，再在父 shell 尚未退出（子进程未被过继给 PID 1）前递归杀掉整棵进程树，最后断开 channel
                     runCatching { stdinStream.close() }
                     if (onTerminate != null && session.isConnected) {
-                        runCatching { onTerminate() }
+                        // 网络不通但 keepalive 还没判定断线时，远程 kill 光打开 channel 就要等十几秒，
+                        // 用户按停止也跟着卡住：最多等一小会儿就断开 channel，远程 kill 留在后台做完
+                        val killer = Thread({ runCatching { onTerminate() } }, "ssh-remote-kill").apply {
+                            isDaemon = true
+                            start()
+                        }
+                        try {
+                            killer.join(REMOTE_KILL_WAIT_MS)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                        }
                     }
                     channel.kill()
                 }
@@ -430,6 +440,8 @@ internal class SshConnection private constructor(
 
     private fun detectShell(): String {
         val result = exec("command -v bash", SHELL_DETECT_TIMEOUT_MS)
+        // 超时只说明网络在抖：抛出去让 lazy 不缓存，下次再测；否则整条连接都会退回 /bin/sh，bash 写法全部报错
+        check(!result.timedOut) { "Timed out detecting remote shell" }
         // 用户的 rc 文件可能会往 stdout 打印内容, 只认最后一个绝对路径
         val bash = result.stdout.lineSequence().map { it.trim() }.lastOrNull { it.startsWith("/") }
         return if (result.exitCode == 0 && bash != null) bash else "/bin/sh"
@@ -451,6 +463,7 @@ internal class SshConnection private constructor(
         private const val CHANNEL_OPEN_RETRY_BASE_DELAY_MS = 200L
         private const val RETRY_JITTER_MAX_MS = 150L
         private const val EXEC_POLL_INTERVAL_MS = 20L
+        private const val REMOTE_KILL_WAIT_MS = 2_000L
         private const val ABANDON_WAIT_MS = 1_000L
         private const val SHELL_DETECT_TIMEOUT_MS = 15_000L
         private const val TERMINAL_TYPE = "xterm-256color"

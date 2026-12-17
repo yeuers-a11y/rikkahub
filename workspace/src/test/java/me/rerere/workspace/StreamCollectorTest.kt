@@ -29,9 +29,10 @@ class StreamCollectorTest {
     @Test
     fun `long output keeps head and tail`() {
         val text = "HEAD" + "x".repeat(10_000) + "ERROR: build failed"
-        val collector = collect(text, maxChars = 40)
+        val collector = collect(text, maxChars = 100)
         val result = collector.text()
         assertTrue(collector.truncated)
+        assertTrue(result.length <= 100)
         assertTrue(result.startsWith("HEAD"))
         assertTrue(result.endsWith("ERROR: build failed"))
         assertTrue(result.contains("chars omitted"))

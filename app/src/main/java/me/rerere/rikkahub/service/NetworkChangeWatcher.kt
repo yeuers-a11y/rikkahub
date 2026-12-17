@@ -119,6 +119,10 @@ class NetworkChangeWatcher(
     private fun onDefaultNetworkChanged() {
         // 回调跑在系统的 ConnectivityThread 上, 断开连接可能阻塞, 挪到 IO 线程
         scope.launch(Dispatchers.IO) {
+            runCatching { mcpManager.value.onDefaultNetworkChanged() }
+                .onFailure { Log.w(TAG, "MCP network change handling failed", it) }
+        }
+        scope.launch(Dispatchers.IO) {
             val workspaceIds = sshPool.invalidateAll()
             if (workspaceIds.isEmpty()) return@launch
             val reset = codeModeSessionManager.resetIdleWorkers(workspaceIds, CODE_MODE_RESET_NETWORK_CHANGED)

@@ -36,7 +36,23 @@ class ConversationPromptSnapshots(
 
     private val entries = ConcurrentHashMap<Uuid, ConcurrentHashMap<String, Entry>>()
 
-    fun freezer(conversationId: Uuid, epoch: String, ttlMillis: Long): PromptFreezer = object : PromptFreezer {
+    fun freezer(conversationId: Uuid, epoch: String, ttlMillis: Long): PromptFreezer {
+        pruneIdleConversations(except = conversationId)
+        return createFreezer(conversationId, epoch, ttlMillis)
+    }
+
+    /**
+     * 很久没用的会话整份丢掉：超过最长的缓存时长后这些值一定会重新计算，留着只占内存（里面可能有整份 AGENTS.md）。
+     * 每轮开始时扫一遍，条目很少，开销可以忽略。
+     */
+    private fun pruneIdleConversations(except: Uuid) {
+        val now = nowMillis()
+        entries.entries.removeIf { (id, values) ->
+            id != except && values.values.all { now - it.lastUsedAt >= IDLE_CONVERSATION_MILLIS }
+        }
+    }
+
+    private fun createFreezer(conversationId: Uuid, epoch: String, ttlMillis: Long) = object : PromptFreezer {
         override suspend fun <T> freeze(key: String, compute: suspend () -> T): T {
             val values = entries.computeIfAbsent(conversationId) { ConcurrentHashMap() }
             val now = nowMillis()
@@ -47,6 +63,8 @@ class ConversationPromptSnapshots(
                 return cached.value as T
             }
             val value = compute()
+            // 键里常带着工作目录、配置等，换了之后旧键不会再被读到；顺手清掉已经过期的
+            values.entries.removeIf { now - it.value.lastUsedAt >= ttlMillis }
             values[key] = Entry(epoch = epoch, value = value, lastUsedAt = nowMillis())
             return value
         }
@@ -56,3 +74,6 @@ class ConversationPromptSnapshots(
         entries.remove(conversationId)
     }
 }
+
+// 比最长的提示词缓存时长（1 小时）再多留一些
+private const val IDLE_CONVERSATION_MILLIS = 2 * 60 * 60 * 1000L

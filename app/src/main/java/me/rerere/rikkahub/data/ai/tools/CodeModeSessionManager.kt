@@ -346,44 +346,24 @@ class CodeModeSessionManager(
                 if (resetReason == null) resetReason = "worker_exited"
             }
 
-            if (worker == null) {
-                makeRoomForWorker(key)
-                worker = spawnWorker(
-                    key = key,
-                    workspaceDir = workspaceDir,
-                    builtinToolNames = builtinToolNames,
-                    startProcess = startProcess,
-                )
-                workers[key] = worker
-            } else {
-                reused = true
-            }
-
+            // 从拉起进程到进入下面的 RPC 循环之间被取消（用户停止、超时）：进程可能已经拉起、代码可能已经发出，
+            // 不关掉它会一直占着槽位，或者在后台继续跑已经取消的代码
             val execId = "e${execCounter.incrementAndGet()}"
-            val sent = withContext(Dispatchers.IO) {
-                worker.sendLine(buildJsonObject {
-                    put("type", "exec")
-                    put("execId", execId)
-                    put("code", code)
-                    put("maxStdoutChars", CodeModeBridge.MAX_STDOUT_CHARS)
-                })
-            }
+            try {
+                if (worker == null) {
+                    makeRoomForWorker(key)
+                    worker = spawnWorker(
+                        key = key,
+                        workspaceDir = workspaceDir,
+                        builtinToolNames = builtinToolNames,
+                        startProcess = startProcess,
+                    )
+                    workers[key] = worker
+                } else {
+                    reused = true
+                }
 
-            // 复用进程若刚好在空闲期间断管，自动透明重建一次
-            if (!sent && reused) {
-                workers.remove(key, worker)
-                worker.forceClose()
-                resetReason = "worker_exited"
-                reused = false
-                makeRoomForWorker(key)
-                worker = spawnWorker(
-                    key = key,
-                    workspaceDir = workspaceDir,
-                    builtinToolNames = builtinToolNames,
-                    startProcess = startProcess,
-                )
-                workers[key] = worker
-                withContext(Dispatchers.IO) {
+                val sent = withContext(Dispatchers.IO) {
                     worker.sendLine(buildJsonObject {
                         put("type", "exec")
                         put("execId", execId)
@@ -391,9 +371,42 @@ class CodeModeSessionManager(
                         put("maxStdoutChars", CodeModeBridge.MAX_STDOUT_CHARS)
                     })
                 }
+
+                // 复用进程若刚好在空闲期间断管，自动透明重建一次
+                if (!sent && reused) {
+                    workers.remove(key, worker)
+                    worker.forceClose()
+                    resetReason = "worker_exited"
+                    reused = false
+                    makeRoomForWorker(key)
+                    worker = spawnWorker(
+                        key = key,
+                        workspaceDir = workspaceDir,
+                        builtinToolNames = builtinToolNames,
+                        startProcess = startProcess,
+                    )
+                    workers[key] = worker
+                    withContext(Dispatchers.IO) {
+                        worker.sendLine(buildJsonObject {
+                            put("type", "exec")
+                            put("execId", execId)
+                            put("code", code)
+                            put("maxStdoutChars", CodeModeBridge.MAX_STDOUT_CHARS)
+                        })
+                    }
+                }
+            } catch (e: CancellationException) {
+                withContext(NonCancellable) {
+                    worker?.let {
+                        it.forceClose()
+                        workers.remove(key, it)
+                    }
+                    pendingResetReasons[key] = "previous_timeout_or_cancel"
+                }
+                throw e
             }
 
-            val activeWorker = worker
+            val activeWorker = checkNotNull(worker)
             var cancelled = false
             val rawResult = try {
                 CodeModeBridge.runRpcLoop(
@@ -516,17 +529,23 @@ class CodeModeSessionManager(
             builtinToolNames = builtinToolNames,
             lastUsedAtMs = clockMs(),
         )
-        withContext(Dispatchers.IO) {
-            worker.sendLine(buildJsonObject {
-                put("type", "init")
-                put("persistent", true)
-                put("maxStdoutChars", CodeModeBridge.MAX_STDOUT_CHARS)
-                if (builtinToolNames.isNotEmpty()) {
-                    put("builtinTools", buildJsonArray {
-                        builtinToolNames.forEach { add(JsonPrimitive(it)) }
-                    })
-                }
-            })
+        try {
+            withContext(Dispatchers.IO) {
+                worker.sendLine(buildJsonObject {
+                    put("type", "init")
+                    put("persistent", true)
+                    put("maxStdoutChars", CodeModeBridge.MAX_STDOUT_CHARS)
+                    if (builtinToolNames.isNotEmpty()) {
+                        put("builtinTools", buildJsonArray {
+                            builtinToolNames.forEach { add(JsonPrimitive(it)) }
+                        })
+                    }
+                })
+            }
+        } catch (e: Throwable) {
+            // 还没交给调用方登记，这里不关就没人能关了
+            worker.forceClose()
+            throw e
         }
         return worker
     }

@@ -14,16 +14,20 @@ import io.modelcontextprotocol.kotlin.sdk.shared.RequestOptions
 import io.modelcontextprotocol.kotlin.sdk.types.BlobResourceContents
 import io.modelcontextprotocol.kotlin.sdk.types.GetPromptRequest
 import io.modelcontextprotocol.kotlin.sdk.types.GetPromptRequestParams
+import io.modelcontextprotocol.kotlin.sdk.types.ImageContent
 import io.modelcontextprotocol.kotlin.sdk.types.ListResourceTemplatesRequest
 import io.modelcontextprotocol.kotlin.sdk.types.ListResourcesRequest
 import io.modelcontextprotocol.kotlin.sdk.types.ReadResourceRequest
 import io.modelcontextprotocol.kotlin.sdk.types.ReadResourceRequestParams
 import io.modelcontextprotocol.kotlin.sdk.types.ResourceContents
-import io.modelcontextprotocol.kotlin.sdk.types.TextResourceContents
-import io.modelcontextprotocol.kotlin.sdk.types.ImageContent
 import io.modelcontextprotocol.kotlin.sdk.types.TextContent
+import io.modelcontextprotocol.kotlin.sdk.types.TextResourceContents
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -58,6 +62,7 @@ import kotlin.uuid.Uuid
 
 private const val TAG = "McpManager"
 private const val RESOURCE_LISTING_CACHE_MS = 60_000L
+private const val RESOURCE_LISTING_FAILURE_BACKOFF_MS = 30_000L
 
 /**
  * MCP 子系统的公共入口。
@@ -253,7 +258,9 @@ class McpManager(
                         saveImage(content.blob, mimeType)
                     } else {
                         UIMessagePart.Text(
-                            "${resourceHeader(content)}\n[binary content omitted, about ${content.blob.length * 3 / 4} bytes]"
+                            "${resourceHeader(
+                                content
+                            )}\n[binary content omitted, about ${content.blob.length * 3 / 4} bytes]"
                         )
                     }
                 }
@@ -351,15 +358,41 @@ class McpManager(
     private val resourceListingCache =
         java.util.concurrent.ConcurrentHashMap<Uuid, Pair<Long, McpResourceListing>>()
 
-    /** 带短时缓存的资源列表，供统一搜索使用；失败时抛异常，由调用方忽略 */
+    private val resourceListingInFlight = java.util.concurrent.ConcurrentHashMap<Uuid, Deferred<McpResourceListing>>()
+    private val resourceListingFailedAt = java.util.concurrent.ConcurrentHashMap<Uuid, Long>()
+
+    /**
+     * 带短时缓存的资源列表，供统一搜索使用；失败时抛异常，由调用方忽略。
+     *
+     * 请求在应用作用域里跑完，调用方超时只是不再等：慢服务器的结果下次搜索就能直接用，
+     * 而不是每次都被取消、每次都重新请求一遍。并发的搜索共用同一个请求，失败后一段时间内不再重试。
+     */
     suspend fun cachedResourceListing(serverId: Uuid): McpResourceListing {
         val now = System.currentTimeMillis()
         resourceListingCache[serverId]?.let { (at, listing) ->
             if (now - at < RESOURCE_LISTING_CACHE_MS) return listing
         }
-        val listing = listResources(serverId)
-        resourceListingCache[serverId] = now to listing
-        return listing
+        resourceListingFailedAt[serverId]?.let { at ->
+            check(now - at >= RESOURCE_LISTING_FAILURE_BACKOFF_MS) { "resources/list failed recently on $serverId" }
+        }
+        val fetch = resourceListingInFlight.computeIfAbsent(serverId) {
+            appScope.async(Dispatchers.IO, start = CoroutineStart.LAZY) {
+                try {
+                    listResources(serverId).also {
+                        resourceListingCache[serverId] = System.currentTimeMillis() to it
+                        resourceListingFailedAt.remove(serverId)
+                    }
+                } catch (e: Throwable) {
+                    if (e !is CancellationException) resourceListingFailedAt[serverId] = System.currentTimeMillis()
+                    throw e
+                } finally {
+                    resourceListingInFlight.remove(serverId)
+                }
+            }
+        }
+        // LAZY 保证放进表之后才开始，结束时的 remove 不会早于放入
+        fetch.start()
+        return fetch.await()
     }
 
     /** 按参数展开提示词模板（prompts/get），返回放进输入框的文本 */
@@ -397,6 +430,13 @@ class McpManager(
 
     /** 网络恢复、应用回到前台时把断开的服务器重新连一遍 */
     fun retryDisconnected(force: Boolean = false) = sessionRegistry.retryDisconnected(force)
+
+    /** 默认网络换了：丢掉旧网络上的空闲连接，挂在旧网络上的 SSE 长连接重连 */
+    fun onDefaultNetworkChanged() {
+        runCatching { okHttpClient.connectionPool.evictAll() }
+            .onFailure { Log.w(TAG, "Dropping idle MCP connections failed", it) }
+        sessionRegistry.reconnectSseStreams()
+    }
 
     /** 用户手动重连单个服务器 */
     fun reconnect(config: McpServerConfig) = sessionRegistry.reconnect(config.id)
