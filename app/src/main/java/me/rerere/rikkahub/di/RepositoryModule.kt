@@ -110,6 +110,7 @@ val repositoryModule = module {
             rootfsInstaller = get(),
             settingsStore = get(),
             sshPool = get(),
+            cacheDir = get<Context>().cacheDir,
             onWorkspaceReset = { id ->
                 get<me.rerere.rikkahub.data.ai.tools.CodeModeSessionManager>().releaseWorkspace(id)
                 get<BackgroundShellManager>().onWorkspaceChanged(id)

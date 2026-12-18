@@ -16,7 +16,9 @@ class PendingRestoreTest {
     @get:Rule val temporary = TemporaryFolder()
 
     private fun restore() = PendingRestore(
-        File(temporary.root, "restore"), database(), File(temporary.root, "files")
+        File(temporary.root, "restore"),
+        database(),
+        File(temporary.root, "files")
     )
 
     private fun database() = File(temporary.root, "databases/rikka_hub")
@@ -35,9 +37,11 @@ class PendingRestoreTest {
     }
 
     @Test fun publishingDoesNotTouchLiveFiles() {
+        assertFalse(restore().hasPendingWork())
         write(database(), "old database")
         write(File(database().path + "-wal"), "old wal")
         stage(restore())
+        assertTrue(restore().hasPendingWork())
         assertEquals("old database", database().readText())
         assertEquals("old wal", File(database().path + "-wal").readText())
         assertFalse(File(temporary.root, "files/upload/photo").exists())

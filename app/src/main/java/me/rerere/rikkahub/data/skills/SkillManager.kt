@@ -22,6 +22,9 @@ class SkillManager(
     @Volatile
     private var builtinExtracted = false
 
+    @Volatile
+    private var cachedBuiltinSkills: List<SkillMetadata>? = null
+
     fun getSkillsDir(): File {
         val dir = context.filesDir.resolve(FileFolders.SKILLS)
         if (!dir.exists()) dir.mkdirs()
@@ -74,8 +77,14 @@ class SkillManager(
     }
 
     private fun listBuiltinSkills(): List<SkillMetadata> {
+        cachedBuiltinSkills?.let { return it }
         ensureBuiltinSkillsExtracted()
-        return listSkillsIn(getBuiltinSkillsDir(), builtin = true)
+        synchronized(builtinLock) {
+            cachedBuiltinSkills?.let { return it }
+            return listSkillsIn(getBuiltinSkillsDir(), builtin = true).also {
+                cachedBuiltinSkills = it
+            }
+        }
     }
 
     private fun listSkillsIn(root: File, builtin: Boolean): List<SkillMetadata> =

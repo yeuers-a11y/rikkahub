@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.AlertDialog
@@ -29,6 +30,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuDefaults
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.PermanentNavigationDrawer
@@ -66,6 +68,7 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.rerere.ai.provider.Model
 import me.rerere.ai.provider.ProviderSetting
@@ -233,15 +236,36 @@ fun ChatPage(id: Uuid, text: String?, files: List<Uri>, nodeId: Uuid? = null) {
         }
 
         else -> {
+            // 冷启动首帧抽屉处于关闭状态，先只挂载等宽空壳，避开首帧不可见会话列表组合与 Room Paging 查询；
+            // 用户打开/拖拽抽屉时当帧立即渲染，或在首屏稳定后后台静默预热
+            var drawerPrewarmed by remember { mutableStateOf(false) }
+            val drawerOpening = drawerState.currentValue != DrawerValue.Closed ||
+                drawerState.targetValue != DrawerValue.Closed ||
+                drawerState.isAnimationRunning
+            LaunchedEffect(drawerOpening) {
+                if (drawerOpening) drawerPrewarmed = true
+            }
+            LaunchedEffect(setting.init) {
+                if (!setting.init && !drawerPrewarmed) {
+                    delay(800)
+                    drawerPrewarmed = true
+                }
+            }
+            val shouldComposeDrawer = drawerPrewarmed || drawerOpening
+
             ModalNavigationDrawer(
                 drawerState = drawerState,
                 drawerContent = {
-                    ChatDrawerContent(
-                        navController = navController,
-                        current = conversation,
-                        vm = vm,
-                        settings = setting
-                    )
+                    if (shouldComposeDrawer) {
+                        ChatDrawerContent(
+                            navController = navController,
+                            current = conversation,
+                            vm = vm,
+                            settings = setting
+                        )
+                    } else {
+                        ModalDrawerSheet(modifier = Modifier.width(300.dp)) {}
+                    }
                 }
             ) {
                 ChatPageContent(

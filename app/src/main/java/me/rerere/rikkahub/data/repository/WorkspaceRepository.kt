@@ -2,13 +2,19 @@ package me.rerere.rikkahub.data.repository
 
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.dao.WorkspaceDAO
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
@@ -53,6 +59,7 @@ class WorkspaceRepository(
     private val rootfsInstaller: RootfsInstaller,
     private val settingsStore: SettingsStore,
     private val sshPool: SshConnectionPool,
+    private val cacheDir: File? = null,
     private val onWorkspaceReset: (workspaceId: String) -> Unit = {},
 ) {
     private data class UploadedFileCacheKey(
@@ -66,72 +73,73 @@ class WorkspaceRepository(
     // 同一轮多步工具调用或后续轮次重复触发输入转换时，已上传过的附件直接命中缓存，避免重复走 SFTP
     private val sshUploadCache = ConcurrentHashMap<UploadedFileCacheKey, String>()
 
-    // 工作区运行时能力预探测缓存（python3 / node / 已装常见包），避免每次对话重复探测
-    private val runtimeCapabilitiesCache = ConcurrentHashMap<String, WorkspaceRuntimeCapabilities>()
+    private val probeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    // 最近一次探测成功的结果：重新探测失败（超时、SSH 抖动）时沿用它，
-    // 否则代码模式提示词和 code_execute 的参数说明会在有无探测结果之间来回变，每变一次整段提示词缓存失效
-    private val lastKnownRuntimeCapabilities = ConcurrentHashMap<String, WorkspaceRuntimeCapabilities>()
-
-    // 探测失败的时间：短时间内不再重试，免得连不上时每一轮都白等一次探测超时
-    private val runtimeProbeFailedAt = ConcurrentHashMap<String, Long>()
+    private val runtimeProbeCache = WorkspaceRuntimeProbeCache(
+        cacheFile = cacheDir?.resolve("workspace_runtime_capabilities.json"),
+        scope = probeScope,
+    )
 
     /** 环境可能变了（例如刚装了包）：下次重新探测，探测失败时仍沿用上次的结果 */
     fun invalidateRuntimeCapabilities(workspaceId: String) {
-        runtimeCapabilitiesCache.remove(workspaceId)
-        runtimeProbeFailedAt.remove(workspaceId)
+        runtimeProbeCache.invalidate(workspaceId)
     }
 
     /** 工作区被重建、重装或删除：上次的结果不再可信，全部丢掉 */
     private fun forgetRuntimeCapabilities(workspaceId: String) {
-        runtimeCapabilitiesCache.remove(workspaceId)
-        lastKnownRuntimeCapabilities.remove(workspaceId)
-        runtimeProbeFailedAt.remove(workspaceId)
+        runtimeProbeCache.forget(workspaceId)
     }
 
     /**
      * 轻量探测并缓存工作区运行时环境（python3 / node 版本与常见数据分析包，含 `.py_packages` 隔离目录）。
-     * 探测限时 5 秒，失败时不抛异常且不缓存瞬时错误，保证聊天启动平滑降级。
+     * - 冷启动优先复用磁盘快照立即返回（0 阻塞并稳定跨启动提示词前缀），同时在后台单飞静默刷新；
+     * - 并发调用（如聊天页预热与用户立刻点击发送）共享同一个进行中的探测任务，避免重复拉起 PRoot / SSH。
      */
     suspend fun probeRuntimeCapabilities(
         workspaceId: String,
         forceRefresh: Boolean = false,
     ): WorkspaceRuntimeCapabilities? {
         if (!forceRefresh) {
-            runtimeCapabilitiesCache[workspaceId]?.let { return it }
-            val failedAt = runtimeProbeFailedAt[workspaceId]
-            if (failedAt != null && nowMillis() - failedAt < RUNTIME_PROBE_FAILURE_TTL_MS) {
-                return lastKnownRuntimeCapabilities[workspaceId]
-            }
+            runtimeProbeCache.getFreshInMemory(workspaceId)?.let { return it }
+            runtimeProbeCache.getRecentFailureFallback(workspaceId)?.let { return it.value }
         }
         val workspace = dao.getById(workspaceId) ?: return null
-        if (workspace.shellStatus != WorkspaceShellStatus.READY.name) return null
-        val workspaceLayout = layout(workspaceId) ?: return null
-        val probeCmd = buildRuntimeProbeCommand(workspaceLayout.workspaceDir)
-        val result = try {
-            executeCommand(
-                id = workspaceId,
-                command = probeCmd,
-                cwd = "",
-                timeoutMillis = RUNTIME_PROBE_TIMEOUT_MS,
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            null
-        }
-        val parsed = result?.takeUnless { it.timedOut }?.let { parseRuntimeCapabilitiesOutput(it.stdout) }
-        if (parsed == null) {
-            runtimeProbeFailedAt[workspaceId] = nowMillis()
-            return lastKnownRuntimeCapabilities[workspaceId]
-        }
-        runtimeProbeFailedAt.remove(workspaceId)
-        runtimeCapabilitiesCache[workspaceId] = parsed
-        lastKnownRuntimeCapabilities[workspaceId] = parsed
-        return parsed
+        return probeRuntimeCapabilities(workspace, forceRefresh)
     }
 
-    private fun nowMillis(): Long = System.nanoTime() / 1_000_000
+    internal suspend fun probeRuntimeCapabilities(
+        workspace: WorkspaceEntity,
+        forceRefresh: Boolean = false,
+    ): WorkspaceRuntimeCapabilities? {
+        if (workspace.shellStatus != WorkspaceShellStatus.READY.name) return null
+        val workspaceLayout = layoutOf(workspace) ?: return null
+        return runtimeProbeCache.getOrProbe(
+            workspaceId = workspace.id,
+            fingerprint = workspace.runtimeFingerprint(),
+            forceRefresh = forceRefresh,
+        ) {
+            val probeCmd = buildRuntimeProbeCommand(workspaceLayout.workspaceDir)
+            val result = try {
+                runInterruptible(Dispatchers.IO) {
+                    backendOf(workspace).executeCommand(
+                        command = probeCmd,
+                        cwd = "",
+                        timeoutMillis = RUNTIME_PROBE_TIMEOUT_MS,
+                        stdin = null,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                currentCoroutineContext().ensureActive()
+                null
+            }
+            result?.takeUnless { it.timedOut }?.let { parseRuntimeCapabilitiesOutput(it.stdout) }
+        }
+    }
+
+    private fun WorkspaceEntity.runtimeFingerprint(): String =
+        "$type:$root:${sshConfig.orEmpty().hashCode()}"
 
     fun listFlow(): Flow<List<WorkspaceEntity>> = dao.listFlow()
 
@@ -321,14 +329,49 @@ class WorkspaceRepository(
         }
     }
 
-    /** 工作区在执行环境内的目录约定, 工作区不存在时返回 null */
-    suspend fun layout(id: String): WorkspaceLayout? = dao.getById(id)?.let { workspace ->
-        // 只需要目录约定, 不解密凭据也不建立连接
+    /** 已有实体时直接计算目录约定，不重复查库、不解密凭据也不建立连接 */
+    fun layoutOf(workspace: WorkspaceEntity): WorkspaceLayout? =
         if (workspace.isSsh()) {
             workspace.sshSettings()?.let { SshWorkspaceBackend.layoutOf(it.remoteDir) }
         } else {
             manager.layout(workspace.extraBindMounts())
         }
+
+    /** 工作区在执行环境内的目录约定, 工作区不存在时返回 null */
+    suspend fun layout(id: String): WorkspaceLayout? = dao.getById(id)?.let(::layoutOf)
+
+    /** 单次 SSH 租约探测远程工作区的 shell 与 os-release 文本，不走 SFTP 也不重复查库 */
+    internal suspend fun probeSshEnvironment(workspace: WorkspaceEntity): Pair<String, String?> = try {
+        runInterruptible(Dispatchers.IO) {
+            val backend = backendOf(workspace) as? SshWorkspaceBackend
+                ?: error("Not an SSH workspace: ${workspace.id}")
+            backend.probeEnvironment()
+        }
+    } catch (e: Exception) {
+        currentCoroutineContext().ensureActive()
+        throw e
+    }
+
+    /** 直接按已加载的本地工作区实体读取 shell 与指定文件内容（超过 maxBytes 或不存在时返回 null），避免多次查库 */
+    internal suspend fun readLocalWorkspaceFiles(
+        workspace: WorkspaceEntity,
+        filesWithMaxBytes: List<Pair<String, Long>>,
+    ): Pair<String, Map<String, String>> = withContext(Dispatchers.IO) {
+        val backend = backendOf(workspace)
+        val shellPath = backend.shell()
+        val contents = LinkedHashMap<String, String>()
+        for ((path, maxBytes) in filesWithMaxBytes) {
+            val text = runCatching {
+                val size = backend.absoluteFileSize(path)
+                if (size > maxBytes) return@runCatching null
+                ByteArrayOutputStream().use { output ->
+                    backend.exportAbsoluteFile(path, output)
+                    output.toString(Charsets.UTF_8.name())
+                }.takeIf { it.isNotBlank() }
+            }.getOrNull()
+            if (text != null) contents[path] = text
+        }
+        shellPath to contents
     }
 
     suspend fun listFiles(
@@ -731,6 +774,7 @@ class WorkspaceRepository(
     }
 }
 
+@Serializable
 data class WorkspaceRuntimeCapabilities(
     val hasPython3: Boolean,
     val pythonVersion: String? = null,
@@ -738,6 +782,164 @@ data class WorkspaceRuntimeCapabilities(
     val nodeVersion: String? = null,
     val installedPyPackages: Set<String> = emptySet(),
 )
+
+@Serializable
+internal data class PersistedRuntimeCapabilities(
+    val fingerprint: String,
+    val capabilities: WorkspaceRuntimeCapabilities,
+)
+
+/**
+ * 工作区运行时能力缓存：
+ * - 进程内命中直接返回；
+ * - 进程冷启动后首次读取若命中磁盘快照，0 延迟返回上次结果并在后台单飞刷新；
+ * - 同一工作区的并发探测合并为单次执行。
+ */
+internal class WorkspaceRuntimeProbeCache(
+    private val cacheFile: File? = null,
+    private val scope: CoroutineScope,
+    private val failureTtlMillis: Long = 30_000L,
+    private val now: () -> Long = { System.nanoTime() / 1_000_000 },
+) {
+    class Fallback(val value: WorkspaceRuntimeCapabilities?)
+
+    private val freshInMemory = ConcurrentHashMap<String, WorkspaceRuntimeCapabilities>()
+    private val lastKnown = ConcurrentHashMap<String, WorkspaceRuntimeCapabilities>()
+    private val failedAt = ConcurrentHashMap<String, Long>()
+    private val inFlight = ConcurrentHashMap<String, Deferred<WorkspaceRuntimeCapabilities?>>()
+    private val diskLock = Any()
+
+    @Volatile
+    private var diskLoaded = false
+    private val persisted = ConcurrentHashMap<String, PersistedRuntimeCapabilities>()
+
+    private fun ensureDiskLoaded() {
+        val file = cacheFile
+        if (diskLoaded || file == null) return
+        synchronized(diskLock) {
+            if (diskLoaded) return
+            if (file.isFile) {
+                runCatching {
+                    val decoded = JsonInstant.decodeFromString<Map<String, PersistedRuntimeCapabilities>>(
+                        file.readText()
+                    )
+                    persisted.putAll(decoded)
+                }
+            }
+            diskLoaded = true
+        }
+    }
+
+    private fun writeDiskSnapshotNow() {
+        val file = cacheFile ?: return
+        val snapshot = HashMap(persisted)
+        runCatching {
+            synchronized(diskLock) {
+                file.parentFile?.mkdirs()
+                val encoded = JsonInstant.encodeToString(snapshot)
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                tmp.writeText(encoded)
+                if (!tmp.renameTo(file)) {
+                    file.writeText(encoded)
+                    tmp.delete()
+                }
+            }
+        }
+    }
+
+    private fun saveDiskSnapshotAsync() {
+        if (cacheFile == null) return
+        scope.launchSafeDiskWrite { writeDiskSnapshotNow() }
+    }
+
+    fun getFreshInMemory(workspaceId: String): WorkspaceRuntimeCapabilities? = freshInMemory[workspaceId]
+
+    fun getRecentFailureFallback(workspaceId: String): Fallback? {
+        val at = failedAt[workspaceId] ?: return null
+        if (now() - at >= failureTtlMillis) return null
+        return Fallback(lastKnown[workspaceId])
+    }
+
+    fun invalidate(workspaceId: String) {
+        freshInMemory.remove(workspaceId)
+        failedAt.remove(workspaceId)
+        ensureDiskLoaded()
+        if (persisted.remove(workspaceId) != null) {
+            saveDiskSnapshotAsync()
+        }
+    }
+
+    fun forget(workspaceId: String) {
+        inFlight.remove(workspaceId)?.cancel()
+        freshInMemory.remove(workspaceId)
+        lastKnown.remove(workspaceId)
+        failedAt.remove(workspaceId)
+        ensureDiskLoaded()
+        if (persisted.remove(workspaceId) != null) {
+            saveDiskSnapshotAsync()
+        }
+    }
+
+    suspend fun getOrProbe(
+        workspaceId: String,
+        fingerprint: String,
+        forceRefresh: Boolean = false,
+        probe: suspend () -> WorkspaceRuntimeCapabilities?,
+    ): WorkspaceRuntimeCapabilities? {
+        if (!forceRefresh) {
+            freshInMemory[workspaceId]?.let { return it }
+            getRecentFailureFallback(workspaceId)?.let { return it.value }
+            ensureDiskLoaded()
+            val diskHit = persisted[workspaceId]?.takeIf { it.fingerprint == fingerprint }?.capabilities
+            if (diskHit != null) {
+                lastKnown[workspaceId] = diskHit
+                freshInMemory[workspaceId] = diskHit
+                // 后台静默刷新一次，若工作区包环境在外部变过，下一轮即可用上新探测结果
+                startOrJoinProbe(workspaceId, fingerprint, probe)
+                return diskHit
+            }
+        }
+        return startOrJoinProbe(workspaceId, fingerprint, probe).await()
+    }
+
+    private fun startOrJoinProbe(
+        workspaceId: String,
+        fingerprint: String,
+        probe: suspend () -> WorkspaceRuntimeCapabilities?,
+    ): Deferred<WorkspaceRuntimeCapabilities?> {
+        val deferred = inFlight.computeIfAbsent(workspaceId) {
+            scope.async(start = CoroutineStart.LAZY) {
+                try {
+                    val parsed = probe()
+                    if (parsed == null) {
+                        failedAt[workspaceId] = now()
+                        lastKnown[workspaceId]
+                    } else {
+                        failedAt.remove(workspaceId)
+                        freshInMemory[workspaceId] = parsed
+                        lastKnown[workspaceId] = parsed
+                        ensureDiskLoaded()
+                        val entry = PersistedRuntimeCapabilities(fingerprint, parsed)
+                        if (persisted.put(workspaceId, entry) != entry) {
+                            writeDiskSnapshotNow()
+                        }
+                        parsed
+                    }
+                } finally {
+                    inFlight.remove(workspaceId)
+                }
+            }
+        }
+        deferred.start()
+        return deferred
+    }
+}
+
+private fun CoroutineScope.launchSafeDiskWrite(block: () -> Unit) {
+    async {
+        runCatching { block() }
+    }
+}
 
 private val PROBED_PY_PACKAGES = listOf(
     "pandas",

@@ -5,9 +5,11 @@ import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.agent.AgentEvent
 import me.rerere.ai.agent.AgentFinishReason
@@ -120,11 +122,18 @@ internal class ChatTurnRunner(
             // 接着上一条助手消息写时就是它，否则等第一次输出。要在 createContext 之前换掉，
             // 它会挂起也可能失败，期间或失败后不能还指着上一轮的回复
             session.replyMessageId.value = target.continuedMessageId
-            activeTurns.begin(conversation, target.nodeId, target.continuedMessageId)
             // 中途压缩把检查点插在回复之后；重新生成较早的消息时后面还有别的节点，不压缩
             val canCompress = regenerateNodeId == null || conversation.messageNodes.lastOrNull()?.id == regenerateNodeId
 
-            val turn = requestFactory.createContext(settings, conversation)
+            // activeTurns 落盘包含 fsync，与工具/上下文构建并行执行，避免串行拉长首包等待
+            val turn = coroutineScope {
+                val recordActiveTurn = launch {
+                    activeTurns.begin(conversation, target.nodeId, target.continuedMessageId)
+                }
+                val created = requestFactory.createContext(settings, conversation)
+                recordActiveTurn.join()
+                created
+            }
             currentModelId = turn.model.id
             senderName = if (turn.assistant.useAssistantAvatar) {
                 turn.assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }

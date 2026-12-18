@@ -16,11 +16,14 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -74,6 +77,13 @@ class ChatVM(
 ) : ViewModel() {
     private val _conversationId: Uuid = Uuid.parse(id)
     val conversation: StateFlow<Conversation> = chatService.getConversationFlow(_conversationId)
+
+    // 流式输出时会话每个 chunk 都在变，助手和模型只取决于下面这几个字段
+    private val configuredConversation = conversation.distinctUntilChanged { old, new ->
+        old.assistantId == new.assistantId && old.config == new.config &&
+            old.modeInjectionIds == new.modeInjectionIds && old.lorebookIds == new.lorebookIds
+    }
+
     var chatListInitialized by mutableStateOf(false) // 聊天列表是否已经滚动到底部
 
     // 聊天输入状态 - 保存在 ViewModel 中避免 TransactionTooLargeException
@@ -136,8 +146,54 @@ class ChatVM(
         // 初始化对话，之后恢复并持续保存输入草稿
         launchDraftSync()
 
+        // 首帧画完后在后台预热网络客户端、提供商 DNS 和当前助手的工作区/技能，消除第一条消息的冷建连等待
+        launchChatPrewarm()
+
         // 记住对话ID, 方便下次启动恢复
         context.writeStringPreference("lastConversationId", _conversationId.toString())
+    }
+
+    private data class PrewarmTarget(
+        val assistantId: Uuid,
+        val workspaceId: Uuid?,
+        val enabledSkills: Set<String>,
+        val modelId: Uuid?,
+        val proxyUrl: String,
+        val codeMode: Boolean,
+    )
+
+    private fun launchChatPrewarm() = viewModelScope.launch(Dispatchers.IO) {
+        combine(
+            settingsStore.settingsFlow.filter { !it.init },
+            configuredConversation,
+        ) { currentSettings, currentConversation ->
+            val currentAssistant = currentSettings.getAssistantOf(currentConversation)
+            val currentModel = currentSettings.getChatModelOf(currentConversation)
+            Triple(
+                PrewarmTarget(
+                    assistantId = currentAssistant.id,
+                    workspaceId = currentAssistant.workspaceId,
+                    enabledSkills = currentAssistant.enabledSkills,
+                    modelId = currentModel?.id,
+                    proxyUrl = currentSettings.networkSetting.proxyUrl,
+                    codeMode = currentSettings.toolHarnessConfig.codeMode,
+                ),
+                currentSettings,
+                currentAssistant to currentModel,
+            )
+        }
+            .distinctUntilChanged { old, new -> old.first == new.first }
+            .collectLatest { (_, currentSettings, pair) ->
+                delay(250)
+                val (currentAssistant, currentModel) = pair
+                runCatching {
+                    chatService.prewarmForChat(
+                        settings = currentSettings,
+                        assistant = currentAssistant,
+                        model = currentModel,
+                    )
+                }
+            }
     }
 
     override fun onCleared() {
@@ -221,12 +277,6 @@ class ChatVM(
     // 用户设置
     val settings: StateFlow<Settings> =
         settingsStore.settingsFlow.stateIn(viewModelScope, SharingStarted.Eagerly, Settings.dummy())
-
-    // 流式输出时会话每个 chunk 都在变，助手和模型只取决于下面这几个字段
-    private val configuredConversation = conversation.distinctUntilChanged { old, new ->
-        old.assistantId == new.assistantId && old.config == new.config &&
-            old.modeInjectionIds == new.modeInjectionIds && old.lorebookIds == new.lorebookIds
-    }
 
     // 会话视角下的助手：会话开始后，模型、思考级别、搜索等以会话上固定的配置为准
     val assistant: StateFlow<Assistant> = combine(settings, configuredConversation) { settings, conversation ->

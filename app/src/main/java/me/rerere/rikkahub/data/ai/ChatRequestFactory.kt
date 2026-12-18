@@ -5,7 +5,10 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import me.rerere.ai.agent.AgentHooks
 import me.rerere.ai.agent.AgentRequest
@@ -63,6 +66,8 @@ import me.rerere.rikkahub.data.model.getChatModelOf
 import me.rerere.rikkahub.data.model.withoutErrorFeedback
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.rikkahub.service.NetworkState
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.net.InetAddress
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
@@ -91,13 +96,18 @@ class ChatTurnContext internal constructor(
 /** 把会话变成发给模型的请求：系统提示词、上下文裁剪、输入输出转换都在这里 */
 class ChatRequestFactory(
     private val context: Context,
-    private val providerManager: ProviderManager,
-    private val usageRecorder: UsageRecorder,
+    private val providerManager: Lazy<ProviderManager>,
+    private val usageRecorder: Lazy<UsageRecorder>,
     private val chatToolFactory: ChatToolFactory,
     private val networkState: NetworkState,
     templateTransformer: TemplateTransformer,
-    workspaceRepository: WorkspaceRepository,
+    private val workspaceRepository: WorkspaceRepository,
 ) {
+    private val workspaceReminderTransformer = WorkspaceReminderTransformer(
+        workspaceRepository = workspaceRepository,
+        cacheDir = context.cacheDir,
+    )
+
     private val inputTransformers: List<InputMessageTransformer> = listOf(
         TimeReminderTransformer,
         PromptInjectionTransformer,
@@ -105,8 +115,45 @@ class ChatRequestFactory(
         DocumentAsPromptTransformer(workspaceRepository),
         OcrTransformer,
         templateTransformer,
-        WorkspaceReminderTransformer(workspaceRepository),
+        workspaceReminderTransformer,
     )
+
+    /**
+     * 聊天页打开后后台静默预热：
+     * 1) 提前在后台构造 [ProviderManager] / [OkHttpClient]（BoringSSL 信任库、连接池等）；
+     * 2) 未配置代理时预解析当前模型提供商域名的 DNS；
+     * 3) 并行预热当前助手关联的技能清单、SSH 工作区环境与代码模式运行时能力探测。
+     */
+    suspend fun prewarm(
+        settings: Settings,
+        assistant: Assistant,
+        model: Model?,
+    ) = withContext(Dispatchers.IO) {
+        val provider = model?.findProvider(settings.providers)
+        coroutineScope {
+            launch {
+                runCatching {
+                    val pm = providerManager.value
+                    if (provider != null) pm.getProviderByType(provider)
+                }
+                if (provider is ProviderSetting.ApiKey && settings.networkSetting.proxyUrl.isBlank()) {
+                    val host = provider.baseUrl.toHttpUrlOrNull()?.host
+                    if (!host.isNullOrBlank()) {
+                        runCatching { InetAddress.getAllByName(host) }
+                    }
+                }
+            }
+            launch {
+                val workspace = assistant.workspaceId?.toString()?.let { id ->
+                    runCatching { workspaceRepository.getById(id) }.getOrNull()
+                }
+                if (workspace != null) {
+                    launch { runCatching { workspaceReminderTransformer.prewarm(workspace) } }
+                }
+                runCatching { chatToolFactory.prewarm(settings, assistant, workspace) }
+            }
+        }
+    }
 
     private val outputTransformers: List<OutputMessageTransformer> = listOf(
         ThinkTagTransformer,
@@ -200,8 +247,8 @@ class ChatRequestFactory(
                 ?: 0
         )
         val request = AgentRequest(
-            provider = usageRecorder.wrap(
-                providerManager.getProviderByType(turn.providerSetting),
+            provider = usageRecorder.value.wrap(
+                providerManager.value.getProviderByType(turn.providerSetting),
                 UsageTag(UsageSource.CHAT, turn.assistant.id, turn.conversationId),
             ),
             providerSetting = turn.providerSetting,
@@ -283,8 +330,8 @@ class ChatRequestFactory(
             },
         ) {
             withTimeoutOrNull(timeout) {
-                usageRecorder.wrap(
-                    providerManager.getProviderByType(turn.providerSetting),
+                usageRecorder.value.wrap(
+                    providerManager.value.getProviderByType(turn.providerSetting),
                     UsageTag(UsageSource.COMPRESSION, turn.assistant.id, turn.conversationId),
                 ).generateText(
                     providerSetting = turn.providerSetting,

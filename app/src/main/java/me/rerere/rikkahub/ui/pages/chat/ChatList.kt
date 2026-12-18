@@ -490,7 +490,8 @@ private fun ChatListNormal(
             ) {
                 itemsIndexed(
                     items = conversation.messageNodes,
-                    key = { index, item -> item.id },
+                    key = { _, item -> item.id },
+                    contentType = { _, item -> item.role },
                 ) { index, node ->
                     Column(
                         modifier = Modifier
@@ -578,7 +579,7 @@ private fun ChatListNormal(
 
                 val showSystemPromptButton = !loading && assistant?.allowConversationSystemPrompt == true
                 if (showSystemPromptButton && onConversationSystemPromptChange != null) {
-                    item(key = "ConversationSystemPrompt") {
+                    item(key = "ConversationSystemPrompt", contentType = "ConversationSystemPrompt") {
                         Box(modifier = Modifier.padding(top = 12.dp)) {
                             ConversationSystemPromptButton(
                                 customSystemPrompt = conversation.customSystemPrompt,
@@ -589,7 +590,7 @@ private fun ChatListNormal(
                 }
 
                 // 1.dp 底部哨兵 + 7.dp bottom contentPadding = 8.dp，与消息操作栏上方间距一致
-                item(ScrollBottomKey) {
+                item(key = ScrollBottomKey, contentType = "ScrollBottomSpacer") {
                     Spacer(
                         Modifier
                             .fillMaxWidth()

@@ -8,6 +8,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.rerere.rikkahub.data.model.ChatDraft
+import me.rerere.rikkahub.service.FreshConversationRegistry
 import me.rerere.rikkahub.utils.JsonInstant
 import java.io.File
 import kotlin.uuid.Uuid
@@ -25,8 +26,11 @@ class ChatDraftStore(
 
     private fun fileOf(conversationId: Uuid) = dir.resolve("$conversationId.json")
 
-    suspend fun load(conversationId: Uuid): ChatDraft? = withContext(Dispatchers.IO) {
-        mutex.withLock { read(fileOf(conversationId)) }
+    suspend fun load(conversationId: Uuid): ChatDraft? {
+        if (FreshConversationRegistry.isFresh(conversationId)) return null
+        return withContext(Dispatchers.IO) {
+            mutex.withLock { read(fileOf(conversationId)) }
+        }
     }
 
     suspend fun save(conversationId: Uuid, draft: ChatDraft) = withContext(Dispatchers.IO) {
@@ -40,6 +44,7 @@ class ChatDraftStore(
             writeFileAtomically(file) { output ->
                 output.write(encoded)
             }
+            FreshConversationRegistry.unmark(conversationId)
         }
     }
 

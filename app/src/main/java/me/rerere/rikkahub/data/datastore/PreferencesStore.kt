@@ -253,17 +253,22 @@ class SettingsStore internal constructor(
     suspend fun update(fn: (Settings) -> Settings) {
         // 加载完成前的修改等真实设置出来再应用。已加载时这里不能挂起：输入框、slider 依赖修改同步生效
         if (state.value.init) awaitLoaded()
+        var changed = false
         synchronized(stateLock) {
-            val updated = fn(state.value)
+            val current = state.value
+            val updated = fn(current)
             if (updated.init) {
                 Log.w(TAG, "Cannot update dummy settings")
                 return
             }
+            if (updated === current) return@synchronized
             // 规整会重建提供商、助手等对象，而界面按引用判断它们有没有变：规整没改动任何东西时保留传入的实例
             val normalized = updated.normalized()
+            if (normalized == current) return@synchronized
             state.value = if (normalized == updated) updated else normalized
+            changed = true
         }
-        persist()
+        if (changed) persist()
     }
 
     // 连续修改只写最新的一份：排队等锁的调用拿到锁时，它的修改多半已经被前一次写盘带上了。
@@ -316,9 +321,11 @@ class SettingsStore internal constructor(
         dataStore.edit { preferences -> preferences[LAUNCH_COUNT] = count }
     }
 
-    /** 切换当前选中的助手。 */
+    /** 切换当前选中的助手。已是该助手时直接跳过，避免冷启动进入会话时触发无效写盘。 */
     suspend fun selectAssistant(assistantId: Uuid) {
-        update { it.copy(assistantId = assistantId) }
+        val current = state.value
+        if (!current.init && current.assistantId == assistantId) return
+        update { if (it.assistantId == assistantId) it else it.copy(assistantId = assistantId) }
     }
 
     private suspend fun updateAssistant(assistantId: Uuid, transform: (Assistant) -> Assistant) {

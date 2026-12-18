@@ -235,6 +235,9 @@ class BackupManager(
             filesDir = context.filesDir,
         )
 
+        /** 快速检查是否存在待恢复或残留暂存目录；无待处理项时可跳过冷启动的协程阻塞与 JSON 初始化。 */
+        fun hasPendingRestoreWork(context: Context): Boolean = pendingRestore(context).hasPendingWork()
+
         /** Must finish before Koin, Room, SettingsStore or any background consumers are initialized. */
         suspend fun applyPendingRestore(context: Context, json: Json): Boolean = withContext(Dispatchers.IO) {
             pendingRestore(context).apply { settingsJson ->

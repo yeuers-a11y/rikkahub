@@ -20,6 +20,11 @@ internal class PendingRestore(
 ) {
     private val pending get() = File(root, "pending")
 
+    fun hasPendingWork(): Boolean =
+        root.isDirectory && root.list()?.any {
+            it == "pending" || it.startsWith("completed-") || it.startsWith("preparing-")
+        } == true
+
     fun createStagingDirectory(): File {
         check(!pending.exists()) { "A backup restore is already pending. Restart the app first." }
         check(root.isDirectory || root.mkdirs()) { "Cannot create backup staging directory" }

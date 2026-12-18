@@ -5,6 +5,10 @@ import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.http.HttpHeaders
 import io.pebbletemplates.pebble.PebbleEngine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import me.rerere.ai.provider.ProviderManager
@@ -68,15 +72,25 @@ val dataSourceModule = module {
             .defaultLocale(Locale.getDefault())
             .autoEscaping(false)
             .build()
-        // 消息模板按助手 ID 缓存，内容取自设置，设置变了就让已编译的模板失效
+        // 消息模板按助手 ID 缓存，仅在助手模板真正变化时让已编译的模板失效
         val settingsStore = get<SettingsStore>()
-        get<AppScope>().launch {
-            settingsStore.settingsFlow.collect { engine.templateCache.invalidateAll() }
+        get<AppScope>().launch(Dispatchers.Default) {
+            settingsStore.settingsFlow
+                .map { settings -> settings.assistants.map { it.id to it.messageTemplate } }
+                .distinctUntilChanged()
+                .drop(1)
+                .collect { engine.templateCache.invalidateAll() }
         }
         engine
     }
 
-    single { TemplateTransformer(engine = get(), settingsStore = get()) }
+    single {
+        val scope = this
+        TemplateTransformer(
+            engine = lazy { scope.get<PebbleEngine>() },
+            settingsStore = get(),
+        )
+    }
 
     single {
         get<AppDatabase>().conversationDao()

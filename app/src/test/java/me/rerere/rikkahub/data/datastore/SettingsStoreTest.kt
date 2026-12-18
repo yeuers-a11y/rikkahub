@@ -259,6 +259,22 @@ class SettingsStoreTest {
 
         assertEquals("kept", reopened().titlePrompt)
     }
+
+    @Test
+    fun `selecting the already active assistant or returning identical settings does not write to disk`() =
+        runBlocking {
+            val opened = open()
+            val store = opened.store
+            val loaded = store.awaitLoaded()
+            assertEquals(0, opened.disk.writes.get())
+
+            store.selectAssistant(loaded.assistantId)
+            store.update { it }
+            store.update { it.copy(assistantId = loaded.assistantId) }
+
+            assertEquals(0, opened.disk.writes.get())
+            assertSame(loaded, store.settingsFlow.value)
+        }
 }
 
 private class OpenedStore(file: File, loadGate: CompletableDeferred<Unit>?) {

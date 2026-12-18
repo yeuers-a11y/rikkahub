@@ -36,6 +36,21 @@ class SshWorkspaceBackend(
 
     override fun shell(): String = pool.use(id, config, retry = true) { it.shell }
 
+    /**
+     * 一次连接租约内同时取回远程 shell 与 os-release 原文，不打开 SFTP 子系统、也不启动登录 shell，
+     * 避免冷启动首轮构建工作区提示词时串行多次往返。
+     */
+    fun probeEnvironment(): Pair<String, String?> = pool.use(id, config, retry = true) { connection ->
+        val detectedShell = connection.shell
+        val osRelease = runCatching {
+            connection.exec(
+                command = "cat /etc/os-release /usr/lib/os-release 2>/dev/null || true",
+                timeoutMillis = ENV_PROBE_TIMEOUT_MS,
+            ).takeUnless { it.timedOut }?.stdout?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+        detectedShell to osRelease
+    }
+
     override fun listFiles(area: WorkspaceStorageArea, path: String): List<WorkspaceFileEntry> {
         val dir = resolve(area, path)
         return withSftp(area, retry = true) { sftp ->
@@ -424,6 +439,7 @@ class SshWorkspaceBackend(
     companion object {
         private const val REMOTE_KILL_TIMEOUT_MS = 2_000L
         private const val PUBLISH_TIMEOUT_MS = 30_000L
+        private const val ENV_PROBE_TIMEOUT_MS = 5_000L
         private const val EXIT_TARGET_EXISTS = 17
 
         private val PUBLISH_SCRIPT = $$"""

@@ -496,25 +496,28 @@ internal class McpSessionRegistry(
         val serverSkills = fetchSkills(sdkClient, connectionConfig)
         var updatedConfig = connectionConfig
         settingsStore.update { old ->
-            old.copy(
-                mcpServers = old.mcpServers.map { storedConfig ->
-                    if (storedConfig.id != connectionConfig.id) return@map storedConfig
-                    val tools = mergeTools(
-                        storedTools = storedConfig.commonOptions.tools,
-                        serverTools = serverTools,
-                        allowedTools = storedConfig.commonOptions.allowedTools,
-                    )
-                    storedConfig.clone(
-                        commonOptions = storedConfig.commonOptions.copy(
-                            tools = tools,
-                            supportsResources = supportsResources,
-                            prompts = serverPrompts ?: storedConfig.commonOptions.prompts,
-                            skills = serverSkills ?: storedConfig.commonOptions.skills,
-                        )
-                    )
-                        .also { updatedConfig = it }
+            var changed = false
+            val nextServers = old.mcpServers.map { storedConfig ->
+                if (storedConfig.id != connectionConfig.id) return@map storedConfig
+                val tools = mergeTools(
+                    storedTools = storedConfig.commonOptions.tools,
+                    serverTools = serverTools,
+                    allowedTools = storedConfig.commonOptions.allowedTools,
+                )
+                val nextOptions = storedConfig.commonOptions.copy(
+                    tools = tools,
+                    supportsResources = supportsResources,
+                    prompts = serverPrompts ?: storedConfig.commonOptions.prompts,
+                    skills = serverSkills ?: storedConfig.commonOptions.skills,
+                )
+                if (nextOptions == storedConfig.commonOptions) {
+                    updatedConfig = storedConfig
+                    return@map storedConfig
                 }
-            )
+                changed = true
+                storedConfig.clone(commonOptions = nextOptions).also { updatedConfig = it }
+            }
+            if (changed) old.copy(mcpServers = nextServers) else old
         }
         session.config = updatedConfig
         return updatedConfig

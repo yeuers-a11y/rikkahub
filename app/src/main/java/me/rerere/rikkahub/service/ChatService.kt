@@ -8,6 +8,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -25,6 +28,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.BuiltInTools
+import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.ToolApprovalState
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -38,6 +42,7 @@ import me.rerere.rikkahub.data.ai.mcp.McpManager
 import me.rerere.rikkahub.data.ai.tools.CodeModeSessionManager
 import me.rerere.rikkahub.data.ai.tools.CodeModeStagedActionExecutor
 import me.rerere.rikkahub.data.ai.tools.ToolOutputStore
+import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
@@ -85,8 +90,8 @@ class ChatService(
     private val settingsStore: SettingsStore,
     private val conversationRepo: ConversationRepository,
     private val requestFactory: ChatRequestFactory,
-    private val translationHandler: TranslationHandler,
-    private val metaGenerator: ConversationMetaGenerator,
+    private val translationHandler: Lazy<TranslationHandler>,
+    private val metaGenerator: Lazy<ConversationMetaGenerator>,
     val mcpManager: McpManager,
     private val filesManager: FilesManager,
     private val folderRepository: FolderRepository,
@@ -96,6 +101,11 @@ class ChatService(
     private val toolOutputStore: ToolOutputStore,
     private val userRequestNotifier: UserRequestNotifier,
 ) {
+    /** 聊天页打开后后台静默预热网络客户端、DNS 与当前助手关联的技能/工作区 */
+    suspend fun prewarmForChat(settings: Settings, assistant: Assistant, model: Model?) {
+        requestFactory.prewarm(settings = settings, assistant = assistant, model = model)
+    }
+
     // 只对这次安装有意义，不跟着系统备份迁移到别的手机上
     private val activeTurns = ActiveTurns(context.noBackupFilesDir.resolve("active_turns"))
 
@@ -129,7 +139,9 @@ class ChatService(
         }
 
         override suspend fun write(previous: Conversation?, current: Conversation) {
-            if (previous == null && !conversationRepo.existsConversationById(current.id)) {
+            val wasFresh = FreshConversationRegistry.isFresh(current.id)
+            FreshConversationRegistry.unmark(current.id)
+            if (previous == null && (wasFresh || !conversationRepo.existsConversationById(current.id))) {
                 conversationRepo.insertConversation(current)
             } else {
                 conversationRepo.updateConversation(current, previous)
@@ -318,23 +330,33 @@ class ChatService(
         activity: SessionActivity = SessionActivity.Generating,
         block: suspend () -> Unit,
     ): Job {
-        if (!keepAliveInBackground) return appScope.launch(start = CoroutineStart.LAZY) { block() }
+        if (!keepAliveInBackground) {
+            return appScope.launch(Dispatchers.Default, start = CoroutineStart.LAZY) { block() }
+        }
 
-        return appScope.launch(start = CoroutineStart.LAZY) {
+        return appScope.launch(Dispatchers.Default, start = CoroutineStart.LAZY) {
             val generationId = Uuid.random()
-            val foregroundStarted = ChatGenerationForegroundService.acquire(
-                context = context,
-                generationId = generationId,
-                conversationId = conversationId,
-                activity = activity,
-            )
+            // 前台服务启动包含跨进程 AMS 调用，放到 IO 并行执行，不阻塞首条消息构建与发出网络请求
+            val foregroundStarted = async(Dispatchers.IO) {
+                ChatGenerationForegroundService.acquire(
+                    context = context,
+                    generationId = generationId,
+                    conversationId = conversationId,
+                    activity = activity,
+                )
+            }
             val keepAwake = launch { keepAwakeWhileProgressing(sessionManager.getOrCreate(conversationId)) }
             try {
                 block()
             } finally {
                 keepAwake.cancel()
-                if (foregroundStarted) {
-                    ChatGenerationForegroundService.release(context, generationId)
+                val acquired = withContext(NonCancellable) {
+                    runCatching { foregroundStarted.await() }.getOrDefault(false)
+                }
+                if (acquired) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        ChatGenerationForegroundService.release(context, generationId)
+                    }
                 }
             }
         }
@@ -402,6 +424,7 @@ class ChatService(
 
     // 引入会话配置之前创建的会话没有固定配置，加载时按助手当前的值补上，之后不再随助手变化。
     private suspend fun loadConversation(conversationId: Uuid): Conversation? {
+        if (FreshConversationRegistry.isFresh(conversationId)) return null
         val conversation = conversationRepo.getConversationById(conversationId) ?: return null
         // settingsFlow 在启动初期还是占位值，固定配置必须基于真实设置
         val bound = conversation.bindConfig(settingsStore.awaitLoaded())
@@ -530,38 +553,63 @@ class ChatService(
         }
     }
 
+    private fun appendQueuedUserMessageInMemory(
+        session: ConversationSession,
+        settings: Settings,
+        queued: QueuedMessage,
+    ) {
+        val assistant = settings.getStoredAssistantOf(session.state.value)
+        val processedContent = queued.parts.replaceUserRegexes(assistant)
+        // 等待中的通知存成用户消息之前的节点：写进回复的话，重新生成时就丢了。
+        // 不回复时留在收件箱，这一轮结束后单独开一轮
+        val notices = if (queued.answer) session.inbox.takeNotices() else emptyList()
+        session.update { current ->
+            val cleaned = current.cancelInterruptedTools() ?: current
+            cleaned.copy(
+                messageNodes = cleaned.messageNodes +
+                    listOfNotNull(notices.takeIf { n -> n.isNotEmpty() }?.toNoticeNode()) +
+                    UIMessage(
+                        role = MessageRole.USER,
+                        parts = processedContent,
+                    ).toMessageNode(),
+            ).bindConfig(settings).fillModelSnapshots(settings)
+        }
+        session.submittingMessage = null
+    }
+
     private fun sendQueuedMessage(session: ConversationSession, queued: QueuedMessage): Job {
         val conversationId = session.id
         // 新消息开始初始化前就清掉旧回复，初始化失败或任务启动前取消也不能留下旧预览。
         session.replyMessageId.value = null
+        // 会话与设置已就绪时，当帧直接把用户消息写进内存会话态，点击发送瞬间即可上屏并展示思考动画，不必等后台协程调度与落库
+        val readySettings = settingsStore.settingsFlow.value
+        val appendedSynchronously = if (session.isInitialized && !readySettings.init) {
+            runCatching {
+                appendQueuedUserMessageInMemory(session, readySettings, queued)
+                true
+            }.getOrDefault(false)
+        } else {
+            false
+        }
         val job = launchGenerationJob(
             conversationId = conversationId,
             keepAliveInBackground = queued.answer,
         ) {
             try {
-                ensureInitialized(session)
-                finishInterruptedPendingTools(session)
-
-                val assistant = settingsStore.awaitLoaded().getStoredAssistantOf(session.state.value)
-                val processedContent = queued.parts.replaceUserRegexes(assistant)
-
-                // 等待中的通知存成用户消息之前的节点：写进回复的话，重新生成时就丢了。
-                // 不回复时留在收件箱，这一轮结束后单独开一轮
-                val notices = if (queued.answer) session.inbox.takeNotices() else emptyList()
-                session.update {
-                    it.copy(
-                        messageNodes = it.messageNodes +
-                            listOfNotNull(notices.takeIf { n -> n.isNotEmpty() }?.toNoticeNode()) +
-                            UIMessage(
-                                role = MessageRole.USER,
-                                parts = processedContent,
-                            ).toMessageNode(),
-                    )
+                if (!appendedSynchronously) {
+                    ensureInitialized(session)
+                    val loadedSettings = settingsStore.awaitLoaded()
+                    appendQueuedUserMessageInMemory(session, loadedSettings, queued)
                 }
-                session.flush()
-                session.submittingMessage = null
 
-                if (queued.answer) turnRunner.runTurn(session)
+                // 首次落库（含 SQLite 建表/打开与 FTS5 分词索引）在 IO 协程并行落盘，不阻塞本轮模型请求发出
+                coroutineScope {
+                    val persistJob = launch(Dispatchers.IO) { session.flush() }
+                    if (queued.answer) {
+                        turnRunner.runTurn(session)
+                    }
+                    persistJob.join()
+                }
             } catch (e: Exception) {
                 e.printStackTrace()
                 reportFailure(session, e, R.string.error_title_send_message)
@@ -754,7 +802,7 @@ class ChatService(
             if (!force && !settings.enableAutoTitle) return@withLoadedSession
 
             runCatching {
-                val title = metaGenerator.generateTitle(settings, conversation)
+                val title = metaGenerator.value.generateTitle(settings, conversation)
                 // 只写标题这一列：这时可能已经在生成下一轮，不能把还没生成完的内容一起落库。
                 // 生成期间会话被删除的话不写入
                 session.updateMetadata(
@@ -785,7 +833,7 @@ class ChatService(
                 // 上一轮的建议在这一轮开始时已经清掉了
                 ensureInitialized(session)
                 val incarnation = session.incarnation
-                val suggestions = metaGenerator.generateSuggestions(settings, session.state.value)
+                val suggestions = metaGenerator.value.generateSuggestions(settings, session.state.value)
                     ?: return@runCatching
 
                 // 只写建议这一列，理由同标题
@@ -1177,7 +1225,7 @@ class ChatService(
                     val loadingText = context.getString(R.string.translating)
                     session.update { it.withTranslation(message.id, loadingText) }
 
-                    translationHandler.translateText(
+                    translationHandler.value.translateText(
                         settings = settings,
                         sourceText = messageText,
                         targetLanguage = targetLanguage

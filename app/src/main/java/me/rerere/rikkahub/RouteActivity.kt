@@ -32,6 +32,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
@@ -62,6 +63,7 @@ import kotlinx.serialization.Serializable
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.db.DatabaseMigrationTracker
 import me.rerere.rikkahub.data.db.MigrationState
+import me.rerere.rikkahub.service.FreshConversationRegistry
 import me.rerere.rikkahub.ui.activity.SafeModeActivity
 import me.rerere.rikkahub.ui.components.ai.McpElicitationHost
 import me.rerere.rikkahub.ui.context.LocalNavController
@@ -121,6 +123,7 @@ class RouteActivity : ComponentActivity() {
     private val settingsStore by inject<SettingsStore>()
     private var navStack: MutableList<NavKey>? = null
     private val pendingIntents = ArrayDeque<Intent>()
+    private var isFreshActivityLaunch = false
 
     // Volume key listener registry — last registered handler wins
     internal val volumeKeyListeners = mutableListOf<(isVolumeUp: Boolean) -> Boolean>()
@@ -147,6 +150,7 @@ class RouteActivity : ComponentActivity() {
             finish()
             return
         }
+        isFreshActivityLaunch = savedInstanceState == null
         if (savedInstanceState == null) {
             handleIntent(intent)
         }
@@ -219,7 +223,7 @@ class RouteActivity : ComponentActivity() {
         val destination = when (intent.action) {
             ACTION_TRANSLATE -> Screen.Translator
             ACTION_CAMERA_SHORTCUT -> Screen.Chat(
-                id = Uuid.random().toString(),
+                id = FreshConversationRegistry.mint().toString(),
                 files = listOfNotNull(intent.getStringExtra(Intent.EXTRA_STREAM)),
             )
             Intent.ACTION_SEND -> Screen.ShareHandler(
@@ -254,16 +258,20 @@ class RouteActivity : ComponentActivity() {
             DisplayRefreshRate.apply(this@RouteActivity, preferredRefreshRate)
         }
 
-        val startScreen = Screen.Chat(
-            id = if (readBooleanPreference("create_new_conversation_on_start", true)) {
-                Uuid.random().toString()
+        val createNewOnStart = readBooleanPreference("create_new_conversation_on_start", true)
+        val lastConversationId = if (!createNewOnStart) {
+            readStringPreference("lastConversationId", null)
+        } else {
+            null
+        }
+        val startScreen = remember {
+            val initialId = if (createNewOnStart || lastConversationId.isNullOrBlank()) {
+                if (isFreshActivityLaunch) FreshConversationRegistry.mint().toString() else Uuid.random().toString()
             } else {
-                readStringPreference(
-                    "lastConversationId",
-                    Uuid.random().toString()
-                ) ?: Uuid.random().toString()
+                lastConversationId
             }
-        )
+            Screen.Chat(id = initialId)
+        }
 
         val backStack = rememberNavBackStack(startScreen)
         SideEffect {

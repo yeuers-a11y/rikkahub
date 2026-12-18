@@ -63,8 +63,26 @@ class ChatToolFactory(
     internal val codeModeSessionManager: CodeModeSessionManager,
     private val toolOutputStore: ToolOutputStore,
     private val remoteToolOutputCleaner: RemoteToolOutputCleaner,
-    private val httpClient: OkHttpClient,
+    private val httpClient: Lazy<OkHttpClient>,
 ) {
+    /** 聊天页就绪后后台预热当前助手的技能元数据与代码模式运行时探测 */
+    suspend fun prewarm(
+        settings: Settings,
+        assistant: Assistant,
+        readyWorkspace: WorkspaceEntity? = null,
+    ) {
+        if (assistant.enabledSkills.isNotEmpty()) {
+            withContext(Dispatchers.IO) {
+                runCatching { skillManager.listSkills() }
+            }
+        }
+        if (settings.toolHarnessConfig.codeMode) {
+            val workspace = readyWorkspace ?: assistant.workspaceId?.toString()?.let { workspaceRepository.getById(it) }
+            if (workspace != null && workspace.shellStatus == WorkspaceShellStatus.READY.name) {
+                runCatching { workspaceRepository.probeRuntimeCapabilities(workspace) }
+            }
+        }
+    }
     suspend fun createTools(
         settings: Settings,
         assistant: Assistant,
@@ -192,7 +210,7 @@ class ChatToolFactory(
                     createContextIndexTool(
                         store = toolOutputStore,
                         conversationId = conversationId,
-                        fetchUrl = { url -> fetchUrlText(httpClient, url) },
+                        fetchUrl = { url -> fetchUrlText(httpClient.value, url) },
                         readWorkspaceFile = indexableWorkspace?.let { workspace ->
                             { path -> workspaceRepository.readTextInRootfs(workspace.entity.id, path) }
                         },
@@ -226,7 +244,7 @@ class ChatToolFactory(
         // 运行时探测结果写在代码模式提示词里：缓存还热时沿用，装包或探测抖动不会让系统提示词中途变化
         val runtimeCapabilities = if (shouldBuildCodeMode) {
             promptFreezer.freeze("runtime_capabilities:${readyWorkspace.entity.id}") {
-                workspaceRepository.probeRuntimeCapabilities(readyWorkspace.entity.id)
+                workspaceRepository.probeRuntimeCapabilities(readyWorkspace.entity)
             }
         } else {
             null
@@ -773,7 +791,7 @@ class ChatToolFactory(
             )
             return null
         }
-        val layout = workspaceRepository.layout(workspaceId) ?: return null
+        val layout = workspaceRepository.layoutOf(workspace) ?: return null
         return ReadyWorkspace(entity = workspace, layout = layout)
     }
 }

@@ -5,6 +5,7 @@ import android.net.Uri
 import android.util.Log
 import me.rerere.ai.ui.UIMessage
 import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.service.FreshConversationRegistry
 import me.rerere.rikkahub.ui.context.Navigator
 import kotlin.uuid.Uuid
 
@@ -12,7 +13,7 @@ private const val TAG = "ChatUtil"
 
 fun navigateToChatPage(
     navigator: Navigator,
-    chatId: Uuid = Uuid.random(),
+    chatId: Uuid = FreshConversationRegistry.mint(),
     initText: String? = null,
     initFiles: List<Uri> = emptyList(),
     nodeId: Uuid? = null,

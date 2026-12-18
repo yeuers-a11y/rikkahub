@@ -1,5 +1,12 @@
 package me.rerere.rikkahub.data.ai.transformers
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.model.SshWorkspaceSettings
@@ -10,10 +17,15 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 
 class WorkspaceReminderTransformerTest {
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     @Test
     fun `os-release should prefer pretty name`() {
@@ -208,4 +220,53 @@ class WorkspaceReminderTransformerTest {
         )
         assertFalse(promptWithout.contains("Shared skills are available"))
     }
+
+    @Test
+    fun `remote environment cache deduplicates concurrent loads and serves persisted snapshot on cold start`() =
+        runBlocking {
+            val cacheFile = tempFolder.newFile("remote_env.json")
+            val scope1 = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val cache1 = RemoteEnvironmentCache(cacheFile = cacheFile, scope = scope1)
+                val gate = CompletableDeferred<Unit>()
+                val loads = AtomicInteger(0)
+                val load: suspend () -> RemoteEnvironment = {
+                    loads.incrementAndGet()
+                    gate.await()
+                    RemoteEnvironment("/bin/bash", "Ubuntu 24.04")
+                }
+
+                val first = async { cache1.get("ws-1", "cfg-1", load) }
+                val second = async { cache1.get("ws-1", "cfg-1", load) }
+                gate.complete(Unit)
+
+                assertEquals("Ubuntu 24.04", first.await().getOrThrow().distro)
+                assertEquals("Ubuntu 24.04", second.await().getOrThrow().distro)
+                assertEquals(1, loads.get())
+            } finally {
+                scope1.cancel()
+            }
+
+            // 模拟冷启动新实例：立刻命中磁盘快照返回，同时后台静默刷新
+            val scope2 = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                val refreshStarted = CompletableDeferred<Unit>()
+                val refreshGate = CompletableDeferred<Unit>()
+                val refreshedDone = CompletableDeferred<Unit>()
+                val cache2 = RemoteEnvironmentCache(cacheFile = cacheFile, scope = scope2)
+
+                val instant = cache2.get("ws-1", "cfg-1") {
+                    refreshStarted.complete(Unit)
+                    refreshGate.await()
+                    RemoteEnvironment("/bin/zsh", "Ubuntu 24.04.1").also { refreshedDone.complete(Unit) }
+                }
+                // 不等待 refreshGate 也已立即返回上次持久化的结果
+                assertEquals("/bin/bash", instant.getOrThrow().shell)
+                refreshStarted.await()
+                refreshGate.complete(Unit)
+                refreshedDone.await()
+            } finally {
+                scope2.cancel()
+            }
+        }
 }

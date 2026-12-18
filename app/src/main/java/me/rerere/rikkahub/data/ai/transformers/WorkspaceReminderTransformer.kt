@@ -2,15 +2,23 @@ package me.rerere.rikkahub.data.ai.transformers
 
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.serialization.Serializable
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.db.entity.WorkspaceEntity
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
+import me.rerere.rikkahub.utils.JsonInstant
 import me.rerere.workspace.WorkspaceLayout
 import me.rerere.workspace.WorkspaceManager
 import me.rerere.workspace.WorkspaceShellStatus
-import java.io.ByteArrayOutputStream
+import java.io.File
 import java.nio.file.Paths
 import java.util.concurrent.ConcurrentHashMap
 
@@ -26,8 +34,27 @@ import java.util.concurrent.ConcurrentHashMap
  */
 class WorkspaceReminderTransformer(
     private val workspaceRepository: WorkspaceRepository,
+    cacheDir: File? = null,
 ) : InputMessageTransformer {
-    private val remoteEnvironments = RemoteEnvironmentCache()
+    private val cacheScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val remoteEnvironments = RemoteEnvironmentCache(
+        cacheFile = cacheDir?.resolve("workspace_remote_env.json"),
+        scope = cacheScope,
+    )
+
+    /** 聊天页打开后后台预热当前工作区的连接与环境信息，使首条消息构建提示词时直接命中缓存 */
+    suspend fun prewarm(workspace: WorkspaceEntity) {
+        if (workspace.shellStatus != WorkspaceShellStatus.READY.name) return
+        if (!workspace.isSsh()) return
+        remoteEnvironments.get(workspace.id, workspace.sshConfig) {
+            loadRemoteEnvironment(workspace)
+        }
+    }
+
+    private suspend fun loadRemoteEnvironment(workspace: WorkspaceEntity): RemoteEnvironment {
+        val (shell, osRelease) = workspaceRepository.probeSshEnvironment(workspace)
+        return RemoteEnvironment(shell = shell, distro = osRelease?.let(::parseOsReleaseName))
+    }
 
     override suspend fun transform(
         ctx: TransformerContext,
@@ -37,14 +64,13 @@ class WorkspaceReminderTransformer(
         val workspace = workspaceRepository.getById(workspaceId) ?: return messages
         // 与 ChatToolFactory.createWorkspaceToolsIfReady 保持一致: 仅在 shell 就绪时注入
         if (workspace.shellStatus != WorkspaceShellStatus.READY.name) return messages
-        val layout = workspaceRepository.layout(workspaceId) ?: return messages
+        val layout = workspaceRepository.layoutOf(workspace) ?: return messages
 
         val isSsh = workspace.isSsh()
         val staticGuide = buildWorkspaceStaticGuide(isSsh = isSsh)
         val dynamicPrompt = if (isSsh) {
             val environment = remoteEnvironments.get(workspaceId, workspace.sshConfig) {
-                // shell 探测需要连接, 失败时不再读发行版, 以免再等一次超时
-                RemoteEnvironment(shell = workspaceRepository.shell(workspaceId), distro = readDistroName(workspaceId))
+                loadRemoteEnvironment(workspace)
             }
             val env = environment.getOrNull()
             if (env == null) {
@@ -68,14 +94,21 @@ class WorkspaceReminderTransformer(
             // 名称和共享存储挂载是用户主动改的，放进键里，改了立刻告诉模型
             val envKey = "workspace_local_env:$workspaceId:${workspace.name}:${workspace.storageMounts}"
             val baseDynamic = ctx.promptFreezer.freeze(envKey) {
+                val (shell, files) = workspaceRepository.readLocalWorkspaceFiles(
+                    workspace = workspace,
+                    filesWithMaxBytes = OS_RELEASE_PATHS.map { it to MAX_OS_RELEASE_BYTES },
+                )
+                val distro = OS_RELEASE_PATHS.firstNotNullOfOrNull { path ->
+                    files[path]?.let(::parseOsReleaseName)
+                }
                 buildLocalWorkspaceEnvPrompt(
                     workspace = workspace,
-                    shell = workspaceRepository.shell(workspaceId),
-                    distro = readDistroName(workspaceId),
+                    shell = shell,
+                    distro = distro,
                 )
             }
             val agentsPrompt = ctx.promptFreezer.freeze("workspace_agents:$workspaceId:$cwdKey") {
-                buildAgentsPrompt(workspaceId, ctx.workspaceCwd)
+                buildAgentsPrompt(workspace, ctx.workspaceCwd)
             }
             composeLocalWorkspaceDynamicPrompt(
                 baseEnvironment = baseDynamic,
@@ -134,7 +167,7 @@ class WorkspaceReminderTransformer(
         }
     }
 
-    private suspend fun buildAgentsPrompt(workspaceId: String, cwd: String?): String {
+    private suspend fun buildAgentsPrompt(workspace: WorkspaceEntity, cwd: String?): String {
         // ProotShellRunner 将 HOME 固定为 /root；相对 PWD 按 /workspace 解析。
         val workingDirectory = Paths.get(WorkspaceManager.ROOTFS_WORKSPACE_DIR)
             .resolve(cwd?.takeIf { it.isNotBlank() } ?: ".")
@@ -144,33 +177,13 @@ class WorkspaceReminderTransformer(
             "${WorkspaceManager.ROOTFS_WORKSPACE_DIR}/AGENTS.md",
             workingDirectory.resolve("AGENTS.md").toString(),
         )
-        val instructions = paths.mapNotNull { path ->
-            readRootfsText(workspaceId, path, MAX_AGENTS_BYTES)?.let { path to it }
-        }
+        val (_, contents) = workspaceRepository.readLocalWorkspaceFiles(
+            workspace = workspace,
+            filesWithMaxBytes = paths.map { it to MAX_AGENTS_BYTES },
+        )
+        val instructions = paths.mapNotNull { path -> contents[path]?.let { path to it } }
         return formatWorkspaceAgentsPrompt(instructions)
     }
-
-    private suspend fun readDistroName(workspaceId: String): String? =
-        OS_RELEASE_PATHS.firstNotNullOfOrNull { path ->
-            readRootfsText(workspaceId, path, MAX_OS_RELEASE_BYTES)?.let(::parseOsReleaseName)
-        }
-
-    // 文件不存在、过大或不可读时返回 null, 不影响提示词的其余部分
-    private suspend fun readRootfsText(workspaceId: String, path: String, maxBytes: Long): String? =
-        try {
-            val size = workspaceRepository.absoluteFileSize(workspaceId, path)
-            require(size <= maxBytes) { "$path exceeds $maxBytes bytes" }
-            val content = ByteArrayOutputStream().use { output ->
-                workspaceRepository.exportAbsoluteFile(workspaceId, path, output)
-                output.toString(Charsets.UTF_8.name())
-            }
-            content.takeIf { it.isNotBlank() }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.d("WorkspaceReminder", "Skipping workspace file: $path", e)
-            null
-        }
 
     private companion object {
         const val MAX_AGENTS_BYTES = 64L * 1024
@@ -180,21 +193,72 @@ class WorkspaceReminderTransformer(
 }
 
 /** 远程工作区提示词里描述的执行环境 */
+@Serializable
 internal data class RemoteEnvironment(val shell: String, val distro: String?)
+
+@Serializable
+private data class PersistedRemoteEnvironment(
+    val configHash: Int,
+    val environment: RemoteEnvironment,
+)
 
 /**
  * 按工作区缓存远程执行环境。
  *
  * 读一次要好几次网络往返, 而每一步请求都要构建提示词; 远程环境很少变化, 读到后就一直沿用, 直到连接配置改变。
  * 连不上的结果只保留 [failureTtlMillis]: 期间的后续步骤不必每步都等连接超时, 过期后再重新尝试。
+ * 给了 [cacheFile] 时跨应用重启持久化上次成功的 shell/发行版快照（仅保存连接配置的 hash，不保存任何凭据），
+ * 冷启动命中快照时 0 阻塞返回并在后台静默校验更新。
  */
 internal class RemoteEnvironmentCache(
     private val failureTtlMillis: Long = DEFAULT_FAILURE_TTL_MS,
     private val now: () -> Long = { System.nanoTime() / 1_000_000 },
+    private val cacheFile: File? = null,
+    private val scope: CoroutineScope? = null,
 ) {
     private class Entry(val config: String?, val result: Result<RemoteEnvironment>, val loadedAt: Long)
 
     private val entries = ConcurrentHashMap<String, Entry>()
+    private val inFlight = ConcurrentHashMap<Pair<String, String?>, Deferred<Result<RemoteEnvironment>>>()
+    private val diskLock = Any()
+
+    @Volatile
+    private var diskLoaded = false
+    private val persisted = ConcurrentHashMap<String, PersistedRemoteEnvironment>()
+
+    private fun ensureDiskLoaded() {
+        val file = cacheFile
+        if (diskLoaded || file == null) return
+        synchronized(diskLock) {
+            if (diskLoaded) return
+            if (file.isFile) {
+                runCatching {
+                    val decoded = JsonInstant.decodeFromString<Map<String, PersistedRemoteEnvironment>>(
+                        file.readText()
+                    )
+                    persisted.putAll(decoded)
+                }
+            }
+            diskLoaded = true
+        }
+    }
+
+    private fun saveDiskSnapshot() {
+        val file = cacheFile ?: return
+        val snapshot = HashMap(persisted)
+        runCatching {
+            synchronized(diskLock) {
+                file.parentFile?.mkdirs()
+                val encoded = JsonInstant.encodeToString(snapshot)
+                val tmp = File(file.parentFile, "${file.name}.tmp")
+                tmp.writeText(encoded)
+                if (!tmp.renameTo(file)) {
+                    file.writeText(encoded)
+                    tmp.delete()
+                }
+            }
+        }
+    }
 
     suspend fun get(
         workspaceId: String,
@@ -204,6 +268,54 @@ internal class RemoteEnvironmentCache(
         entries[workspaceId]
             ?.takeIf { it.config == config && (it.result.isSuccess || now() - it.loadedAt < failureTtlMillis) }
             ?.let { return it.result }
+
+        ensureDiskLoaded()
+        val configHash = config.orEmpty().hashCode()
+        val diskHit = persisted[workspaceId]?.takeIf { it.configHash == configHash }?.environment
+        if (diskHit != null) {
+            val cachedResult = Result.success(diskHit)
+            entries[workspaceId] = Entry(config, cachedResult, now())
+            // 后台单飞刷新连接与环境，冷启动首条消息不必阻塞等待 SSH 握手
+            if (scope != null) {
+                startOrJoinInScope(scope, workspaceId, config, configHash, load)
+            }
+            return cachedResult
+        }
+
+        val bgScope = scope
+        if (bgScope != null) {
+            return startOrJoinInScope(bgScope, workspaceId, config, configHash, load).await()
+        }
+        return executeAndStore(workspaceId, config, configHash, load)
+    }
+
+    private fun startOrJoinInScope(
+        bgScope: CoroutineScope,
+        workspaceId: String,
+        config: String?,
+        configHash: Int,
+        load: suspend () -> RemoteEnvironment,
+    ): Deferred<Result<RemoteEnvironment>> {
+        val key = workspaceId to config
+        val deferred = inFlight.computeIfAbsent(key) {
+            bgScope.async(start = CoroutineStart.LAZY) {
+                try {
+                    executeAndStore(workspaceId, config, configHash, load)
+                } finally {
+                    inFlight.remove(key)
+                }
+            }
+        }
+        deferred.start()
+        return deferred
+    }
+
+    private suspend fun executeAndStore(
+        workspaceId: String,
+        config: String?,
+        configHash: Int,
+        load: suspend () -> RemoteEnvironment,
+    ): Result<RemoteEnvironment> {
         val result = try {
             Result.success(load())
         } catch (e: CancellationException) {
@@ -212,6 +324,13 @@ internal class RemoteEnvironmentCache(
             Result.failure(e)
         }
         entries[workspaceId] = Entry(config, result, now())
+        result.getOrNull()?.let { env ->
+            ensureDiskLoaded()
+            val next = PersistedRemoteEnvironment(configHash, env)
+            if (persisted.put(workspaceId, next) != next) {
+                saveDiskSnapshot()
+            }
+        }
         return result
     }
 

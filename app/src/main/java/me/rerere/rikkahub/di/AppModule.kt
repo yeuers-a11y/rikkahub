@@ -5,8 +5,12 @@ import com.google.firebase.Firebase
 import com.google.firebase.analytics.analytics
 import com.google.firebase.crashlytics.crashlytics
 import kotlinx.serialization.json.Json
+import me.rerere.ai.provider.ProviderManager
 import me.rerere.rikkahub.AppScope
 import me.rerere.rikkahub.data.ai.ChatRequestFactory
+import me.rerere.rikkahub.data.ai.ConversationMetaGenerator
+import me.rerere.rikkahub.data.ai.TranslationHandler
+import me.rerere.rikkahub.data.ai.UsageRecorder
 import me.rerere.rikkahub.data.ai.tools.ChatToolFactory
 import me.rerere.rikkahub.data.ai.tools.CodeModeSessionManager
 import me.rerere.rikkahub.data.ai.tools.RemoteToolOutputCleaner
@@ -24,6 +28,7 @@ import me.rerere.rikkahub.service.UserRequestNotifier
 import me.rerere.rikkahub.utils.EmojiData
 import me.rerere.rikkahub.utils.EmojiUtils
 import me.rerere.rikkahub.utils.JsonInstant
+import okhttp3.OkHttpClient
 import org.koin.dsl.module
 
 val appModule = module {
@@ -86,6 +91,7 @@ val appModule = module {
     }
 
     single {
+        val koinScope = this
         ChatToolFactory(
             context = get(),
             conversationRepository = get(),
@@ -105,7 +111,7 @@ val appModule = module {
                     },
                 )
             },
-            httpClient = get(),
+            httpClient = lazy { koinScope.get<OkHttpClient>() },
         )
     }
 
@@ -128,10 +134,12 @@ val appModule = module {
     }
 
     single {
+        val koinScope = this
         ChatRequestFactory(
             context = get(),
-            providerManager = get(),
-            usageRecorder = get(),
+            // 网络客户端、BoringSSL 信任库与提供商实例延后到首帧之后后台预热或真正发请求时构造，不阻塞冷启动首屏
+            providerManager = lazy { koinScope.get<ProviderManager>() },
+            usageRecorder = lazy { koinScope.get<UsageRecorder>() },
             chatToolFactory = get(),
             networkState = get(),
             templateTransformer = get(),
@@ -140,6 +148,7 @@ val appModule = module {
     }
 
     single {
+        val koinScope = this
         ChatService(
             context = get(),
             appScope = get(),
@@ -147,8 +156,8 @@ val appModule = module {
             settingsStore = get(),
             conversationRepo = get(),
             requestFactory = get(),
-            translationHandler = get(),
-            metaGenerator = get(),
+            translationHandler = lazy { koinScope.get<TranslationHandler>() },
+            metaGenerator = lazy { koinScope.get<ConversationMetaGenerator>() },
             mcpManager = get(),
             filesManager = get(),
             folderRepository = get(),

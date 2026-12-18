@@ -15,14 +15,20 @@ import java.io.StringWriter
 import kotlin.time.toJavaInstant
 
 class TemplateTransformer(
-    private val engine: PebbleEngine,
+    private val engine: Lazy<PebbleEngine>,
     private val settingsStore: SettingsStore
 ) : MessageLocalTransformer {
+    constructor(engine: PebbleEngine, settingsStore: SettingsStore) : this(lazyOf(engine), settingsStore)
+
     override suspend fun transform(
         ctx: TransformerContext,
         messages: List<UIMessage>,
     ): List<UIMessage> {
-        val template = engine.getTemplate(ctx.assistant.id.toString())
+        // 默认模板仅原样输出正文：直接返回避免冷启动首条消息初始化整套 Pebble 引擎并逐条格式化时间
+        if (isIdentityMessageTemplate(ctx.assistant.messageTemplate)) {
+            return messages
+        }
+        val template = engine.value.getTemplate(ctx.assistant.id.toString())
         val timeZone = TimeZone.currentSystemDefault()
         return messages.map { message ->
             if (message.isSynthetic) return@map message
@@ -54,6 +60,13 @@ class TemplateTransformer(
             )
         }
     }
+}
+
+internal fun isIdentityMessageTemplate(template: String): Boolean {
+    val trimmed = template.trim()
+    if (!trimmed.startsWith("{{") || !trimmed.endsWith("}}")) return false
+    val inner = trimmed.removePrefix("{{").removeSuffix("}}").trim()
+    return inner == "message"
 }
 
 class AssistantTemplateLoader(private val settingsStore: SettingsStore) : Loader<String> {
