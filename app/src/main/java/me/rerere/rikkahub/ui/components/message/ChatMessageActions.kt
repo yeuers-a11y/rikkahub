@@ -6,25 +6,22 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
-import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.ProvideTextStyle
-import androidx.compose.material3.SegmentedListItem
 import androidx.compose.material3.Text
-import androidx.compose.material3.SheetValue
-import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -34,6 +31,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -42,31 +40,25 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.util.fastForEachIndexed
 import kotlinx.coroutines.delay
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.toJavaLocalDateTime
 import me.rerere.ai.core.MessageRole
-import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Copy01
-import me.rerere.hugeicons.stroke.Delete01
-import me.rerere.hugeicons.stroke.Edit01
-import me.rerere.hugeicons.stroke.FavouriteCircle
-import me.rerere.hugeicons.stroke.GitFork
-import me.rerere.hugeicons.stroke.Share04
-import me.rerere.hugeicons.stroke.TextSelection
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.Translate
 import me.rerere.hugeicons.stroke.WebDesign01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.ui.context.LocalSettings
+import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.utils.copyMessagePlainTextToClipboard
 import me.rerere.rikkahub.utils.copyMessageToClipboard
-import me.rerere.rikkahub.utils.toLocalString
 import me.rerere.rikkahub.utils.toMessageTimeString
+import me.rerere.ui.toast.ToastType
 import java.time.Duration
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -84,6 +76,7 @@ fun ColumnScope.ChatMessageActionButtons(
     val context = LocalContext.current
     val hapticFeedback = LocalHapticFeedback.current
     val settings = LocalSettings.current
+    val toaster = LocalToaster.current
     var isPendingDelete by remember { mutableStateOf(false) }
     var showTranslateDialog by remember { mutableStateOf(false) }
     var copied by remember { mutableStateOf(false) }
@@ -106,6 +99,7 @@ fun ColumnScope.ChatMessageActionButtons(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         itemVerticalAlignment = Alignment.CenterVertically,
     ) {
+        // 短按复制去 Markdown 符号的清爽纯文本（方便直接粘贴到微信/钉钉）；长按复制 Markdown 原文
         ChatMessageActionButton(
             icon = if (copied) HugeIcons.Tick01 else HugeIcons.Copy01,
             contentDescription = stringResource(R.string.copy),
@@ -114,7 +108,13 @@ fun ColumnScope.ChatMessageActionButtons(
             onClick = {
                 hapticFeedback.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 copied = true
+                context.copyMessagePlainTextToClipboard(message)
+            },
+            onLongClick = {
+                hapticFeedback.performHapticFeedback(HapticFeedbackType.LongPress)
+                copied = true
                 context.copyMessageToClipboard(message)
+                toaster.show("已复制 Markdown 原文", type = ToastType.Success)
             },
         )
 
@@ -214,142 +214,62 @@ internal fun ChatMessageActionButton(
     enabled: Boolean = true,
     tint: Color? = null,
     animateIcon: Boolean = false,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val resolvedColor = tint ?: MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f)
-    // 按钮排得密，不让 48dp 的最小触控尺寸把间距撑开
-    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
-        IconButton(
-            onClick = onClick,
-            shapes = IconButtonDefaults.shapes(),
-            modifier = modifier.size(IconButtonDefaults.extraSmallContainerSize()),
-            enabled = enabled,
-            colors = IconButtonDefaults.iconButtonColors(
-                contentColor = resolvedColor,
-            ),
-        ) {
-            if (animateIcon) {
-                AnimatedContent(
-                    targetState = icon,
-                    transitionSpec = {
-                        (fadeIn() + scaleIn(initialScale = 0.8f)) togetherWith
-                            (fadeOut() + scaleOut(targetScale = 0.8f))
-                    },
-                    label = "ActionButtonIcon",
-                ) { currentIcon ->
-                    Icon(
-                        imageVector = currentIcon,
-                        contentDescription = contentDescription,
-                        modifier = Modifier.size(ActionIconSize),
-                    )
-                }
-            } else {
+    val iconContent: @Composable () -> Unit = {
+        if (animateIcon) {
+            AnimatedContent(
+                targetState = icon,
+                transitionSpec = {
+                    (fadeIn() + scaleIn(initialScale = 0.8f)) togetherWith
+                        (fadeOut() + scaleOut(targetScale = 0.8f))
+                },
+                label = "ActionButtonIcon",
+            ) { currentIcon ->
                 Icon(
-                    imageVector = icon,
+                    imageVector = currentIcon,
                     contentDescription = contentDescription,
                     modifier = Modifier.size(ActionIconSize),
+                    tint = if (enabled) resolvedColor else resolvedColor.copy(alpha = 0.38f),
                 )
             }
+        } else {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                modifier = Modifier.size(ActionIconSize),
+                tint = if (enabled) resolvedColor else resolvedColor.copy(alpha = 0.38f),
+            )
         }
     }
-}
-
-private class MessageSheetAction(
-    val icon: ImageVector,
-    val label: String,
-    val destructive: Boolean = false,
-    val onClick: () -> Unit,
-)
-
-@Composable
-fun ChatMessageActionsSheet(
-    message: UIMessage,
-    model: Model?,
-    onDelete: () -> Unit,
-    onEdit: () -> Unit,
-    onShare: () -> Unit,
-    onFork: () -> Unit,
-    onSelectAndCopy: () -> Unit,
-    isFavorite: Boolean = false,
-    onToggleFavorite: (() -> Unit)? = null,
-    onWebViewPreview: () -> Unit,
-    onDismissRequest: () -> Unit
-) {
-    ModalBottomSheet(
-        onDismissRequest = onDismissRequest,
-        sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded)),
-    ) {
-        // WebView Preview (only show if message has text content)
-        val hasTextContent = message.parts.filterIsInstance<UIMessagePart.Text>()
-            .any { it.text.isNotBlank() }
-        val actions = buildList {
-            add(MessageSheetAction(HugeIcons.TextSelection, stringResource(R.string.select_and_copy), onClick = onSelectAndCopy))
-            if (hasTextContent) {
-                add(MessageSheetAction(HugeIcons.WebDesign01, stringResource(R.string.render_with_webview), onClick = onWebViewPreview))
-            }
-            add(MessageSheetAction(HugeIcons.Edit01, stringResource(R.string.edit), onClick = onEdit))
-            add(MessageSheetAction(HugeIcons.Share04, stringResource(R.string.share), onClick = onShare))
-            add(MessageSheetAction(HugeIcons.GitFork, stringResource(R.string.create_fork), onClick = onFork))
-            if (onToggleFavorite != null) {
-                add(
-                    MessageSheetAction(
-                        icon = HugeIcons.FavouriteCircle,
-                        label = stringResource(
-                            if (isFavorite) R.string.chat_message_remove_favorite
-                            else R.string.chat_message_add_favorite
-                        ),
-                        onClick = onToggleFavorite,
-                    )
-                )
-            }
-            add(MessageSheetAction(HugeIcons.Delete01, stringResource(R.string.delete), destructive = true, onClick = onDelete))
-        }
-
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Column(
-                verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+    // 按钮排得密，不让 48dp 的最小触控尺寸把间距撑开
+    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 0.dp) {
+        if (onLongClick != null) {
+            Box(
+                modifier = modifier
+                    .size(IconButtonDefaults.extraSmallContainerSize())
+                    .clip(CircleShape)
+                    .combinedClickable(
+                        enabled = enabled,
+                        onClick = onClick,
+                        onLongClick = onLongClick,
+                    ),
+                contentAlignment = Alignment.Center,
             ) {
-                actions.fastForEachIndexed { index, action ->
-                    SegmentedListItem(
-                        onClick = {
-                            onDismissRequest()
-                            action.onClick()
-                        },
-                        shapes = ListItemDefaults.segmentedShapes(index = index, count = actions.size),
-                        colors = if (action.destructive) {
-                            ListItemDefaults.segmentedColors(
-                                containerColor = MaterialTheme.colorScheme.errorContainer,
-                                contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                                leadingContentColor = MaterialTheme.colorScheme.onErrorContainer,
-                            )
-                        } else {
-                            ListItemDefaults.segmentedColors()
-                        },
-                        leadingContent = {
-                            Icon(
-                                imageVector = action.icon,
-                                contentDescription = null,
-                            )
-                        },
-                    ) {
-                        Text(action.label)
-                    }
-                }
+                iconContent()
             }
-
-            // Message Info
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                ProvideTextStyle(MaterialTheme.typography.labelSmall) {
-                    Text(message.createdAt.toJavaLocalDateTime().toLocalString())
-                    if (model != null) {
-                        Text(model.displayName)
-                    }
-                }
+        } else {
+            IconButton(
+                onClick = onClick,
+                shapes = IconButtonDefaults.shapes(),
+                modifier = modifier.size(IconButtonDefaults.extraSmallContainerSize()),
+                enabled = enabled,
+                colors = IconButtonDefaults.iconButtonColors(
+                    contentColor = resolvedColor,
+                ),
+            ) {
+                iconContent()
             }
         }
     }

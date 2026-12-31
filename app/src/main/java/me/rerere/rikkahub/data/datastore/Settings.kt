@@ -35,6 +35,8 @@ data class Settings(
     val networkSetting: NetworkSetting = NetworkSetting(),
     val favoriteModels: List<Uuid> = emptyList(),
     val chatModelId: Uuid = Uuid.random(),
+    // 主对话模型故障（429/5xx/超时/配额耗尽等）时按顺序静默切换的备用模型 ID 列表
+    val fallbackChatModelIds: List<Uuid> = emptyList(),
     val fastModelId: Uuid = Uuid.random(),
     val fastModelReasoningLevel: ReasoningLevel = ReasoningLevel.AUTO,
     val enableAutoTitle: Boolean = true,
@@ -190,7 +192,8 @@ data class DisplaySetting(
     val fontSizeRatio: Float = 1.0f,
     val enableMessageGenerationHapticEffect: Boolean = false,
     val skipCropImage: Boolean = true,
-    val enableNotificationOnMessageGeneration: Boolean = false,
+    // 后台回复完成提醒默认开启：代码模式/MCP 任务耗时长，切去微信也能及时收到完成通知
+    val enableNotificationOnMessageGeneration: Boolean = true,
     val enableLiveUpdateNotification: Boolean = false,
     val pasteLongTextAsFile: Boolean = true, // 粘贴长文本为文件，默认开启
     val pasteLongTextThreshold: Int = 1000,

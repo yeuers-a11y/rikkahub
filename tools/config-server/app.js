@@ -915,6 +915,37 @@
         </div>`;
       })
       .join("");
+    const fallbacks = Array.isArray(defaults.fallbackChatModels) ? defaults.fallbackChatModels : [];
+    const fallbackRows = fallbacks.length
+      ? fallbacks
+          .map((ref, idx) => {
+            const currentVal = ref?.providerKey && ref?.modelKey ? `${ref.providerKey}/${ref.modelKey}` : "";
+            return `<div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+              <span class="badge mono" style="min-width:28px;justify-content:center">#${idx + 1}</span>
+              <select style="flex:1" data-fallback-index="${idx}">
+                <option value="">（请选择备用模型）</option>
+                ${options
+                  .map(
+                    (o) =>
+                      `<option value="${esc(o.ref)}"${o.ref === currentVal ? " selected" : ""}>${esc(o.label)}</option>`,
+                  )
+                  .join("")}
+              </select>
+              <button class="icon-btn tiny danger" data-remove-fallback="${idx}" title="移除">${icon("trash")}</button>
+            </div>`;
+          })
+          .join("")
+      : `<p style="margin:0 0 10px;font-size:12px;color:var(--muted)">暂未配置备用模型；主模型遇到 429/5xx/超时/配额耗尽且重试耗尽后，将直接向用户反馈错误。</p>`;
+    const fallbackCard = `<div class="panel" style="margin-top:16px">
+      <div class="panel-head">
+        <div class="panel-title">${icon("zap")} 备用对话模型（故障自动降级）</div>
+        <button class="btn xs" data-action="add-fallback-chat-model">${icon("plus")} 添加备用模型</button>
+      </div>
+      <div class="panel-body">
+        <p style="margin:0 0 12px;font-size:12.5px;color:var(--muted)">主对话模型在自动重试耗尽后仍不可用时，客户端会按顺序静默切换到这里的备用模型完成回复，非技术用户无需手动切换。</p>
+        ${fallbackRows}
+      </div>
+    </div>`;
     const th = {
       onDemandTools: true,
       onDemandThreshold: 8,
@@ -976,7 +1007,7 @@
         </div>
       </div>
     </div>`;
-    return `<div class="grid-2">${cards}</div>${harnessCard}`;
+    return `<div class="grid-2">${cards}</div>${fallbackCard}${harnessCard}`;
   }
 
   function renderMcp() {
@@ -2920,6 +2951,18 @@
   });
 
   document.addEventListener("change", async (e) => {
+    if (e.target.dataset?.fallbackIndex !== undefined) {
+      const idx = Number(e.target.dataset.fallbackIndex);
+      const list = state.config.defaults?.fallbackChatModels;
+      if (Array.isArray(list) && idx >= 0 && idx < list.length) {
+        const raw = e.target.value;
+        const slash = raw.indexOf("/");
+        list[idx] =
+          slash > 0 ? { providerKey: raw.slice(0, slash), modelKey: raw.slice(slash + 1) } : { providerKey: "", modelKey: "" };
+        renderMain();
+      }
+      return;
+    }
     if (e.target.id === "skill-file-input") {
       const file = e.target.files?.[0];
       e.target.value = "";
@@ -3137,6 +3180,26 @@
 
     // Primary / Toolbar Actions
     const action = btn.dataset.action;
+    if (action === "add-fallback-chat-model") {
+      state.config.defaults = state.config.defaults ?? {};
+      const list = Array.isArray(state.config.defaults.fallbackChatModels)
+        ? state.config.defaults.fallbackChatModels
+        : [];
+      list.push({ providerKey: "", modelKey: "" });
+      state.config.defaults.fallbackChatModels = list;
+      renderMain();
+      return;
+    }
+    if (btn.dataset.removeFallback !== undefined) {
+      const idx = Number(btn.dataset.removeFallback);
+      const list = state.config.defaults?.fallbackChatModels;
+      if (Array.isArray(list) && idx >= 0 && idx < list.length) {
+        list.splice(idx, 1);
+        if (list.length === 0) delete state.config.defaults.fallbackChatModels;
+        renderMain();
+      }
+      return;
+    }
     if (action === "add-provider") {
       state.config.providers.push({
         key: `provider-${Date.now() % 100000}`,

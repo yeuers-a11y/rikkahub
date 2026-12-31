@@ -33,20 +33,40 @@ fun Context.copyMessageToClipboard(message: UIMessage) {
     this.writeClipboardText(message.toText())
 }
 
+/**
+ * 复制去掉 Markdown 格式符号的清爽纯文本，适合直接粘贴到微信/钉钉等日常办公工具中。
+ */
+fun Context.copyMessagePlainTextToClipboard(message: UIMessage) {
+    this.writeClipboardText(message.toText().toPlainTextForClipboard())
+}
+
 private val ALLOWED_MIME_TYPES = setOf(
     "text/plain", "text/html", "text/css", "text/javascript", "text/csv", "text/xml",
-    "application/json", "application/javascript", "application/pdf",
+    "text/rtf", "text/tab-separated-values",
+    "application/json", "application/javascript", "application/pdf", "application/rtf",
     "application/msword",
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "application/vnd.ms-excel",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.ms-excel.sheet.macroenabled.12",
+    "application/vnd.ms-excel.sheet.binary.macroenabled.12",
     "application/vnd.ms-powerpoint",
     "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    "application/epub+zip"
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.spreadsheet",
+    "application/vnd.oasis.opendocument.presentation",
+    "application/epub+zip",
+    "application/zip", "application/x-zip-compressed",
+    "application/gzip", "application/x-gzip", "application/x-tar",
+    "application/x-7z-compressed", "application/vnd.rar", "application/x-rar-compressed",
 )
 
 private val ALLOWED_FILE_EXTENSIONS = setOf(
-    "txt", "md", "csv", "json", "js", "jsx", "mjs", "cjs",
+    // 办公文档与压缩包：国产系统/微信文件选择器常返回 application/octet-stream，需按扩展名兜底放行
+    "pdf", "doc", "docx", "xls", "xlsx", "xlsm", "xlsb", "ppt", "pptx", "epub", "rtf",
+    "odt", "ods", "odp", "zip", "gz", "tgz", "tar", "rar", "7z",
+    // 文本、表格与常见代码/配置文件
+    "txt", "md", "csv", "tsv", "log", "json", "js", "jsx", "mjs", "cjs",
     "html", "css", "vue", "svelte", "xml", "agc",
     "py", "rb", "lua", "sql", "java", "kt", "ts", "tsx",
     "dart", "php", "swift", "go",
@@ -58,7 +78,8 @@ private val ALLOWED_FILE_EXTENSIONS = setOf(
 )
 
 fun isAllowedFileType(fileName: String, mime: String): Boolean {
-    if (mime in ALLOWED_MIME_TYPES || mime.startsWith("text/")) return true
+    val normalizedMime = mime.substringBefore(';').trim().lowercase()
+    if (normalizedMime in ALLOWED_MIME_TYPES || normalizedMime.startsWith("text/")) return true
     val extension = fileName.substringAfterLast('.', "").lowercase()
     return extension in ALLOWED_FILE_EXTENSIONS
 }

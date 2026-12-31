@@ -6,6 +6,7 @@ import kotlinx.serialization.SerializationException
 import me.rerere.ai.agent.RetryAttempt
 import me.rerere.ai.agent.StreamTimeoutException
 import me.rerere.ai.agent.StreamTimeoutPhase
+import me.rerere.ai.agent.isContextLengthExceededError
 import me.rerere.ai.util.HttpException
 import me.rerere.rikkahub.R
 import java.net.ConnectException
@@ -28,50 +29,55 @@ enum class ChatErrorSolution {
 }
 
 /** 自动重试后仍然失败时，写进助手错误反馈里的原因说明 */
-internal fun formatChatErrorDetail(context: Context, error: Throwable): String = when (error) {
-    is HttpException -> {
-        val message = error.message?.trim().orEmpty()
-        val code = error.statusCode
-        val detail = when {
-            code != null && message.isNotEmpty() && !message.startsWith("HTTP $code") -> "HTTP $code: $message"
-            message.isNotEmpty() -> message
-            code != null -> "HTTP $code"
-            else -> context.getString(R.string.chat_generation_error_service)
+internal fun formatChatErrorDetail(context: Context, error: Throwable): String = when {
+    isContextLengthExceededError(error) ->
+        "当前对话或单次附件内容已超出模型上下文上限，请精简文字、减少图片/文件或开启新对话后重试"
+
+    else -> when (error) {
+        is HttpException -> {
+            val message = error.message?.trim().orEmpty()
+            val code = error.statusCode
+            val detail = when {
+                code != null && message.isNotEmpty() && !message.startsWith("HTTP $code") -> "HTTP $code: $message"
+                message.isNotEmpty() -> message
+                code != null -> "HTTP $code"
+                else -> context.getString(R.string.chat_generation_error_service)
+            }
+            // 服务端要求等很久时没有自动重试，告诉用户大概多久后再试
+            val waitSeconds = error.retryAfterMs?.let { (it + 999) / 1000 }?.takeIf { it > 0 }
+            if (waitSeconds != null) {
+                detail + context.getString(R.string.chat_generation_retry_after_hint, waitSeconds)
+            } else {
+                detail
+            }
         }
-        // 服务端要求等很久时没有自动重试，告诉用户大概多久后再试
-        val waitSeconds = error.retryAfterMs?.let { (it + 999) / 1000 }?.takeIf { it > 0 }
-        if (waitSeconds != null) {
-            detail + context.getString(R.string.chat_generation_retry_after_hint, waitSeconds)
-        } else {
-            detail
+
+        is UnknownHostException -> {
+            val reason = context.getString(R.string.chat_generation_network_unknown_host)
+            error.message?.takeIf { it.isNotBlank() }?.let { "$reason ($it)" } ?: reason
         }
-    }
 
-    is UnknownHostException -> {
-        val reason = context.getString(R.string.chat_generation_network_unknown_host)
-        error.message?.takeIf { it.isNotBlank() }?.let { "$reason ($it)" } ?: reason
-    }
+        is StreamTimeoutException -> {
+            val reason = streamTimeoutReason(context, error.phase)
+            context.getString(
+                R.string.chat_generation_stream_timeout_detail,
+                reason,
+                error.timeout.inWholeSeconds.coerceAtLeast(1L),
+            )
+        }
 
-    is StreamTimeoutException -> {
-        val reason = streamTimeoutReason(context, error.phase)
-        context.getString(
-            R.string.chat_generation_stream_timeout_detail,
-            reason,
-            error.timeout.inWholeSeconds.coerceAtLeast(1L),
-        )
-    }
+        is SocketTimeoutException, is TimeoutCancellationException -> {
+            val reason = context.getString(R.string.chat_generation_network_timeout)
+            error.message?.takeIf { it.isNotBlank() }?.let { "$reason ($it)" } ?: reason
+        }
 
-    is SocketTimeoutException, is TimeoutCancellationException -> {
-        val reason = context.getString(R.string.chat_generation_network_timeout)
-        error.message?.takeIf { it.isNotBlank() }?.let { "$reason ($it)" } ?: reason
-    }
+        is ConnectException, is NoRouteToHostException -> {
+            val reason = context.getString(R.string.chat_generation_network_unreachable)
+            error.message?.takeIf { it.isNotBlank() }?.let { "$reason ($it)" } ?: reason
+        }
 
-    is ConnectException, is NoRouteToHostException -> {
-        val reason = context.getString(R.string.chat_generation_network_unreachable)
-        error.message?.takeIf { it.isNotBlank() }?.let { "$reason ($it)" } ?: reason
+        else -> error.message?.trim()?.takeIf { it.isNotEmpty() } ?: error.javaClass.simpleName
     }
-
-    else -> error.message?.trim()?.takeIf { it.isNotEmpty() } ?: error.javaClass.simpleName
 }
 
 private const val LONG_RETRY_WAIT_SECONDS = 5L

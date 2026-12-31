@@ -32,6 +32,12 @@ import java.nio.file.LinkOption
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
 
+data class ImportedChatFile(
+    val uri: Uri,
+    val displayName: String,
+    val mimeType: String,
+)
+
 class FilesManager(
     private val context: Context,
     private val repository: FilesRepository,
@@ -132,14 +138,44 @@ class FilesManager(
     fun getFile(entity: ManagedFileEntity): File =
         File(context.filesDir, entity.relativePath)
 
-    suspend fun createChatFilesByContents(uris: List<Uri>): List<Uri> = withContext(Dispatchers.IO) {
-        val newUris = mutableListOf<Uri>()
+    /**
+     * 导入外部或本地附件到聊天上传目录，返回包含原始文件名与真实 MIME 的结果。
+     * 若传入的已是 `filesDir/upload` 下的本地 `file://` URI（例如分享页预导入完成），则直接复用并还原元数据，避免重复写盘。
+     */
+    suspend fun importChatFiles(uris: List<Uri>): List<ImportedChatFile> = withContext(Dispatchers.IO) {
+        val result = mutableListOf<ImportedChatFile>()
         val dir = context.filesDir.resolve(FileFolders.UPLOAD)
         if (!dir.exists()) {
             dir.mkdirs()
         }
+        val uploadDirCanonical = runCatching { dir.canonicalFile }.getOrDefault(dir)
         uris.forEach { uri ->
             runCatching {
+                val existingLocal = if (uri.scheme == "file") {
+                    runCatching { uri.toFile() }.getOrNull()?.takeIf { candidate ->
+                        candidate.isFile && runCatching {
+                            candidate.canonicalFile.path.startsWith("${uploadDirCanonical.path}${File.separator}")
+                        }.getOrDefault(false)
+                    }
+                } else {
+                    null
+                }
+                if (existingLocal != null) {
+                    val relativePath = FileUtils.getRelativePathInFilesDir(context.filesDir, existingLocal)
+                    val managed = relativePath?.let { repository.getByPath(it) }
+                    val displayName = managed?.displayName?.takeIf { it.isNotBlank() } ?: existingLocal.name
+                    val mimeType = managed?.mimeType?.takeIf { it.isNotBlank() }
+                        ?: guessMimeType(existingLocal, displayName)
+                    result.add(
+                        ImportedChatFile(
+                            uri = existingLocal.toUri(),
+                            displayName = displayName,
+                            mimeType = mimeType,
+                        )
+                    )
+                    return@runCatching
+                }
+
                 val sourceName = getFileNameFromUri(uri) ?: uri.lastPathSegment ?: "file"
                 val sourceMime = getFileMimeType(uri)
                 val fileName = buildUuidFileName(displayName = sourceName, mimeType = sourceMime)
@@ -151,25 +187,36 @@ class FilesManager(
                         input.copyTo(output)
                     }
                 }
-                val guessedMime = sourceMime ?: guessMimeType(file, sourceName)
+                val guessedMime = sourceMime?.takeIf {
+                    it.isNotBlank() && it != "application/octet-stream"
+                } ?: guessMimeType(file, sourceName)
                 trackManagedFile(
                     folder = FileFolders.UPLOAD,
                     file = file,
                     displayName = sourceName,
                     mimeType = guessedMime
                 )
-                newUris.add(file.toUri())
+                result.add(
+                    ImportedChatFile(
+                        uri = file.toUri(),
+                        displayName = sourceName,
+                        mimeType = guessedMime,
+                    )
+                )
             }.onFailure {
                 it.printStackTrace()
-                Log.e(TAG, "createChatFilesByContents: Failed to save file from $uri", it)
+                Log.e(TAG, "importChatFiles: Failed to import file from $uri", it)
                 Logging.log(
                     TAG,
-                    "createChatFilesByContents: Failed to save file from $uri ${it.message} | ${it.stackTraceToString()}"
+                    "importChatFiles: Failed to import file from $uri ${it.message} | ${it.stackTraceToString()}"
                 )
             }
         }
-        newUris
+        result
     }
+
+    suspend fun createChatFilesByContents(uris: List<Uri>): List<Uri> =
+        importChatFiles(uris).map { it.uri }
 
     suspend fun createChatFilesByByteArrays(
         byteArrays: List<ByteArray>,

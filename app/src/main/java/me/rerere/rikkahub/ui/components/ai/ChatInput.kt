@@ -136,6 +136,7 @@ fun ChatInput(
     onBeginEditQueuedMessage: (Uuid) -> QueuedMessage? = { null },
     onFinishEditQueuedMessage: (Uuid, List<UIMessagePart>?) -> Unit = { _, _ -> },
     onResumeMessageQueue: () -> Unit = {},
+    onSteerQueuedMessage: (Uuid) -> Unit = {},
     runningBackgroundTasks: Int = 0,
     onShowBackgroundTasks: () -> Unit = {},
 ) {
@@ -274,10 +275,12 @@ fun ChatInput(
         ) {
             MessageQueuePanel(
                 state = messageQueue,
+                generating = loading,
                 onRemove = onRemoveQueuedMessage,
                 onBeginEdit = onBeginEditQueuedMessage,
                 onFinishEdit = onFinishEditQueuedMessage,
                 onResume = onResumeMessageQueue,
+                onSteer = onSteerQueuedMessage,
             )
 
             completionList?.takeIf { it.items.isNotEmpty() }?.let { list ->

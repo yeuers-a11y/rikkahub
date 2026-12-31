@@ -498,4 +498,55 @@ class RemoteConfigMergerTest {
             RemoteConfigMerger.resolveToolHarness(RemoteToolHarness(contextIndexThreshold = 100_000_000_000L)).contextIndexThreshold
         )
     }
+
+    @Test
+    fun `defaults fallbackChatModels 按顺序合并、去重、跳过主模型和已禁用提供商`() {
+        val primaryProvider = remoteProvider("primary").copy(
+            models = listOf(
+                RemoteModel(key = "main", modelId = "claude-sonnet"),
+                RemoteModel(key = "backup1", modelId = "gpt-5"),
+            )
+        )
+        val backupProvider = remoteProvider("backup").copy(
+            models = listOf(RemoteModel(key = "backup2", modelId = "gemini-pro"))
+        )
+        val disabledProvider = remoteProvider("disabled").copy(
+            enabled = false,
+            models = listOf(RemoteModel(key = "backup3", modelId = "offline-model")),
+        )
+        val config = RemoteConfig(
+            version = 5,
+            providers = listOf(primaryProvider, backupProvider, disabledProvider),
+            defaults = RemoteDefaults(
+                chatModel = RemoteModelRef("primary", "main"),
+                fallbackChatModels = listOf(
+                    RemoteModelRef("primary", "main"), // 与主模型重复，应自动跳过
+                    RemoteModelRef("primary", "backup1"),
+                    RemoteModelRef("backup", "backup2"),
+                    RemoteModelRef("primary", "backup1"), // 重复项去重
+                    RemoteModelRef("disabled", "backup3"),
+                    RemoteModelRef("missing", "nope"), // 失效引用忽略
+                ),
+            ),
+        )
+
+        val merged = RemoteConfigMerger.merge(Settings(), config).settings
+        val mainId = RemoteConfigIds.modelOf("primary", "main")
+        val backup1Id = RemoteConfigIds.modelOf("primary", "backup1")
+        val backup2Id = RemoteConfigIds.modelOf("backup", "backup2")
+        val backup3Id = RemoteConfigIds.modelOf("disabled", "backup3")
+
+        assertEquals(mainId, merged.chatModelId)
+        assertEquals(listOf(backup1Id, backup2Id, backup3Id), merged.fallbackChatModelIds)
+
+        val primaryModel = merged.providers.flatMap { it.models }.first { it.id == mainId }
+        val resolved = me.rerere.rikkahub.data.ai.resolveFallbackChatModelsForSettings(merged, primaryModel)
+        // 已禁用提供商的模型不进入运行时降级链
+        assertEquals(listOf("gpt-5", "gemini-pro"), resolved.map { it.modelId })
+    }
+
+    @Test
+    fun `后台回复完成通知默认开启`() {
+        assertTrue(Settings().displaySetting.enableNotificationOnMessageGeneration)
+    }
 }

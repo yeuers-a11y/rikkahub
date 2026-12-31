@@ -79,6 +79,8 @@ data class RemoteSkill(
 @Serializable
 data class RemoteDefaults(
     val chatModel: RemoteModelRef? = null,
+    // 主对话模型在重试耗尽后仍不可用时的有序备用模型列表（静默降级）
+    val fallbackChatModels: List<RemoteModelRef> = emptyList(),
     val fastModel: RemoteModelRef? = null,
     val translateModel: RemoteModelRef? = null,
     val ocrModel: RemoteModelRef? = null,

@@ -2,7 +2,12 @@ package me.rerere.rikkahub.data.ai.transformers
 
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
@@ -13,8 +18,12 @@ import me.rerere.document.PptxParser
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import java.io.File
 import java.net.URI
+import java.util.concurrent.atomic.AtomicInteger
 
 private const val TAG = "DocumentAsPromptTransformer"
+
+/** SSH 工作区单连接通道上限为 6，预留余量后将多附件并发上传限制为 4 路 */
+private const val MAX_CONCURRENT_SSH_UPLOADS = 4
 
 internal const val MAX_INLINE_DOCUMENT_CHARS = 32 * 1024
 
@@ -83,110 +92,148 @@ class DocumentAsPromptTransformer(
     ): List<UIMessage> {
         return withContext(Dispatchers.IO) {
             val sshWorkspace = workspaceId != null && runCatching { isSshWorkspace(workspaceId) }.getOrDefault(false)
-            val hasUploadables = sshWorkspace && messages.any { message ->
-                message.parts.any { part ->
-                    part is UIMessagePart.Document || (part is UIMessagePart.Image && part.url.startsWith("file:"))
+            // 先收集并去重所有待同步到 SSH 的本地文件，受控并发上传并展示实时进度，避免多图/多文档串行等待拉长首字延迟
+            val sshRemotePaths: Map<String, String> = if (sshWorkspace && workspaceId != null) {
+                val uniqueFiles = LinkedHashMap<String, File>()
+                for (message in messages) {
+                    for (part in message.parts) {
+                        val url = when (part) {
+                            is UIMessagePart.Document -> part.url
+                            is UIMessagePart.Image -> part.url.takeIf { it.startsWith("file:") }
+                            else -> null
+                        } ?: continue
+                        val localFile = resolveLocalFile(url)?.takeIf { it.isFile } ?: continue
+                        uniqueFiles.putIfAbsent(localFile.absolutePath, localFile)
+                    }
                 }
+                if (uniqueFiles.isNotEmpty()) {
+                    uploadFilesToSshConcurrently(
+                        workspaceId = workspaceId,
+                        files = uniqueFiles.values.toList(),
+                        processingStatus = processingStatus,
+                    )
+                } else {
+                    emptyMap()
+                }
+            } else {
+                emptyMap()
             }
 
-            if (hasUploadables) {
-                processingStatus.value = "正在上传文件到工作区..."
-            }
-            try {
-                messages.map { message ->
-                    val documents = message.parts.filterIsInstance<UIMessagePart.Document>()
-                    val localImages = if (sshWorkspace) {
-                        message.parts.filterIsInstance<UIMessagePart.Image>()
-                            .filter { it.url.startsWith("file:") }
-                    } else {
-                        emptyList()
-                    }
-                    if (documents.isEmpty() && localImages.isEmpty()) {
-                        return@map message
-                    }
+            messages.map { message ->
+                val documents = message.parts.filterIsInstance<UIMessagePart.Document>()
+                val localImages = if (sshWorkspace) {
+                    message.parts.filterIsInstance<UIMessagePart.Image>()
+                        .filter { it.url.startsWith("file:") }
+                } else {
+                    emptyList()
+                }
+                if (documents.isEmpty() && localImages.isEmpty()) {
+                    return@map message
+                }
 
-                    val updatedParts = message.parts.toMutableList()
+                val updatedParts = message.parts.toMutableList()
 
-                    if (documents.isNotEmpty()) {
-                        documents.forEach { document ->
-                            val localFile = resolveLocalFile(document.url)
-                            // 没挂工作区时 /upload 不可读，不能把它当成能按需读取的原文路径
-                            val path = if (workspaceId == null) {
-                                null
-                            } else {
-                                resolveWorkspacePath(
-                                    workspaceId = workspaceId,
-                                    sshWorkspace = sshWorkspace,
-                                    localFile = localFile,
-                                )
-                            }
-                            val content = readDocumentContent(document, localFile, path)
-                            val boundedContent = boundDocumentExtraction(
-                                content = content,
-                                workspacePath = path,
-                                maxChars = if (path.isNullOrBlank()) {
-                                    MAX_INLINE_DOCUMENT_CHARS_WITHOUT_WORKSPACE
-                                } else {
-                                    MAX_INLINE_DOCUMENT_CHARS
-                                },
+                if (documents.isNotEmpty()) {
+                    documents.forEach { document ->
+                        val localFile = resolveLocalFile(document.url)
+                        // 没挂工作区时 /upload 不可读，不能把它当成能按需读取的原文路径
+                        val path = if (workspaceId == null) {
+                            null
+                        } else {
+                            resolveWorkspacePath(
+                                sshWorkspace = sshWorkspace,
+                                localFile = localFile,
+                                sshRemotePaths = sshRemotePaths,
                             )
-                            val pathAttr = path?.let { " path=\"$it\"" } ?: ""
-                            val prompt = """
-                                <UploadFile name="${document.fileName}"$pathAttr>
-                                ```
-                                $boundedContent
-                                ```
-                                </UploadFile>
-                            """.trimIndent()
-                            updatedParts.add(0, UIMessagePart.Text(prompt))
+                        }
+                        val content = readDocumentContent(document, localFile, path)
+                        val boundedContent = boundDocumentExtraction(
+                            content = content,
+                            workspacePath = path,
+                            maxChars = if (path.isNullOrBlank()) {
+                                MAX_INLINE_DOCUMENT_CHARS_WITHOUT_WORKSPACE
+                            } else {
+                                MAX_INLINE_DOCUMENT_CHARS
+                            },
+                        )
+                        val pathAttr = path?.let { " path=\"$it\"" } ?: ""
+                        val prompt = """
+                            <UploadFile name="${document.fileName}"$pathAttr>
+                            ```
+                            $boundedContent
+                            ```
+                            </UploadFile>
+                        """.trimIndent()
+                        updatedParts.add(0, UIMessagePart.Text(prompt))
+                    }
+                }
+
+                // SSH 工作区：把用户上传的图片也同步到远程 uploads/，附上绝对路径便于 OCR MCP 或脚本读取
+                if (localImages.isNotEmpty() && workspaceId != null) {
+                    val imageHints = buildList {
+                        for (image in localImages) {
+                            val localFile = resolveLocalFile(image.url) ?: continue
+                            val remotePath = sshRemotePaths[localFile.absolutePath] ?: continue
+                            add("<UploadImage path=\"$remotePath\" />")
                         }
                     }
-
-                    // SSH 工作区：把用户上传的图片也同步到远程 uploads/，附上绝对路径便于 OCR MCP 或脚本读取
-                    if (localImages.isNotEmpty() && workspaceId != null) {
-                        val imageHints = buildList {
-                            for (image in localImages) {
-                                val localFile = resolveLocalFile(image.url) ?: continue
-                                val remotePath = runCatching { syncFileToSsh(workspaceId, localFile) }
-                                    .onFailure {
-                                        runCatching {
-                                            Log.w(TAG, "Failed to sync image ${localFile.name} to SSH workspace", it)
-                                        }
-                                    }
-                                    .getOrNull()
-                                    ?: continue
-                                add("<UploadImage path=\"$remotePath\" />")
-                            }
-                        }
-                        if (imageHints.isNotEmpty()) {
-                            updatedParts.add(UIMessagePart.Text(imageHints.joinToString("\n")))
-                        }
+                    if (imageHints.isNotEmpty()) {
+                        updatedParts.add(UIMessagePart.Text(imageHints.joinToString("\n")))
                     }
+                }
 
-                    message.copy(parts = updatedParts)
-                }
-            } finally {
-                if (hasUploadables) {
-                    processingStatus.value = null
-                }
+                message.copy(parts = updatedParts)
             }
         }
     }
 
-    private suspend fun resolveWorkspacePath(
-        workspaceId: String?,
+    private suspend fun uploadFilesToSshConcurrently(
+        workspaceId: String,
+        files: List<File>,
+        processingStatus: MutableStateFlow<String?>,
+    ): Map<String, String> {
+        val total = files.size
+        val completed = AtomicInteger(0)
+        fun updateProgress(done: Int) {
+            processingStatus.value = if (total == 1) {
+                "正在上传文件到工作区..."
+            } else {
+                "正在上传文件到工作区 ($done/$total)..."
+            }
+        }
+        updateProgress(0)
+        return try {
+            val semaphore = Semaphore(MAX_CONCURRENT_SSH_UPLOADS)
+            coroutineScope {
+                files.map { file ->
+                    async {
+                        semaphore.withPermit {
+                            val remotePath = runCatching { syncFileToSsh(workspaceId, file) }
+                                .onFailure {
+                                    runCatching {
+                                        Log.w(TAG, "Failed to sync ${file.name} to SSH workspace", it)
+                                    }
+                                }
+                                .getOrNull()
+                            updateProgress(completed.incrementAndGet())
+                            remotePath?.let { file.absolutePath to it }
+                        }
+                    }
+                }.awaitAll().filterNotNull().toMap()
+            }
+        } finally {
+            processingStatus.value = null
+        }
+    }
+
+    private fun resolveWorkspacePath(
         sshWorkspace: Boolean,
         localFile: File?,
+        sshRemotePaths: Map<String, String>,
     ): String? {
         if (localFile == null || !localFile.isFile) return null
-        if (sshWorkspace && workspaceId != null) {
-            return runCatching { syncFileToSsh(workspaceId, localFile) }
-                .onFailure {
-                    runCatching {
-                        Log.w(TAG, "Failed to sync document ${localFile.name} to SSH workspace", it)
-                    }
-                }
-                .getOrNull()
+        if (sshWorkspace) {
+            return sshRemotePaths[localFile.absolutePath]
         }
         // 本地 PRoot 工作区：上传文件保存在 filesDir/upload 下，挂载到工作区的 /upload
         if (localFile.parentFile?.name != "upload") return null

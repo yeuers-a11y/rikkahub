@@ -42,11 +42,8 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.Avatar
 import me.rerere.rikkahub.data.model.ChatDraft
 import me.rerere.rikkahub.data.model.Conversation
-import me.rerere.rikkahub.data.model.MessageNode
-import me.rerere.rikkahub.data.model.NodeFavoriteTarget
 import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.model.getChatModelOf
-import me.rerere.rikkahub.data.repository.FavoriteRepository
 import me.rerere.rikkahub.service.BackgroundShellManager
 import me.rerere.rikkahub.service.BackgroundShellTask
 import me.rerere.rikkahub.service.ChatError
@@ -56,6 +53,8 @@ import me.rerere.rikkahub.ui.hooks.ChatInputState
 import me.rerere.rikkahub.ui.hooks.readBooleanPreference
 import me.rerere.rikkahub.ui.hooks.readStringPreference
 import me.rerere.rikkahub.ui.hooks.writeStringPreference
+import me.rerere.rikkahub.ui.pages.share.handler.IncomingAttachmentKind
+import me.rerere.rikkahub.ui.pages.share.handler.classifyIncomingAttachment
 import me.rerere.rikkahub.service.ChatOperationException
 import java.util.Locale
 import kotlin.uuid.Uuid
@@ -70,7 +69,6 @@ class ChatVM(
     private val chatService: ChatService,
     private val analytics: FirebaseAnalytics,
     private val filesManager: FilesManager,
-    private val favoriteRepository: FavoriteRepository,
     private val backgroundShellManager: BackgroundShellManager,
     private val draftStore: ChatDraftStore,
     private val appScope: AppScope,
@@ -234,15 +232,21 @@ class ChatVM(
     }
 
     private suspend fun createIncomingParts(files: List<Uri>): List<UIMessagePart> {
-        val localFiles = filesManager.createChatFilesByContents(files)
-        val contentTypes = files.mapNotNull { file -> filesManager.getFileMimeType(file) }
+        val importedFiles = filesManager.importChatFiles(files)
         return buildList {
-            localFiles.forEachIndexed { index, file ->
-                val type = contentTypes.getOrNull(index)
-                when {
-                    type?.startsWith("image/") == true -> add(UIMessagePart.Image(url = file.toString()))
-                    type?.startsWith("video/") == true -> add(UIMessagePart.Video(url = file.toString()))
-                    type?.startsWith("audio/") == true -> add(UIMessagePart.Audio(url = file.toString()))
+            importedFiles.forEach { imported ->
+                when (classifyIncomingAttachment(imported.displayName, imported.mimeType)) {
+                    IncomingAttachmentKind.IMAGE -> add(UIMessagePart.Image(url = imported.uri.toString()))
+                    IncomingAttachmentKind.VIDEO -> add(UIMessagePart.Video(url = imported.uri.toString()))
+                    IncomingAttachmentKind.AUDIO -> add(UIMessagePart.Audio(url = imported.uri.toString()))
+                    IncomingAttachmentKind.DOCUMENT -> add(
+                        UIMessagePart.Document(
+                            url = imported.uri.toString(),
+                            fileName = imported.displayName,
+                            mime = imported.mimeType,
+                        )
+                    )
+                    IncomingAttachmentKind.UNSUPPORTED -> Unit
                 }
             }
         }
@@ -305,6 +309,8 @@ class ChatVM(
         chatService.finishEditQueuedMessage(_conversationId, id, parts)
 
     fun resumeMessageQueue() = chatService.resumeInbox(_conversationId)
+
+    fun steerQueuedMessage(id: Uuid) = chatService.steerQueuedMessage(_conversationId, id)
 
     // 这个会话启动的后台命令，按启动时间排序
     val backgroundTasks: StateFlow<List<BackgroundShellTask>> = backgroundShellManager.tasks
@@ -400,10 +406,6 @@ class ChatVM(
                 )
             }
         }
-    }
-
-    suspend fun forkMessage(message: UIMessage): Conversation {
-        return chatService.forkConversationAtMessage(_conversationId, message.id)
     }
 
     fun deleteMessage(message: UIMessage) {
@@ -515,26 +517,6 @@ class ChatVM(
     fun updateWorkspaceCwd(workspaceCwd: String?) {
         viewModelScope.launch {
             chatService.updateWorkspaceCwd(_conversationId, workspaceCwd)
-        }
-    }
-
-    fun toggleMessageFavorite(node: MessageNode) {
-        viewModelScope.launch {
-            val currentlyFavorited = favoriteRepository.isNodeFavorited(_conversationId, node.id)
-            if (currentlyFavorited) {
-                favoriteRepository.removeNodeFavorite(_conversationId, node.id)
-            } else {
-                favoriteRepository.addNodeFavorite(
-                    NodeFavoriteTarget(
-                        conversationId = _conversationId,
-                        conversationTitle = conversation.value.title,
-                        nodeId = node.id,
-                        node = node
-                    )
-                )
-            }
-
-            chatService.setNodeFavorite(_conversationId, node.id, favorite = !currentlyFavorited)
         }
     }
 

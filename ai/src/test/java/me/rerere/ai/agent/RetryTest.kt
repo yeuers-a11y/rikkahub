@@ -1,5 +1,6 @@
 package me.rerere.ai.agent
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
@@ -397,6 +398,79 @@ class RetryTest {
         assertEquals(750.milliseconds, retryBackoff(policy, retry = 1, random = FixedRandom(1.0)))
         assertEquals(2.seconds, retryBackoff(policy, retry = 2, random = FixedRandom(0.0)))
         assertEquals(7.seconds, retryBackoff(policy, retry = 5, random = FixedRandom(0.5)))
+    }
+
+    @Test
+    fun `detects context length overflow across major providers without false positives`() {
+        assertTrue(
+            isContextLengthExceededError(
+                HttpException(
+                    "This model's maximum context length is 128000 tokens.",
+                    statusCode = 400,
+                    errorCode = "context_length_exceeded",
+                )
+            )
+        )
+        assertTrue(
+            isContextLengthExceededError(
+                HttpException("prompt is too long: 210000 tokens > 200000 maximum", statusCode = 400)
+            )
+        )
+        assertTrue(
+            isContextLengthExceededError(
+                HttpException(
+                    "The input token count (1050000) exceeds the maximum number of tokens allowed",
+                    statusCode = 400
+                )
+            )
+        )
+        assertTrue(
+            isContextLengthExceededError(
+                HttpException("Request payload too large", statusCode = 413)
+            )
+        )
+        // 输出参数 max_tokens 校验错误、限流、鉴权失败不能误判为上下文超限
+        assertEquals(
+            false,
+            isContextLengthExceededError(
+                HttpException("max_tokens: 16384 > 8192 is invalid", statusCode = 400)
+            )
+        )
+        assertEquals(
+            false,
+            isContextLengthExceededError(
+                HttpException("rate limit exceeded", statusCode = 429)
+            )
+        )
+        assertEquals(
+            false,
+            isContextLengthExceededError(
+                HttpException("invalid api key", statusCode = 401)
+            )
+        )
+    }
+
+    @Test
+    fun `identifies fallback eligible provider failures and excludes cancel or context overflow`() {
+        assertTrue(isFallbackEligibleError(HttpException("overloaded", statusCode = 529)))
+        assertTrue(isFallbackEligibleError(HttpException("service unavailable", statusCode = 503)))
+        assertTrue(isFallbackEligibleError(HttpException("rate limited", statusCode = 429)))
+        assertTrue(isFallbackEligibleError(HttpException("quota", statusCode = 429, errorCode = "insufficient_quota")))
+        assertTrue(isFallbackEligibleError(HttpException("bad key", statusCode = 401)))
+        assertTrue(isFallbackEligibleError(StreamTimeoutException(StreamTimeoutPhase.FIRST_CHUNK, 90.seconds)))
+        assertTrue(isFallbackEligibleError(UnknownHostException("api.example.com")))
+
+        assertEquals(false, isFallbackEligibleError(CancellationException("user cancelled")))
+        assertEquals(
+            false,
+            isFallbackEligibleError(
+                HttpException("prompt is too long: 210000 tokens > 200000 maximum", statusCode = 400)
+            )
+        )
+        assertEquals(
+            false,
+            isFallbackEligibleError(HttpException("invalid image format", statusCode = 400))
+        )
     }
 
     private class FakeNetwork(online: Boolean = true) : DeviceNetwork {

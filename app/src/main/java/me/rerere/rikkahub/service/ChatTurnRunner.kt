@@ -14,6 +14,8 @@ import kotlinx.coroutines.withContext
 import me.rerere.ai.agent.AgentEvent
 import me.rerere.ai.agent.AgentFinishReason
 import me.rerere.ai.agent.RetryAttempt
+import me.rerere.ai.agent.isContextLengthExceededError
+import me.rerere.ai.agent.isFallbackEligibleError
 import me.rerere.ai.agent.runAgent
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
@@ -32,6 +34,9 @@ import me.rerere.rikkahub.data.event.AppEvent
 import me.rerere.rikkahub.data.event.AppEventBus
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.appendAssistantErrorFeedback
+import me.rerere.rikkahub.data.model.deleteMessage
+import me.rerere.rikkahub.data.model.replaceUserRegexes
+import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.data.model.withoutUnresumableToolCalls
 import kotlin.uuid.Uuid
 
@@ -122,11 +127,12 @@ internal class ChatTurnRunner(
             // 接着上一条助手消息写时就是它，否则等第一次输出。要在 createContext 之前换掉，
             // 它会挂起也可能失败，期间或失败后不能还指着上一轮的回复
             session.replyMessageId.value = target.continuedMessageId
-            // 中途压缩把检查点插在回复之后；重新生成较早的消息时后面还有别的节点，不压缩
+            // 中途压缩与中途插话都会在当前末尾追加节点；重新生成较早的消息时后面还有别的节点，不中途插队或压缩
             val canCompress = regenerateNodeId == null || conversation.messageNodes.lastOrNull()?.id == regenerateNodeId
+            val canSteer = canCompress
 
             // activeTurns 落盘包含 fsync，与工具/上下文构建并行执行，避免串行拉长首包等待
-            val turn = coroutineScope {
+            var turn = coroutineScope {
                 val recordActiveTurn = launch {
                     activeTurns.begin(conversation, target.nodeId, target.continuedMessageId)
                 }
@@ -134,12 +140,17 @@ internal class ChatTurnRunner(
                 recordActiveTurn.join()
                 created
             }
-            currentModelId = turn.model.id
-            senderName = if (turn.assistant.useAssistantAvatar) {
-                turn.assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
+            val fallbackCandidates = requestFactory.resolveFallbackChatModels(settings, turn.model)
+            var fallbackIndex = 0
+            var overflowRecoveryAttempted = false
+
+            fun resolveSenderName(ctx: ChatTurnContext): String = if (ctx.assistant.useAssistantAvatar) {
+                ctx.assistant.name.ifEmpty { context.getString(R.string.assistant_page_default_assistant) }
             } else {
-                turn.model.displayName
+                ctx.model.displayName
             }
+            currentModelId = turn.model.id
+            senderName = resolveSenderName(turn)
             warnIfToolsUnavailable(turn, conversationId)
 
             var finishReason: AgentFinishReason? = null
@@ -151,12 +162,20 @@ internal class ChatTurnRunner(
                 val replyNodeId = target.nodeId
                 currentReplyNodeId = replyNodeId
                 val freshReply = afterCompression
+                // 记录本轮最近一次干净的工具完成边界：若下一步模型请求因超限或上游宕机失败，
+                // 恢复前可抹掉半截残余文本，但完整保留前面已经执行好的工具结果。
+                var lastStableAssistantMessage: UIMessage? =
+                    target.history.lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT }
+                var streamingMessageId: Uuid? = target.continuedMessageId
+
                 val (request, hooks) = requestFactory.createAgent(
                     turn = turn,
                     messages = target.history,
                     processingStatus = session.processingStatus,
                     takePendingParts = session.inbox::takeNotices,
                     pauseAfterTools = pause@{ message ->
+                        // 用户主动点击了「立即插话」：本批工具跑完立刻暂停，把插话消息写进对话后继续
+                        if (canSteer && session.inbox.hasPendingSteer()) return@pause true
                         if (!canCompress || compressionUseless) return@pause false
                         // 同一条回复只试一次，压缩失败后接着它写时不再重试
                         if (message.id == session.autoCompressedReplyId) return@pause false
@@ -169,36 +188,112 @@ internal class ChatTurnRunner(
                     },
                 )
                 finishReason = null
-                val events = runAgent(request, hooks).flowOn(Dispatchers.IO)
-                events.withCheckpoints { saveTurnCheckpoint(session) }.collect { event ->
-                    when (event) {
-                        is AgentEvent.MessageUpdated -> {
-                            // 生成过程中只有网络重试的提示会留着，收到新内容说明重试已经成功
-                            session.processingStatus.value = null
-                            session.update { it.upsertMessage(replyNodeId, event.message) }
-                            session.replyMessageId.value = event.message.id
-                            // 通知等边缘副作用由 ChatNotificationManager 消费；
-                            // tryEmit 不挂起，事件丢失只影响单次通知更新，不能反压生成链
-                            appEventBus.tryEmit(
-                                AppEvent.ChatGenerationUpdate(conversationId, event.message, senderName)
-                            )
-                            if (event.message.endsWithExecutedTool()) stepRetries = 0
-                        }
+                val stepError = try {
+                    val events = runAgent(request, hooks).flowOn(Dispatchers.IO)
+                    events.withCheckpoints { saveTurnCheckpoint(session) }.collect { event ->
+                        when (event) {
+                            is AgentEvent.MessageUpdated -> {
+                                // 生成过程中只有网络重试/降级的提示会留着，收到新内容说明恢复成功
+                                session.processingStatus.value = null
+                                session.update { it.upsertMessage(replyNodeId, event.message) }
+                                session.replyMessageId.value = event.message.id
+                                streamingMessageId = event.message.id
+                                // 通知等边缘副作用由 ChatNotificationManager 消费；
+                                // tryEmit 不挂起，事件丢失只影响单次通知更新，不能反压生成链
+                                appEventBus.tryEmit(
+                                    AppEvent.ChatGenerationUpdate(conversationId, event.message, senderName)
+                                )
+                                if (event.message.endsWithExecutedTool()) {
+                                    stepRetries = 0
+                                    lastStableAssistantMessage = event.message
+                                }
+                            }
 
-                        is AgentEvent.Retrying -> {
-                            stepRetries = event.attempt.retry
-                            logRetry(event.attempt)
-                            session.processingStatus.value = chatRetryStatus(context, event.attempt)
-                        }
+                            is AgentEvent.Retrying -> {
+                                stepRetries = event.attempt.retry
+                                logRetry(event.attempt)
+                                session.processingStatus.value = chatRetryStatus(context, event.attempt)
+                            }
 
-                        is AgentEvent.Finished -> {
-                            stepRetries = 0
-                            Log.i(TAG, "runTurn: finished (${event.reason})")
-                            finishReason = event.reason
+                            is AgentEvent.Finished -> {
+                                stepRetries = 0
+                                Log.i(TAG, "runTurn: finished (${event.reason})")
+                                finishReason = event.reason
+                            }
                         }
                     }
+                    null
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    e
                 }
+
+                if (stepError != null) {
+                    // 自愈路径 1：上下文超限 → 自动压缩旧历史后无感重发本步
+                    if (isContextLengthExceededError(stepError) && canCompress && !overflowRecoveryAttempted) {
+                        overflowRecoveryAttempted = true
+                        restoreBeforeRecovery(session, replyNodeId, lastStableAssistantMessage, streamingMessageId)
+                        val isMidTurn = lastStableAssistantMessage != null
+                        val recovered = recoverFromContextOverflow(
+                            session = session,
+                            turn = turn,
+                            keepRecentMessages = if (isMidTurn) 0 else 1,
+                            midTurn = isMidTurn,
+                        )
+                        if (recovered) {
+                            afterCompression = true
+                            target = replyTargetOf(session.state.value, regenerateNodeId = null)
+                            currentReplyNodeId = target.nodeId
+                            session.replyMessageId.value = target.continuedMessageId
+                            activeTurns.begin(session.state.value, target.nodeId, target.continuedMessageId)
+                            continue
+                        }
+                    }
+
+                    // 自愈路径 2：主模型在重试耗尽后仍不可用 → 静默切到后台下发的下一个备用模型
+                    if (isFallbackEligibleError(stepError) && fallbackIndex < fallbackCandidates.size) {
+                        val nextModel = fallbackCandidates[fallbackIndex++]
+                        Log.w(
+                            TAG,
+                            "Model ${turn.model.displayName} failed (${stepError.message}), falling back to ${nextModel.displayName}",
+                        )
+                        restoreBeforeRecovery(session, replyNodeId, lastStableAssistantMessage, streamingMessageId)
+                        turn = requestFactory.createContext(
+                            settings = settings,
+                            conversation = session.state.value,
+                            modelOverride = nextModel,
+                        )
+                        currentModelId = turn.model.id
+                        senderName = resolveSenderName(turn)
+                        stepRetries = 0
+                        session.processingStatus.value = "当前模型暂不可用，已切换备用模型（${nextModel.displayName}）重试…"
+                        target = replyTargetOf(
+                            session.state.value,
+                            regenerateNodeId = regenerateNodeId.takeIf { lastStableAssistantMessage == null },
+                        )
+                        currentReplyNodeId = target.nodeId
+                        session.replyMessageId.value = target.continuedMessageId
+                        activeTurns.begin(session.state.value, target.nodeId, target.continuedMessageId)
+                        continue
+                    }
+
+                    throw stepError
+                }
+
                 if (finishReason != AgentFinishReason.Paused) break
+
+                // 优先消费「中途插话」：把用户补充指令作为真实用户消息追加到末尾，保留已跑出的工具结果与 REPL 状态
+                val steeredMessages = if (canSteer) session.inbox.takeSteerMessages() else emptyList()
+                if (steeredMessages.isNotEmpty()) {
+                    applySteeredMessages(session, turn, steeredMessages)
+                    afterCompression = false
+                    target = replyTargetOf(session.state.value, regenerateNodeId = null)
+                    currentReplyNodeId = target.nodeId
+                    session.replyMessageId.value = target.continuedMessageId
+                    activeTurns.begin(session.state.value, target.nodeId, target.continuedMessageId)
+                    continue
+                }
 
                 afterCompression = compressMidTurn(session)
                 // 压缩成功：检查点在末尾，新开一条回复；失败：接着刚才那条回复写
@@ -404,6 +499,82 @@ internal class ChatTurnRunner(
      *
      * @return 是否压缩成功；失败时报告错误，这一轮照常继续
      */
+    /**
+     * 恢复或降级重试前，回滚失败那一步产生的半截流式内容：
+     * - 若之前步骤已经完成过工具调用，保留到最后一个已执行工具的干净快照；
+     * - 否则移除本次失败才新建的残缺助手消息，让重试/备用模型干净重写。
+     */
+    private fun restoreBeforeRecovery(
+        session: ConversationSession,
+        replyNodeId: Uuid,
+        lastStableAssistantMessage: UIMessage?,
+        streamingMessageId: Uuid?,
+    ) {
+        if (lastStableAssistantMessage != null) {
+            session.update { it.upsertMessage(replyNodeId, lastStableAssistantMessage) }
+            session.replyMessageId.value = lastStableAssistantMessage.id
+        } else if (streamingMessageId != null) {
+            session.update { it.deleteMessage(streamingMessageId) ?: it }
+            session.replyMessageId.value = null
+        }
+    }
+
+    /**
+     * 把用户中途点击「插话」的消息落成真实 USER 节点：
+     * 先收尾前一段已完成工具的助手消息，再追加待发通知和插话消息并落库，下一轮直接接着对话上下文继续。
+     */
+    private suspend fun applySteeredMessages(
+        session: ConversationSession,
+        turn: ChatTurnContext,
+        steeredMessages: List<QueuedMessage>,
+    ) {
+        session.finishGeneration()
+        val notices = session.inbox.takeNotices()
+        val noticeNodes = listOfNotNull(
+            notices.takeIf { it.isNotEmpty() }?.let {
+                UIMessage(role = MessageRole.USER, parts = it).toMessageNode()
+            }
+        )
+        val userNodes = steeredMessages.map { queued ->
+            val processed = queued.parts.replaceUserRegexes(turn.assistant)
+            UIMessage(role = MessageRole.USER, parts = processed).toMessageNode()
+        }
+        session.update { latest ->
+            latest.copy(messageNodes = latest.messageNodes + noticeNodes + userNodes)
+        }
+        session.flush()
+    }
+
+    /**
+     * 上下文超限报错后的自动压缩自愈：把旧历史压缩为检查点后继续本轮。
+     */
+    private suspend fun recoverFromContextOverflow(
+        session: ConversationSession,
+        turn: ChatTurnContext,
+        keepRecentMessages: Int,
+        midTurn: Boolean,
+    ): Boolean {
+        session.finishGeneration()
+        session.setActivity(SessionActivity.Compressing)
+        session.processingStatus.value = "上下文超出上限，正在自动压缩历史…"
+        return try {
+            compressor.compressForContextOverflow(
+                session = session,
+                turn = turn,
+                keepRecentMessages = keepRecentMessages,
+                midTurn = midTurn,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Context overflow auto-compression failed", e)
+            false
+        } finally {
+            session.processingStatus.value = null
+            if (currentCoroutineContext().isActive) session.setActivity(SessionActivity.Generating)
+        }
+    }
+
     private suspend fun compressMidTurn(session: ConversationSession): Boolean {
         val reply = session.state.value.currentMessages.lastOrNull { it.role == MessageRole.ASSISTANT }
         session.autoCompressedReplyId = reply?.id

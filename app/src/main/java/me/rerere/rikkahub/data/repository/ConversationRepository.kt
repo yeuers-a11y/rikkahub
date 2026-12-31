@@ -18,7 +18,6 @@ import me.rerere.rikkahub.data.ai.tools.ToolOutputStore
 import me.rerere.rikkahub.data.datastore.ConversationSortOrder
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.dao.ConversationDAO
-import me.rerere.rikkahub.data.db.dao.FavoriteDAO
 import me.rerere.rikkahub.data.db.dao.MessageNodeDAO
 import me.rerere.rikkahub.data.db.entity.ConversationEntity
 import me.rerere.rikkahub.data.db.entity.MessageNodeEntity
@@ -39,7 +38,6 @@ private const val TAG = "ConversationRepository"
 class ConversationRepository(
     private val conversationDAO: ConversationDAO,
     private val messageNodeDAO: MessageNodeDAO,
-    private val favoriteDAO: FavoriteDAO,
     private val database: AppDatabase,
     private val filesManager: FilesManager,
     private val messageFtsManager: MessageFtsManager,
@@ -384,8 +382,6 @@ class ConversationRepository(
         ignoreFailure("delete message index of $id") { messageFtsManager.deleteConversation(id) }
         ignoreFailure("delete tool output index of $id") { toolOutputStore.deleteConversation(id) }
         database.withTransaction {
-            // 收藏表和会话没有外键，要单独删
-            favoriteDAO.deleteNodeFavoritesOfConversation(id)
             // message_node 会通过 CASCADE 自动删除
             conversationDAO.deleteById(id)
         }
@@ -405,14 +401,6 @@ class ConversationRepository(
     } catch (e: Exception) {
         Log.w(TAG, "$action failed", e)
         null
-    }
-
-    /** 删除这些节点的收藏，节点从会话里移除后调用 */
-    suspend fun deleteNodeFavorites(conversationId: Uuid, nodeIds: Collection<Uuid>) {
-        nodeIds
-            .map { NodeFavoriteAdapter.buildRefKey(conversationId.toString(), it.toString()) }
-            .chunked(500)
-            .forEach { favoriteDAO.deleteByRefKeys(it) }
     }
 
     suspend fun searchMessages(
@@ -561,11 +549,6 @@ class ConversationRepository(
     }
 
     private suspend fun loadMessageNodes(conversationId: String): List<MessageNode> {
-        val favoriteNodeIds = favoriteDAO
-            .getFavoriteNodeIdsOfConversation(conversationId)
-            .mapNotNull { runCatching { Uuid.parse(it) }.getOrNull() }
-            .toSet()
-
         return database.withTransaction {
             val ids = messageNodeDAO.getNodePositions(conversationId).map { it.id }
             val nodes = ids.indices.step(NODE_PAGE_SIZE)
@@ -577,7 +560,6 @@ class ConversationRepository(
                         id = nodeId,
                         messages = messages,
                         selectIndex = entity.selectIndex.coerceIn(0, messages.lastIndex.coerceAtLeast(0)),
-                        isFavorite = favoriteNodeIds.contains(nodeId)
                     )
                 }
             rememberUnreadableNodes(conversationId, ids - nodes.mapTo(HashSet()) { it.id.toString() })

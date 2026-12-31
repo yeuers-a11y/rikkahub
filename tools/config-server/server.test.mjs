@@ -111,6 +111,24 @@ test("引用断裂的助手会被拒绝", () => {
   assert.ok(validate(config).some((error) => error.includes("模型")));
 });
 
+test("defaults.fallbackChatModels 支持有序去重、过滤主模型并校验引用存在", () => {
+  const config = baseConfig();
+  config.providers[0].models.push({ key: "m2", modelId: "gpt-backup", displayName: "Backup" });
+  config.defaults.fallbackChatModels = [
+    { providerKey: "gateway", modelKey: "m1" }, // 与主模型重复，应被清掉
+    { providerKey: "gateway", modelKey: "m2" },
+    { providerKey: "gateway", modelKey: "m2" }, // 重复备用去重
+    { providerKey: "", modelKey: "" }, // 空项忽略
+  ];
+  const cleaned = sanitize(config);
+  assert.deepEqual(cleaned.defaults.fallbackChatModels, [{ providerKey: "gateway", modelKey: "m2" }]);
+  assert.deepEqual(validate(cleaned), []);
+
+  const broken = baseConfig();
+  broken.defaults.fallbackChatModels = [{ providerKey: "gateway", modelKey: "missing" }];
+  assert.ok(validate(broken).some((error) => error.includes("fallbackChatModels[0]")));
+});
+
 test("sanitize 遇到非数组字段退化成空数组，而不是抛异常", () => {
   const cleaned = sanitize({ schemaVersion: 1, version: 1, providers: null, mcpServers: "x", assistants: 5 });
   assert.deepEqual(cleaned.providers, []);

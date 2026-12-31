@@ -1,15 +1,20 @@
 package me.rerere.rikkahub.data.ai.transformers
 
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
 
 class DocumentAsPromptTransformerTest {
 
@@ -26,7 +31,7 @@ class DocumentAsPromptTransformerTest {
             writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte()))
         }
 
-        val synced = mutableListOf<String>()
+        val synced = Collections.synchronizedList(mutableListOf<String>())
         val transformer = DocumentAsPromptTransformer(
             isSshWorkspace = { true },
             syncFileToSsh = { _, file ->
@@ -49,7 +54,7 @@ class DocumentAsPromptTransformerTest {
         )
 
         val result = transformer.transformMessages("ws-ssh", listOf(message)).single()
-        assertEquals(listOf("abc123.xlsx", "def456.jpg"), synced)
+        assertEquals(setOf("abc123.xlsx", "def456.jpg"), synced.toSet())
 
         val texts = result.parts.filterIsInstance<UIMessagePart.Text>().map { it.text }
         val docPrompt = texts.first { it.contains("<UploadFile") }
@@ -180,5 +185,51 @@ class DocumentAsPromptTransformerTest {
         )
         assertTrue(bounded.contains("Full original is not available"))
         assertTrue(bounded.length < MAX_INLINE_DOCUMENT_CHARS_WITHOUT_WORKSPACE + 1_000)
+    }
+
+    @Test
+    fun `ssh workspace uploads multiple attachments concurrently with bounded concurrency and deduplication`() = runTest {
+        val uploadDir = tempFolder.newFolder("upload-concurrent")
+        val files = (1..5).map { idx ->
+            uploadDir.resolve("img_$idx.jpg").apply {
+                writeBytes(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), idx.toByte()))
+            }
+        }
+        val active = AtomicInteger(0)
+        val peakActive = AtomicInteger(0)
+        val calls = AtomicInteger(0)
+        val statusFlow = MutableStateFlow<String?>(null)
+
+        val transformer = DocumentAsPromptTransformer(
+            isSshWorkspace = { true },
+            syncFileToSsh = { _, file ->
+                val cur = active.incrementAndGet()
+                peakActive.accumulateAndGet(cur, ::maxOf)
+                calls.incrementAndGet()
+                delay(40)
+                active.decrementAndGet()
+                "/srv/rikkahub/892355/uploads/${file.name}"
+            },
+        )
+
+        // 故意包含重复图片，验证会去重只上传 5 次且保留原始顺序
+        val message = UIMessage(
+            role = MessageRole.USER,
+            parts = files.map { UIMessagePart.Image(url = it.toURI().toString()) } +
+                UIMessagePart.Image(url = files.first().toURI().toString()),
+        )
+
+        val result = transformer.transformMessages("ws-ssh", listOf(message), statusFlow).single()
+        assertEquals(5, calls.get())
+        assertTrue("Expected concurrent uploads > 1, got ${peakActive.get()}", peakActive.get() > 1)
+        assertTrue("Expected bounded concurrency <= 4, got ${peakActive.get()}", peakActive.get() <= 4)
+        assertNull(statusFlow.value)
+
+        val hintsText = result.parts.filterIsInstance<UIMessagePart.Text>().single().text
+        val lines = hintsText.lines()
+        assertEquals(6, lines.size)
+        assertEquals("""<UploadImage path="/srv/rikkahub/892355/uploads/img_1.jpg" />""", lines[0])
+        assertEquals("""<UploadImage path="/srv/rikkahub/892355/uploads/img_5.jpg" />""", lines[4])
+        assertEquals("""<UploadImage path="/srv/rikkahub/892355/uploads/img_1.jpg" />""", lines[5])
     }
 }

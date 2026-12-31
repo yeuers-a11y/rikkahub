@@ -43,13 +43,16 @@ import me.rerere.rikkahub.ui.hooks.ChatInputState
 @Composable
 internal fun MessageQueuePanel(
     state: InboxState,
+    generating: Boolean = false,
     onRemove: (Uuid) -> Unit,
     onBeginEdit: (Uuid) -> QueuedMessage?,
     onFinishEdit: (Uuid, List<UIMessagePart>?) -> Unit,
     onResume: () -> Unit,
+    onSteer: (Uuid) -> Unit = {},
 ) {
     var editing by remember { mutableStateOf<QueuedMessage?>(null) }
     if (state.items.isNotEmpty()) {
+        val hasSteer = state.messages.any { it.steer }
         Surface(
             shape = MaterialTheme.shapes.large,
             color = MaterialTheme.colorScheme.surfaceContainer,
@@ -59,12 +62,13 @@ internal fun MessageQueuePanel(
         ) {
             Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    val headerText = stringResource(
+                        if (state.paused) R.string.chat_page_queue_paused_count
+                        else R.string.chat_page_queue_pending_count,
+                        state.items.size,
+                    )
                     Text(
-                        text = stringResource(
-                            if (state.paused) R.string.chat_page_queue_paused_count
-                            else R.string.chat_page_queue_pending_count,
-                            state.items.size,
-                        ),
+                        text = if (hasSteer && !state.paused) "$headerText · 当前步骤后立即插话" else headerText,
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier
@@ -131,6 +135,21 @@ internal fun MessageQueuePanel(
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            if (generating && message.answer) {
+                                if (message.steer) {
+                                    Text(
+                                        text = "下一步插入",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(horizontal = 6.dp),
+                                    )
+                                } else {
+                                    TextButton(
+                                        enabled = !message.isEditing,
+                                        onClick = { onSteer(message.id) },
+                                    ) { Text("插话") }
+                                }
+                            }
                             TextButton(
                                 enabled = !message.isEditing,
                                 onClick = { editing = onBeginEdit(message.id) },

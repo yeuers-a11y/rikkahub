@@ -59,6 +59,132 @@ private fun StringBuilder.appendInlines(nodes: List<MarkdownInline>) {
     }
 }
 
+/**
+ * 将 Markdown 回复整理为适合直接粘贴到微信、钉钉等聊天窗口的清爽纯文本：
+ * - 去掉 `**`、`###`、`> `、`|---|`、` ``` ` 等排版符号；
+ * - 保留行内代码、代码块正文、公式文本、网址链接、列表层级和表格行列结构（与朗读用的 [stripMarkdown] 区分）。
+ */
+fun String.toPlainTextForClipboard(): String {
+    val blocks = parseMarkdown(this.preprocessMarkdown()).blocks
+    if (blocks.isEmpty()) return this.trim()
+    val raw = buildString { appendClipboardBlocks(blocks, listIndent = 0) }
+    return raw
+        .lines()
+        .joinToString("\n") { it.trimEnd() }
+        .replace(Regex("\n{3,}"), "\n\n")
+        .trim()
+}
+
+private fun StringBuilder.appendClipboardBlocks(
+    blocks: List<MarkdownBlock>,
+    listIndent: Int,
+) {
+    blocks.forEachIndexed { index, block ->
+        when (block) {
+            is MarkdownBlock.Paragraph -> {
+                appendClipboardInlines(block.content)
+                append('\n')
+            }
+
+            is MarkdownBlock.Heading -> {
+                appendClipboardInlines(block.content)
+                append('\n')
+            }
+
+            is MarkdownBlock.Quote -> {
+                appendClipboardBlocks(block.children, listIndent)
+            }
+
+            is MarkdownBlock.ListBlock -> {
+                val prefixIndent = "  ".repeat(listIndent)
+                block.items.forEachIndexed { itemIdx, item ->
+                    val bullet = if (block.ordered) "${block.start + itemIdx}. " else "• "
+                    val itemText = buildString {
+                        appendClipboardBlocks(item.children, listIndent + 1)
+                    }.trim()
+                    if (itemText.isNotEmpty()) {
+                        val lines = itemText.lines()
+                        append(prefixIndent).append(bullet).append(lines.first()).append('\n')
+                        for (lineIndex in 1 until lines.size) {
+                            append(prefixIndent).append("  ").append(lines[lineIndex]).append('\n')
+                        }
+                    }
+                }
+            }
+
+            is MarkdownBlock.Table -> {
+                val allRows = listOf(block.header) + block.rows
+                allRows.forEach { row ->
+                    val cells = row.map { cell ->
+                        buildString { appendClipboardInlines(cell.content) }
+                            .replace(Regex("\\s+"), " ")
+                            .trim()
+                    }
+                    if (cells.any { it.isNotEmpty() }) {
+                        append(cells.joinToString(" | "))
+                        append('\n')
+                    }
+                }
+            }
+
+            is MarkdownBlock.CodeBlock -> {
+                val code = block.code.trimEnd()
+                if (code.isNotEmpty()) {
+                    append(code)
+                    append('\n')
+                }
+            }
+
+            is MarkdownBlock.Details -> {
+                appendClipboardInlines(block.summary)
+                append('\n')
+                appendClipboardBlocks(block.children, listIndent)
+            }
+
+            is MarkdownBlock.Container -> {
+                appendClipboardBlocks(block.children, listIndent)
+            }
+
+            MarkdownBlock.Divider -> {
+                append('\n')
+            }
+        }
+        if (index < blocks.lastIndex && listIndent == 0) {
+            append('\n')
+        }
+    }
+}
+
+private fun StringBuilder.appendClipboardInlines(nodes: List<MarkdownInline>) {
+    for (node in nodes) {
+        when (node) {
+            is MarkdownInline.Text -> append(node.text)
+            is MarkdownInline.Styled -> appendClipboardInlines(node.children)
+            is MarkdownInline.Code -> append(node.code)
+            is MarkdownInline.Math -> append(node.formula)
+            is MarkdownInline.Image -> {
+                node.alt?.takeIf { it.isNotBlank() }?.let(::append)
+            }
+
+            is MarkdownInline.Link -> {
+                val label = buildString { appendClipboardInlines(node.children) }.trim()
+                // 跳过内部搜索引用角标 `[citation,域名](id)`，避免把内部占位串粘进剪贴板
+                if (label.startsWith("citation,")) continue
+                val dest = node.destination.trim()
+                val isHttpUrl = dest.startsWith("http://") || dest.startsWith("https://")
+                when {
+                    label.isNotEmpty() && isHttpUrl && dest !in label -> {
+                        append(label).append(" (").append(dest).append(')')
+                    }
+
+                    label.isNotEmpty() -> append(label)
+                    dest.isNotEmpty() -> append(dest)
+                }
+            }
+        }
+    }
+}
+
 fun String.extractThinkingTitle(): String? {
     // 按行分割文本
     val lines = this.lines()

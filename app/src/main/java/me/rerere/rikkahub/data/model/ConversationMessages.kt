@@ -66,12 +66,6 @@ internal fun Conversation.selectBranch(nodeId: Uuid, selectIndex: Int): Conversa
     }
 )
 
-internal fun Conversation.withNodeFavorite(nodeId: Uuid, favorite: Boolean): Conversation = copy(
-    messageNodes = messageNodes.map { node ->
-        if (node.id == nodeId) node.copy(isFavorite = favorite) else node
-    }
-)
-
 /**
  * 记录用户对工具调用的审批结果。
  * 当前分支里没有这个还在等待审批的工具调用时返回 null，用来忽略重复点击和对已完成或非当前分支工具的过期审批。

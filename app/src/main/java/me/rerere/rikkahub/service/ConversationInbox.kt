@@ -13,12 +13,13 @@ sealed interface InboxItem {
     val id: Uuid
 }
 
-/** 用户输入：等当前这一轮结束后各自开一轮 */
+/** 用户输入：默认等当前这一轮结束后各自开一轮；标记 [steer] 后在当前工具步骤结束时立即插入对话 */
 data class QueuedMessage(
     override val id: Uuid = Uuid.random(),
     val parts: List<UIMessagePart>,
     val answer: Boolean = true,
     val isEditing: Boolean = false,
+    val steer: Boolean = false,
 ) : InboxItem
 
 /**
@@ -69,14 +70,50 @@ class ConversationInbox {
     val state = mutableState.asStateFlow()
 
     @Synchronized
-    fun enqueue(parts: List<UIMessagePart>, answer: Boolean = true) {
+    fun enqueue(parts: List<UIMessagePart>, answer: Boolean = true, steer: Boolean = false) {
         if (parts.isEmptyInputMessage()) return
-        mutableState.value = state.value.copy(
-            items = state.value.items + QueuedMessage(
-                parts = parts.toList(),
-                answer = answer,
-            ),
+        val queued = QueuedMessage(
+            parts = parts.toList(),
+            answer = answer,
+            steer = steer && answer,
         )
+        mutableState.value = state.value.copy(
+            items = state.value.items + queued,
+        )
+    }
+
+    /**
+     * 将排队中的某条用户消息标记为「立即插话」：
+     * - 若当前正在跑多步工具链，会在本批工具执行完后立刻把该消息插入对话并继续；
+     * - 若模型已进入最终回复阶段，本轮结束后也会优先作为下一条发出。
+     */
+    @Synchronized
+    fun markSteer(id: Uuid): Boolean {
+        val current = state.value
+        val target = current.messages.find { it.id == id && !it.isEditing } ?: return false
+        val updatedTarget = target.copy(answer = true, steer = true)
+        val remaining = current.items.filterNot { it.id == id }
+        val insertIndex = remaining.indexOfFirst { it is QueuedMessage && !it.steer }
+            .let { if (it == -1) remaining.size else it }
+        val reordered = remaining.toMutableList().apply { add(insertIndex, updatedTarget) }
+        mutableState.value = current.copy(items = reordered, paused = false)
+        return true
+    }
+
+    /** 是否存在等待在下一步插入对话的插话消息 */
+    @Synchronized
+    fun hasPendingSteer(): Boolean =
+        state.value.messages.any { it.steer && !it.isEditing }
+
+    /** 取出全部已标记插话且未在编辑中的用户消息（按队列顺序） */
+    @Synchronized
+    fun takeSteerMessages(): List<QueuedMessage> {
+        val current = state.value
+        val steered = current.messages.filter { it.steer && !it.isEditing }
+        if (steered.isEmpty()) return emptyList()
+        val steeredIds = steered.mapTo(HashSet()) { it.id }
+        mutableState.value = current.copy(items = current.items.filterNot { it.id in steeredIds })
+        return steered
     }
 
     /** 放入一条通知；同一来源已有没发出的通知时原地替换 */

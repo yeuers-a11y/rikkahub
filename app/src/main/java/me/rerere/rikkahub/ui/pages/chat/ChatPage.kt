@@ -315,11 +315,16 @@ private fun ChatPageContent(
     val toaster = LocalToaster.current
     val workspaceRepository: WorkspaceRepository = koinInject()
     val sessionActivity by vm.sessionActivity.collectAsStateWithLifecycle()
-    // 处理过一次审批或提问，说明之后还会碰到：有通知权限的话，不在应用里时也能提醒到
+    // 有耗时较长的生成任务时温和引导一次通知权限（未授权且未拒绝过时才弹系统框），方便切后台后收到完成提醒
     val askNotificationPermission = rememberNotificationPermissionPrompt()
+    val isGenerating = loadingJob != null
+    LaunchedEffect(isGenerating, setting.displaySetting.enableNotificationOnMessageGeneration) {
+        if (!isGenerating || !setting.displaySetting.enableNotificationOnMessageGeneration) return@LaunchedEffect
+        delay(3_000)
+        askNotificationPermission()
+    }
 
     var previewMode by rememberSaveable { mutableStateOf(false) }
-    val selectionState = rememberChatSelectionState()
     var showDeleteConfirm by remember { mutableStateOf(false) }
     val hazeState = rememberHazeState()
     var showFilesSheet by remember { mutableStateOf(false) }
@@ -377,7 +382,6 @@ private fun ChatPageContent(
                         navigateToChatPage(navController)
                     },
                     onShowOverview = {
-                        selectionState.selecting = false
                         previewMode = true
                     },
                     onDelete = {
@@ -406,6 +410,7 @@ private fun ChatPageContent(
                     onBeginEditQueuedMessage = vm::beginEditQueuedMessage,
                     onFinishEditQueuedMessage = vm::finishEditQueuedMessage,
                     onResumeMessageQueue = vm::resumeMessageQueue,
+                    onSteerQueuedMessage = vm::steerQueuedMessage,
                     runningBackgroundTasks = backgroundTasks.count { it.status == BackgroundShellStatus.RUNNING },
                     onShowBackgroundTasks = { showBackgroundTasks = true },
                     loading = loadingJob != null,
@@ -456,7 +461,6 @@ private fun ChatPageContent(
                 conversation = conversation,
                 state = chatListState,
                 previewListState = previewListState,
-                selectionState = selectionState,
                 scrollAnchor = chatScrollAnchor,
                 loading = loadingJob != null,
                 compressing = sessionActivity == SessionActivity.Compressing,
@@ -476,12 +480,6 @@ private fun ChatPageContent(
                 onEdit = {
                     inputState.editingMessage = it.id
                     inputState.setContents(it.parts)
-                },
-                onForkMessage = {
-                    scope.launch {
-                        val fork = vm.forkMessage(message = it)
-                        navigateToChatPage(navController, chatId = fork.id)
-                    }
                 },
                 onDelete = {
                     if (loadingJob != null) {
@@ -516,9 +514,6 @@ private fun ChatPageContent(
                 onToolAnswer = { toolCallId, answer ->
                     vm.handleToolAnswer(toolCallId, answer)
                     askNotificationPermission()
-                },
-                onToggleFavorite = { node ->
-                    vm.toggleMessageFavorite(node)
                 },
                 onConversationSystemPromptChange = { newPrompt ->
                     vm.updateConversationSystemPrompt(newPrompt)

@@ -170,4 +170,44 @@ class MarkdownUtilsTest {
     fun `strip markdown keeps script text`() {
         assertEquals("H2O 和 x2", "H~2~O 和 x^2^".stripMarkdown())
     }
+
+    @Test
+    fun `clipboard plain text strips markdown syntax while preserving structure code and tables`() {
+        val md = """
+            ### 12 月财务汇总
+
+            这是**重点结论**，涉及 `1122 应收账款` 和 [系统入口](https://acct.xins.live)[citation,xins.live](abc123)。
+
+            - 第一项：已核对
+            - 第二项：待复核
+
+            1. 检查凭证
+            2. 导出报表
+
+            | 科目 | 金额 |
+            | --- | ---: |
+            | 应收账款 | 12,500.00 |
+            | 银行存款 | 88,000.00 |
+
+            ```sql
+            SELECT * FROM vouchers LIMIT 5;
+            ```
+        """.trimIndent()
+
+        val plain = md.toPlainTextForClipboard()
+        assertTrue(plain.contains("12 月财务汇总"))
+        assertTrue(plain.contains("这是重点结论，涉及 1122 应收账款 和 系统入口 (https://acct.xins.live)。"))
+        assertTrue(plain.contains("• 第一项：已核对"))
+        assertTrue(plain.contains("1. 检查凭证"))
+        assertTrue(plain.contains("2. 导出报表"))
+        assertTrue(plain.contains("科目 | 金额"))
+        assertTrue(plain.contains("应收账款 | 12,500.00"))
+        assertTrue(plain.contains("SELECT * FROM vouchers LIMIT 5;"))
+        // 不应残留 Markdown 排版标记或内部搜索引用角标
+        assertTrue("###" !in plain)
+        assertTrue("**" !in plain)
+        assertTrue("---:" !in plain)
+        assertTrue("```" !in plain)
+        assertTrue("citation," !in plain)
+    }
 }

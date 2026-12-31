@@ -209,4 +209,41 @@ class ConversationInboxTest {
         assertTrue(removed is QueuedNotice)
         assertTrue(inbox.takeNotices().isEmpty())
     }
+
+    @Test
+    fun `marking a queued message to steer prioritizes it resumes queue and takes only steered items`() {
+        val inbox = ConversationInbox()
+        inbox.enqueue(text("normal-first"))
+        inbox.enqueue(text("steer-correction"), answer = false)
+        inbox.enqueue(text("normal-third"))
+        inbox.pause()
+
+        val steerId = inbox.state.value.messages[1].id
+        assertTrue(inbox.markSteer(steerId))
+        assertFalse(inbox.state.value.paused)
+        assertTrue(inbox.hasPendingSteer())
+        // 标记插话后排到队首且强制需要回复
+        assertEquals(steerId, inbox.state.value.messages.first().id)
+        assertTrue(inbox.state.value.messages.first().answer)
+
+        val steered = inbox.takeSteerMessages()
+        assertEquals(listOf(text("steer-correction")), steered.map { it.parts })
+        assertFalse(inbox.hasPendingSteer())
+        // 普通排队消息保持原顺序不受影响
+        assertEquals(text("normal-first"), inbox.nextMessage()!!.parts)
+        assertEquals(text("normal-third"), inbox.nextMessage()!!.parts)
+        assertNull(inbox.nextMessage())
+    }
+
+    @Test
+    fun `message currently being edited cannot be marked or taken for steering`() {
+        val inbox = ConversationInbox()
+        inbox.enqueue(text("draft"))
+        val id = inbox.state.value.messages.single().id
+        inbox.beginEdit(id)
+
+        assertFalse(inbox.markSteer(id))
+        assertFalse(inbox.hasPendingSteer())
+        assertTrue(inbox.takeSteerMessages().isEmpty())
+    }
 }

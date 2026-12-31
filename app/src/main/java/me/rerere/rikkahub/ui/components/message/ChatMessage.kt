@@ -110,7 +110,9 @@ import me.rerere.rikkahub.ui.components.ui.FaviconRow
 import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.modifier.shimmer
 import me.rerere.rikkahub.ui.context.LocalSettings
+import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.context.LocalWorkspaceId
+import me.rerere.ui.toast.ToastType
 import me.rerere.rikkahub.ui.theme.LocalChatFontFamily
 import me.rerere.rikkahub.ui.theme.rememberChatFontFamily
 import me.rerere.rikkahub.utils.JsonInstant
@@ -135,15 +137,11 @@ fun ChatMessage(
     model: Model? = null,
     assistant: Assistant? = null,
     lastMessage: Boolean = false,
-    onFork: () -> Unit,
     onRegenerate: () -> Unit,
     onContinueAfterError: (() -> Unit)? = null,
     onEdit: () -> Unit,
-    onShare: () -> Unit,
     onDelete: () -> Unit,
     onUpdate: (MessageNode) -> Unit,
-    isFavorite: Boolean = false,
-    onToggleFavorite: (() -> Unit)? = null,
     onTranslate: ((UIMessage, Locale) -> Unit)? = null,
     onClearTranslation: (UIMessage) -> Unit = {},
     onToolApproval: ((toolCallId: String, approved: Boolean, reason: String) -> Unit)? = null,
@@ -363,6 +361,7 @@ private fun MessagePartsBlock(
     onStreamingAnimatingChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
+    val toaster = LocalToaster.current
     // 消息输出HapticFeedback
     val hapticFeedback = LocalHapticFeedback.current
     val settings = LocalSettings.current
@@ -606,14 +605,22 @@ private fun MessagePartsBlock(
                     is UIMessagePart.Video -> {
                         ChatMessageMediaTile(
                             icon = HugeIcons.Video01,
-                            onClick = { context.openLocalFile(part.url) },
+                            onClick = {
+                                context.openLocalFile(part.url, mimeType = "video/*").onFailure { error ->
+                                    toaster.show(error.message ?: "无法打开视频", type = ToastType.Error)
+                                }
+                            },
                         )
                     }
 
                     is UIMessagePart.Audio -> {
                         ChatMessageMediaTile(
                             icon = HugeIcons.MusicNote03,
-                            onClick = { context.openLocalFile(part.url) },
+                            onClick = {
+                                context.openLocalFile(part.url, mimeType = "audio/*").onFailure { error ->
+                                    toaster.show(error.message ?: "无法打开音频", type = ToastType.Error)
+                                }
+                            },
                         )
                     }
 
@@ -650,7 +657,15 @@ private fun MessagePartsBlock(
                     is UIMessagePart.Document -> {
                         ChatMessageFileChip(
                             text = part.fileName,
-                            onClick = { context.openLocalFile(part.url) },
+                            onClick = {
+                                context.openLocalFile(
+                                    url = part.url,
+                                    fileName = part.fileName,
+                                    mimeType = part.mime,
+                                ).onFailure { error ->
+                                    toaster.show(error.message ?: "无法打开文件", type = ToastType.Error)
+                                }
+                            },
                             icon = {
                                 when (part.mime) {
                                     "application/vnd.openxmlformats-officedocument.wordprocessingml.document" -> {

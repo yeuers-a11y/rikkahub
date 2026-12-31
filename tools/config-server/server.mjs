@@ -893,6 +893,23 @@ function sanitizeDefaults(defaults) {
       result[slot] = { providerKey: ref.providerKey, modelKey: ref.modelKey };
     }
   }
+  if (Array.isArray(defaults?.fallbackChatModels)) {
+    const seen = new Set();
+    if (result.chatModel) {
+      seen.add(`${result.chatModel.providerKey}/${result.chatModel.modelKey}`);
+    }
+    const cleaned = [];
+    for (const ref of defaults.fallbackChatModels) {
+      if (!ref || !ref.providerKey || !ref.modelKey) continue;
+      const key = `${ref.providerKey}/${ref.modelKey}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      cleaned.push({ providerKey: ref.providerKey, modelKey: ref.modelKey });
+    }
+    if (cleaned.length > 0) {
+      result.fallbackChatModels = cleaned;
+    }
+  }
   return result;
 }
 
@@ -1039,6 +1056,23 @@ function validate(config) {
 
   // 默认模型槽位指向的提供商和模型必须存在
   for (const [slot, ref] of Object.entries(config.defaults ?? {})) {
+    if (slot === "fallbackChatModels") {
+      if (!Array.isArray(ref)) {
+        errors.push("defaults.fallbackChatModels 必须是模型引用数组");
+        continue;
+      }
+      for (const [idx, item] of ref.entries()) {
+        const provider = (config.providers ?? []).find((p) => p.key === item?.providerKey);
+        if (!provider) {
+          errors.push(`defaults.fallbackChatModels[${idx}] 指向了不存在的提供商：${item?.providerKey}`);
+          continue;
+        }
+        if (!(provider.models ?? []).some((model) => model.key === item.modelKey)) {
+          errors.push(`defaults.fallbackChatModels[${idx}] 指向了 ${provider.key} 下不存在的模型：${item.modelKey}`);
+        }
+      }
+      continue;
+    }
     const provider = (config.providers ?? []).find((item) => item.key === ref?.providerKey);
     if (!provider) {
       errors.push(`defaults.${slot} 指向了不存在的提供商：${ref?.providerKey}`);

@@ -93,6 +93,125 @@ private val NON_RETRYABLE_ERROR_CODES = setOf(
     "access_terminated",
 )
 
+private val CONTEXT_LENGTH_ERROR_CODES = setOf(
+    "context_length_exceeded",
+    "prompt_too_long",
+    "model_context_window_exceeded",
+)
+
+private val CONTEXT_LENGTH_MESSAGE_PATTERNS = listOf(
+    "context_length_exceeded",
+    "maximum context length",
+    "prompt is too long",
+    "input is too long",
+    "exceeds the maximum number of tokens",
+    "exceeds the context window",
+    "exceeds the model's maximum context",
+    "maximum prompt length",
+    "too many tokens",
+    "string_above_max_length",
+)
+
+private val FALLBACK_ELIGIBLE_HTTP_STATUS_CODES =
+    setOf(401, 403, 404, 408, 409, 425, 429) + (500..599)
+
+private val FALLBACK_ELIGIBLE_ERROR_CODES = NON_RETRYABLE_ERROR_CODES + setOf(
+    "model_not_found",
+    "overloaded_error",
+    "rate_limit_error",
+    "authentication_error",
+    "permission_error",
+)
+
+/**
+ * 判断错误是否为“请求上下文超过模型窗口上限”。
+ * 命中后可由调用方自动触发历史压缩并无感重试，避免直接报错打断用户。
+ * 注意排除仅因输出参数 `max_tokens` 填超限导致的 400 参数校验错误。
+ */
+fun isContextLengthExceededError(error: Throwable): Boolean {
+    val visited = HashSet<Throwable>()
+    var current: Throwable? = error
+    var depth = 0
+    while (current != null && depth < 6 && visited.add(current)) {
+        if (current is HttpException) {
+            val code = current.statusCode
+            if (code == null || code == 400 || code == 413 || code == 422) {
+                val errCode = current.errorCode?.lowercase().orEmpty()
+                if (errCode in CONTEXT_LENGTH_ERROR_CODES) return true
+                val msg = current.message?.lowercase().orEmpty()
+                val looksLikeOutputMaxTokensParamError =
+                    ("max_tokens" in msg || "max_output_tokens" in msg || "max_completion_tokens" in msg) &&
+                        "context" !in msg &&
+                        "prompt" !in msg &&
+                        "input" !in msg
+                if (!looksLikeOutputMaxTokensParamError) {
+                    if (CONTEXT_LENGTH_MESSAGE_PATTERNS.any { it in msg }) return true
+                    if ("context window" in msg &&
+                        ("exceed" in msg || "limit" in msg || "too long" in msg || "full" in msg)
+                    ) {
+                        return true
+                    }
+                    if ("input token count" in msg && "exceed" in msg) return true
+                    if ("token limit" in msg && ("exceed" in msg || "maximum" in msg || "too long" in msg)) {
+                        return true
+                    }
+                    if (code == 413 && ("too large" in msg || "token" in msg || "length" in msg)) {
+                        return true
+                    }
+                }
+            }
+        }
+        current = current.cause
+        depth++
+    }
+    return false
+}
+
+/**
+ * 判断错误在自动重试耗尽后，是否适合静默切换到备用对话模型重试：
+ * 覆盖网络/超时/流解析异常、429/5xx 过载、配额耗尽、鉴权/模型不可用等上游故障；
+ * 排除协程主动取消与上下文超限（后者应优先走自动压缩）。
+ */
+fun isFallbackEligibleError(error: Throwable): Boolean {
+    if (error is CancellationException && error !is TimeoutCancellationException) return false
+    if (isContextLengthExceededError(error)) return false
+    val visited = HashSet<Throwable>()
+    var current: Throwable? = error
+    var depth = 0
+    while (current != null && depth < 6 && visited.add(current)) {
+        when (current) {
+            is IOException,
+            is TimeoutCancellationException,
+            is SerializationException,
+            -> return true
+
+            is HttpException -> {
+                val code = current.statusCode
+                if (code != null && code in FALLBACK_ELIGIBLE_HTTP_STATUS_CODES) return true
+                val errCode = current.errorCode?.lowercase().orEmpty()
+                if (errCode in FALLBACK_ELIGIBLE_ERROR_CODES) return true
+                if (code == null) {
+                    val msg = current.message?.lowercase().orEmpty()
+                    if (
+                        "overloaded" in msg ||
+                        "rate limit" in msg ||
+                        "insufficient_quota" in msg ||
+                        "model_not_found" in msg ||
+                        "invalid_api_key" in msg ||
+                        "temporarily unavailable" in msg
+                    ) {
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+        current = current.cause
+        depth++
+    }
+    return false
+}
+
 /** 手机的网络状况，失败后据此决定什么时候重试 */
 interface DeviceNetwork {
     /** 有没有网；有网不代表能连上某台服务器 */

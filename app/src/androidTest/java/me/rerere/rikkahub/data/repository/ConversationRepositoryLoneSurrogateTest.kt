@@ -41,7 +41,6 @@ class ConversationRepositoryLoneSurrogateTest {
         repository = ConversationRepository(
             conversationDAO = database.conversationDao(),
             messageNodeDAO = database.messageNodeDao(),
-            favoriteDAO = database.favoriteDao(),
             database = database,
             filesManager = FilesManager(context, FilesRepository(database.managedFileDao()), AppScope()),
             messageFtsManager = MessageFtsManager(database),

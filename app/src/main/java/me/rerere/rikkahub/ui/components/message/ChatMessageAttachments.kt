@@ -1,5 +1,6 @@
 package me.rerere.rikkahub.ui.components.message
 
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import androidx.compose.animation.core.animateFloatAsState
@@ -47,11 +48,30 @@ internal fun animatePressProgress(interactionSource: InteractionSource): State<F
     )
 }
 
-internal fun Context.openLocalFile(url: String) {
-    val intent = Intent(Intent.ACTION_VIEW)
-    intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    intent.data = FileProvider.getUriForFile(this, "$packageName.fileprovider", url.toUri().toFile())
-    startActivity(Intent.createChooser(intent, null))
+/**
+ * 安全打开聊天附件本地文件：校验文件存在、补全明确 MIME 并拦截缺失打开器等异常，避免崩溃。
+ */
+internal fun Context.openLocalFile(
+    url: String,
+    fileName: String? = null,
+    mimeType: String? = null,
+): Result<Unit> = runCatching {
+    val file = runCatching { url.toUri().toFile() }.getOrNull()
+        ?: throw IllegalStateException("无效的文件路径")
+    if (!file.isFile) {
+        throw IllegalStateException("文件不存在或已被清理")
+    }
+    val resolvedMime = resolveMimeType(fileName ?: file.name, mimeType)
+    val contentUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+    val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(contentUri, resolvedMime)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    try {
+        startActivity(Intent.createChooser(intent, fileName ?: file.name))
+    } catch (e: ActivityNotFoundException) {
+        throw IllegalStateException("未找到可打开此文件的应用", e)
+    }
 }
 
 // 视频、音频附件：和图片缩略图等高的色块

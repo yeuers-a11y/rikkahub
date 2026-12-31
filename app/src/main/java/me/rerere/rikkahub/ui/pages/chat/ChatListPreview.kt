@@ -57,7 +57,6 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Attachment01
 import me.rerere.hugeicons.stroke.Cancel01
-import me.rerere.hugeicons.stroke.FavouriteCircle
 import me.rerere.hugeicons.stroke.Image01
 import me.rerere.hugeicons.stroke.Package01
 import me.rerere.hugeicons.stroke.Search01
@@ -96,7 +95,6 @@ private data class PreviewRound(
     val userText: String,
     val replyText: String,
     val replyParts: List<UIMessagePart>,
-    val favorite: Boolean,
     // 压缩检查点单独成一张卡片，userText 是摘要
     val checkpoint: Boolean,
 ) {
@@ -126,7 +124,6 @@ private fun List<MessageNode>.toPreviewRounds(): List<PreviewRound> {
             userText = user?.toPreviewText().orEmpty(),
             replyText = replies.map { it.toPreviewText() }.filter { it.isNotEmpty() }.joinToString(" "),
             replyParts = replies.flatMap { it.parts },
-            favorite = group.any { it.value.isFavorite },
             checkpoint = user?.isContextCheckpoint == true,
         )
     }
@@ -374,14 +371,6 @@ private fun PreviewRoundCard(
                         } else {
                             PreviewAttachmentSummary(parts = user.parts)
                         }
-                    }
-                    if (round.favorite) {
-                        Icon(
-                            imageVector = HugeIcons.FavouriteCircle,
-                            contentDescription = null,
-                            modifier = Modifier.size(14.dp),
-                            tint = colors.primary,
-                        )
                     }
                     Text(
                         text = remember(user.createdAt) {

@@ -174,12 +174,19 @@ object RemoteConfigMerger {
         fun resolveModel(ref: RemoteModelRef?): Uuid? =
             ref?.let { resolveModelId(it.providerKey, it.modelKey, config) }
 
+        val resolvedChatModelId = resolveModel(config.defaults.chatModel) ?: settings.chatModelId
+        val resolvedFallbackChatModelIds = config.defaults.fallbackChatModels
+            .mapNotNull(::resolveModel)
+            .filter { it != resolvedChatModelId }
+            .distinct()
+
         return RemoteMergeResult(
             settings = settings.copy(
                 providers = providers,
                 mcpServers = mcpServers,
                 assistants = assistantsWithSkills,
-                chatModelId = resolveModel(config.defaults.chatModel) ?: settings.chatModelId,
+                chatModelId = resolvedChatModelId,
+                fallbackChatModelIds = resolvedFallbackChatModelIds,
                 fastModelId = resolveModel(config.defaults.fastModel) ?: settings.fastModelId,
                 translateModeId = resolveModel(config.defaults.translateModel) ?: settings.translateModeId,
                 ocrModelId = resolveModel(config.defaults.ocrModel) ?: settings.ocrModelId,

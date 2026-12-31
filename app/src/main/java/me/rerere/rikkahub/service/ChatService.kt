@@ -69,7 +69,6 @@ import me.rerere.rikkahub.data.model.resumedAfterError
 import me.rerere.rikkahub.data.model.selectBranch
 import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.data.model.withAssistantUpdate
-import me.rerere.rikkahub.data.model.withNodeFavorite
 import me.rerere.rikkahub.data.model.withToolApproval
 import me.rerere.rikkahub.data.model.withTranslation
 import me.rerere.rikkahub.data.model.withoutConversationFields
@@ -149,12 +148,9 @@ class ChatService(
             backgroundShellManager.onConversationSaved(current)
             userRequestNotifier.onConversationChanged(current)
             if (previous == null || previous.messageNodes === current.messageNodes) return
-            // 会话已经保存好了，清理失败只会留下用不到的文件和收藏，不能当成没保存上
+            // 会话已经保存好了，清理失败只会留下用不到的文件，不能当成没保存上
             try {
                 withContext(Dispatchers.IO) { deleteUnreferencedFiles(previous, current) }
-                val currentNodeIds = current.messageNodes.mapTo(HashSet()) { it.id }
-                val removedNodeIds = previous.messageNodes.map { it.id }.filterNot { it in currentNodeIds }
-                if (removedNodeIds.isNotEmpty()) conversationRepo.deleteNodeFavorites(current.id, removedNodeIds)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -514,6 +510,12 @@ class ChatService(
 
     fun resumeInbox(conversationId: Uuid) {
         sessionManager.get(conversationId)?.inbox?.resume()
+        dispatchInbox(conversationId)
+    }
+
+    /** 标记排队消息为「立即插话」，正在跑多步工具时会在本步结束后直接注入，否则提前到队首 */
+    fun steerQueuedMessage(conversationId: Uuid, messageId: Uuid) {
+        sessionManager.get(conversationId)?.inbox?.markSteer(messageId)
         dispatchInbox(conversationId)
     }
 
@@ -1305,12 +1307,6 @@ class ChatService(
             if (targetNode.selectIndex == selectIndex) return@mutate conversation
             conversation.selectBranch(nodeId, selectIndex)
         }
-    }
-
-    // 收藏记录在单独的表里，节点上的标记只用于显示，不需要落库
-    suspend fun setNodeFavorite(conversationId: Uuid, nodeId: Uuid, favorite: Boolean) {
-        val session = sessionManager.get(conversationId)?.takeIf { it.isInitialized } ?: return
-        session.updateMetadata(transform = { it.withNodeFavorite(nodeId, favorite) }, persist = {})
     }
 
     suspend fun deleteMessage(

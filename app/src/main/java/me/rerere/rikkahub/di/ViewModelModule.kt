@@ -6,7 +6,6 @@ import me.rerere.rikkahub.ui.pages.chat.ChatVM
 import me.rerere.rikkahub.ui.pages.extensions.PromptVM
 import me.rerere.rikkahub.ui.pages.extensions.skills.SkillDetailVM
 import me.rerere.rikkahub.ui.pages.extensions.skills.SkillsVM
-import me.rerere.rikkahub.ui.pages.favorite.FavoriteVM
 import me.rerere.rikkahub.ui.pages.history.HistoryVM
 import me.rerere.rikkahub.ui.pages.search.SearchVM
 import me.rerere.rikkahub.ui.pages.setting.SettingVM
@@ -26,7 +25,6 @@ val viewModelModule = module {
             chatService = get(),
             analytics = get(),
             filesManager = get(),
-            favoriteRepository = get(),
             backgroundShellManager = get(),
             draftStore = get(),
             appScope = get(),
@@ -36,17 +34,18 @@ val viewModelModule = module {
     viewModelOf(::SettingVM)
     viewModelOf(::HistoryVM)
     viewModelOf(::TranslatorVM)
-    viewModel<ShareHandlerVM> {
+    viewModel<ShareHandlerVM> { params ->
         ShareHandlerVM(
-            text = it.get(),
+            text = params.get(),
+            streamUris = params.get(),
             settingsStore = get(),
+            filesManager = get(),
         )
     }
     viewModelOf(::BackupVM)
     viewModelOf(::PromptVM)
     viewModelOf(::SkillsVM)
     viewModelOf(::SkillDetailVM)
-    viewModelOf(::FavoriteVM)
     viewModelOf(::SearchVM)
     viewModelOf(::StatsVM)
 }

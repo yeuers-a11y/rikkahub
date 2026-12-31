@@ -78,7 +78,6 @@ import me.rerere.rikkahub.ui.pages.chat.ChatPage
 import me.rerere.rikkahub.ui.pages.extensions.PromptPage
 import me.rerere.rikkahub.ui.pages.extensions.skills.SkillDetailPage
 import me.rerere.rikkahub.ui.pages.extensions.skills.SkillsPage
-import me.rerere.rikkahub.ui.pages.favorite.FavoritePage
 import me.rerere.rikkahub.ui.pages.history.HistoryPage
 import me.rerere.rikkahub.ui.pages.search.SearchPage
 import me.rerere.rikkahub.ui.pages.setting.SettingPreferencesNotificationPage
@@ -90,6 +89,7 @@ import me.rerere.rikkahub.ui.pages.setting.SettingPage
 import me.rerere.rikkahub.ui.pages.remoteconfig.RemoteConfigOnboardingPage
 import me.rerere.rikkahub.ui.pages.remoteconfig.shouldShowRemoteConfigOnboarding
 import me.rerere.rikkahub.ui.pages.share.handler.ShareHandlerPage
+import me.rerere.rikkahub.ui.pages.share.handler.extractIncomingShare
 import me.rerere.rikkahub.ui.pages.stats.StatsPage
 import me.rerere.rikkahub.ui.pages.translator.TranslatorPage
 import me.rerere.rikkahub.ui.pages.webview.WebViewPage
@@ -226,13 +226,16 @@ class RouteActivity : ComponentActivity() {
                 id = FreshConversationRegistry.mint().toString(),
                 files = listOfNotNull(intent.getStringExtra(Intent.EXTRA_STREAM)),
             )
-            Intent.ACTION_SEND -> Screen.ShareHandler(
-                text = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty(),
-                streamUri = intent.getStringExtra(Intent.EXTRA_STREAM),
-            )
-            Intent.ACTION_PROCESS_TEXT -> Screen.ShareHandler(
-                text = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString().orEmpty(),
-            )
+            Intent.ACTION_SEND,
+            Intent.ACTION_SEND_MULTIPLE,
+            Intent.ACTION_VIEW,
+            Intent.ACTION_PROCESS_TEXT,
+            -> extractIncomingShare(intent)?.let { shared ->
+                Screen.ShareHandler(
+                    text = shared.text,
+                    streamUris = shared.uris.map { it.toString() },
+                )
+            }
             else -> intent.getStringExtra(EXTRA_CONVERSATION_ID)?.let { Screen.Chat(it) }
         }
         if (destination != null && backStack.lastOrNull() != destination) {
@@ -334,16 +337,12 @@ class RouteActivity : ComponentActivity() {
                             entry<Screen.ShareHandler> { key ->
                                 ShareHandlerPage(
                                     text = key.text,
-                                    image = key.streamUri
+                                    streamUris = key.streamUris,
                                 )
                             }
 
                             entry<Screen.History> {
                                 HistoryPage()
-                            }
-
-                            entry<Screen.Favorite> {
-                                FavoritePage()
                             }
 
                             entry<Screen.Translator> {
@@ -468,13 +467,10 @@ sealed interface Screen : NavKey {
     ) : Screen
 
     @Serializable
-    data class ShareHandler(val text: String, val streamUri: String? = null) : Screen
+    data class ShareHandler(val text: String, val streamUris: List<String> = emptyList()) : Screen
 
     @Serializable
     data object History : Screen
-
-    @Serializable
-    data object Favorite : Screen
 
     @Serializable
     data object Translator : Screen

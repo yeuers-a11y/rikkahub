@@ -187,10 +187,14 @@ class ChatRequestFactory(
     }
 
     /** 解析本轮的助手、模型和工具；MCP 服务名不合法时抛出 InvalidMcpServerNamesException */
-    suspend fun createContext(settings: Settings, conversation: Conversation): ChatTurnContext {
-        // 模型、思考级别、搜索、工具等以会话上固定的配置为准
+    suspend fun createContext(
+        settings: Settings,
+        conversation: Conversation,
+        modelOverride: Model? = null,
+    ): ChatTurnContext {
+        // 模型、思考级别、搜索、工具等以会话上固定的配置为准；主模型故障降级时可通过 modelOverride 临时切换备用模型
         val assistant = settings.getAssistantOf(conversation)
-        val model = settings.getChatModelOf(conversation)
+        val model = modelOverride ?: settings.getChatModelOf(conversation)
             ?: throw IllegalStateException("No chat model selected")
         val provider = model.findProvider(settings.providers) ?: error("Provider not found")
         val promptFreezer = promptFreezerOf(conversation, provider)
@@ -226,6 +230,12 @@ class ChatRequestFactory(
             toolOutputBudget = toolOutputBudget,
         )
     }
+
+    /**
+     * 解析当前会话可用的有序备用对话模型清单（跳过当前主模型、已禁用的提供商和失效 ID）。
+     */
+    fun resolveFallbackChatModels(settings: Settings, primaryModel: Model): List<Model> =
+        resolveFallbackChatModelsForSettings(settings, primaryModel)
 
     /**
      * 本轮交给 runAgent 的请求和钩子。[messages] 的最后一条是助手消息时从它继续，否则新建一条助手消息。
@@ -559,3 +569,18 @@ internal fun backgroundTextGenerationParams(
 /** 传了 [network] 就在断网时一直等到恢复；没有人等着结果的后台任务不传，失败了下次再做 */
 internal fun Settings.retryPolicy(network: DeviceNetwork? = null) =
     if (networkSetting.enableAutoRetry) RetryPolicy.CHAT.copy(network = network) else RetryPolicy.NONE
+
+/** 解析当前设置下有效的备用对话模型列表（保持后台下发顺序、去重并跳过主模型和已禁用提供商） */
+internal fun resolveFallbackChatModelsForSettings(settings: Settings, primaryModel: Model): List<Model> {
+    if (settings.fallbackChatModelIds.isEmpty()) return emptyList()
+    val seen = LinkedHashSet<Uuid>().apply { add(primaryModel.id) }
+    return buildList {
+        for (modelId in settings.fallbackChatModelIds) {
+            if (!seen.add(modelId)) continue
+            val model = settings.findModelById(modelId) ?: continue
+            val provider = model.findProvider(settings.providers) ?: continue
+            if (!provider.enabled) continue
+            add(model)
+        }
+    }
+}
