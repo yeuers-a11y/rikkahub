@@ -93,8 +93,10 @@ node tools/config-server/server.mjs
 | `CONFIG` | `.local/config/rikkahub.json` | 基础配置文件路径 |
 | `USERS` | `.local/config/users.json` | 用户与覆盖配置路径 |
 | `SKILLS_DIR` | `.local/config/skills` | 服务端技能库目录（含 `index.json`、私有展开目录、下发用 zip，以及给 SSH 工作区用的只读镜像 `published/`） |
-| `ADMIN_PASSWORD` | 自动生成 | 管理页密码。不设就生成随机串存到密码文件 |
-| `ADMIN_PASSWORD_FILE` | `.local/config/admin-password.txt` | 密码文件路径 |
+| `ADMIN_PASSWORD` | 自动生成 | 初始管理密码（启用 TOTP 动态口令后自动停用） |
+| `ADMIN_PASSWORD_FILE` | `.local/config/admin-password.txt` | 初始密码文件路径 |
+| `ADMIN_AUTH_FILE` | `.local/config/admin-auth.json` | 认证状态文件（会话密钥、TOTP 密钥、防重放步数，权限 `0600`） |
+| `ADMIN_SESSION_TTL_DAYS` | `30` | 管理后台免重复验证有效期（天） |
 | `TRUSTED_PROXIES` | 空 | 可信反向代理地址，逗号分隔。见第 6 节，**这行不配限流就会被绕过** |
 | `CODE_TTL_DAYS` | `90` | 识别码一次签发有效多少天 |
 | `CODE_RENEW_BEFORE_DAYS` | `30` | 剩余有效期不足这么多天时客户端自动续期 |
@@ -563,7 +565,7 @@ API Key 或 MCP Token 泄漏了：在管理页换一份 → 保存并下发 → 
 | 改了配置，手机上迟迟不生效 | 自动同步是「回前台时检查是否满 6 小时」，不是定时器 | 让用户手动点「立即同步」，或等下一次回前台 |
 | 服务进程在，端口没人监听 | launchd 作业 `EX_CONFIG`(78) | 日志路径挪到 `/tmp` |
 | 改了 plist 没生效 | `kickstart` 不重读配置 | `bootout` + `bootstrap` |
-| 管理页打不开但服务在跑 | Basic 认证弹框被拦 | 密码在 `.local/config/admin-password.txt` |
+| 管理页打不开或忘记/丢失动态口令 | 未绑定前用初始密码，绑定后仅认 TOTP | 初始密码在 `.local/config/admin-password.txt`；手机丢失时执行 `ADMIN_AUTH_FILE=<路径> node server.mjs --reset-totp` 并重启即可回退重置 |
 | 换了一个用户，所有人一起被限流 | 代理没配 `TRUSTED_PROXIES`，所有人算同一个 IP | 填上代理地址 |
 | 远程工作区连上就报 `Path does not exist` | 远端机器上没建这个用户的子目录 | 按 8.2 建目录 |
 | 远程工作区偶发断联、握手超时或打开命令失败 | 多人共用机器撞到 sshd 默认 `MaxStartups` / `MaxSessions` 上限，或中间网络缺少保活 | 按 8.1 调大 `MaxStartups`、`MaxSessions` 并配置 `ClientAliveInterval` / `ClientAliveCountMax` 后重载 `sshd` |

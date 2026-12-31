@@ -34,8 +34,11 @@ node tools/config-server/server.mjs
 | `USERS` | `.local/config/users.json` | 用户配置路径 |
 | `SKILLS_DIR` | `.local/config/skills` | 服务端技能库目录（存放 `index.json`、解压文件与下发 `.zip` 包） |
 | `GITHUB_TOKEN` | 空 | 可选，用于导入 GitHub 私有仓库中的技能 |
-| `ADMIN_PASSWORD` | 自动生成 | 管理页密码，不设就生成一个随机串存到 `admin-password.txt` |
-| `ADMIN_PASSWORD_FILE` | `.local/config/admin-password.txt` | 密码文件路径 |
+| `ADMIN_PASSWORD` | 自动生成 | 初始管理密码，仅在尚未启用 TOTP 动态口令时用于首次登录；启用 TOTP 后自动停用 |
+| `ADMIN_PASSWORD_FILE` | `.local/config/admin-password.txt` | 初始密码文件路径 |
+| `ADMIN_AUTH_FILE` | `.local/config/admin-auth.json` | 认证状态文件路径（存放会话签名密钥、TOTP 密钥、防重放步数与会话吊销记录，权限 `0600`） |
+| `ADMIN_TOTP_SECRET` | 空 | 可选，直接用环境变量托管 Base32 TOTP 密钥（配置后跳过初始密码，直接以 TOTP 登录） |
+| `ADMIN_SESSION_TTL_DAYS` | `30` | 管理后台登录后的免重复验证天数（默认 30 天，支持随时手动退出或下线全部设备） |
 | `TRUSTED_PROXIES` | 空 | 可信反向代理的地址，逗号分隔。只有请求来自这些地址时才采信 `X-Forwarded-For`；不设置就越过该请求头。旧的 `TRUST_PROXY=1` 仍兼容，等价于只信任本机回环 |
 | `CODE_TTL_DAYS` | `90` | 识别码一次续期给多久（天） |
 | `CODE_RENEW_BEFORE_DAYS` | `30` | 剩余有效期不足这么多天时自动续期 |
@@ -60,8 +63,11 @@ launchctl kickstart -k gui/$(id -u)/local.rikkahub.config-server  # 改完代码
 
 配置里有 API Key，所以服务端有三层防护：
 
-1. **管理页和后台接口要密码**：HTTP Basic 认证，启动时终端会打印密码（也可以自己用 `ADMIN_PASSWORD` 指定）。
-   浏览器打开管理页会弹登录框。
+1. **管理页和后台接口走 TOTP 动态口令 + 签名会话 Cookie**：
+   - 未绑定 TOTP 前，首次打开管理页使用初始密码登录（密码存于 `admin-password.txt`），随后可在左下角「安全认证」直接扫描本地生成的 SVG 二维码绑定手机验证器（Apple 密码 / 1Password / Google Authenticator / Bitwarden 等），并核验一次 6 位动态码后激活。
+   - 激活 TOTP 后**彻底停用旧密码登录**；登录成功签发 `HttpOnly; SameSite=Lax`（HTTPS 下自动加 `Secure`）的 HMAC-SHA256 签名会话 Cookie，默认保持 30 天有效（服务重启不掉线），支持随时退出登录或下线全部设备。
+   - 管理登录同时受双层限流（单 IP 15 分钟 5 次 + 全局 15 分钟 15 次冷却）、单调时间步防重放（同一 30 秒窗口内的动态码仅可消费一次）与写接口同源 CSRF 校验保护。
+   - 若手机丢失无法获取动态码，SSH 登录服务器执行 `ADMIN_AUTH_FILE=<路径> node server.mjs --reset-totp`（或删除 `admin-auth.json`）并重启服务即可回退到初始密码重新绑定。
 2. **下发接口必须带有效识别码**：`/rikkahub.json` 不带 `user` 或码不存在一律 401，不再返回基础配置。
    限流预算用完时返回 429；码存在但已过期返回 403（码是对的，只是到期了）。
 3. **识别码试错限流**：同一个 IP 一小时内错 20 次就封一小时；另外还有一层**全局**失败预算
@@ -187,7 +193,13 @@ App 里的下发地址写死在 `REMOTE_CONFIG_ENDPOINT`，当前是 `https://se
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/` | 管理页 |
+| `GET` | `/` | 未登录返回独立登录页，已登录返回控制台管理页 |
+| `GET` | `/api/auth/status` | 查询当前登录态与认证模式（`totp` / `password`） |
+| `POST` | `/api/auth/login` | 提交 6 位 TOTP 动态码（未启用 TOTP 时提交初始密码）并签发会话 Cookie |
+| `POST` | `/api/auth/logout` | 退出当前登录并服务端吊销该会话 |
+| `POST` | `/api/auth/totp/setup` | 生成待确认 TOTP 密钥与本地 SVG 二维码（已启用时需先核验当前动态码） |
+| `POST` | `/api/auth/totp/confirm` | 核验新验证器的 6 位动态码后激活 TOTP，并停用旧密码与旧会话 |
+| `POST` | `/api/auth/revoke-all` | 下线所有其他已登录设备 |
 | `GET` | `/rikkahub.json` | 下发用的配置，客户端拉这个 |
 | `GET` | `/skills/{name}.zip` | 客户端按需下载已勾选下发的技能包（需带 `?user=<识别码>`） |
 | `GET` | `/api/config` | 当前配置（管理页用） |

@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>登录 · RikkaHub 控制台</title>
+    <link rel="icon" href="/favicon.ico" />
+    <link rel="stylesheet" href="/app.css" />
+    <script>
+      (function () {
+        var t = localStorage.getItem("rikkahub-theme") || "system";
+        var dark = t === "dark" || (t === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+      })();
+    </script>
+  </head>
+  <body class="login-body">
+    <main class="login-shell">
+      <section class="login-card" aria-labelledby="login-title">
+        <div class="login-brand">
+          <img class="brand-mark" src="/logo.png" alt="RikkaHub" />
+          <div>
+            <h1 id="login-title">RikkaHub 控制台</h1>
+            <p class="login-sub">远程配置与技能下发后台</p>
+          </div>
+        </div>
+
+        <div id="login-loading" class="login-loading">正在检查登录方式…</div>
+
+        <form id="form-totp" class="login-form" hidden novalidate>
+          <label class="field" for="totp-code">
+            <span class="field-label">6 位动态验证码（TOTP）</span>
+            <input
+              id="totp-code"
+              class="login-otp-input"
+              type="text"
+              inputmode="numeric"
+              pattern="[0-9]*"
+              autocomplete="one-time-code"
+              maxlength="7"
+              placeholder="000 000"
+              spellcheck="false"
+            />
+            <span class="field-hint">打开手机验证器（Apple 密码 / 1Password / Google Authenticator）输入当前 6 位数字，输满自动提交。</span>
+          </label>
+          <div class="login-error" id="totp-error" hidden></div>
+          <button type="submit" class="btn accent login-submit" id="totp-submit">验证并登录</button>
+          <p class="login-foot-note" id="totp-ttl-note">登录成功后 30 天内免重复验证</p>
+        </form>
+
+        <form id="form-password" class="login-form" hidden novalidate>
+          <div class="callout info" style="margin-bottom: 4px">
+            <div>尚未绑定动态口令，请先使用初始管理密码登录，进入后台后在左下角「安全认证」扫码绑定 TOTP，之后无需再记密码。</div>
+          </div>
+          <label class="field" for="admin-password">
+            <span class="field-label">初始管理密码</span>
+            <input
+              id="admin-password"
+              type="password"
+              autocomplete="current-password"
+              placeholder="输入管理密码"
+            />
+          </label>
+          <div class="login-error" id="password-error" hidden></div>
+          <button type="submit" class="btn accent login-submit" id="password-submit">登录控制台</button>
+          <p class="login-foot-note" id="password-ttl-note">登录成功后 30 天内免重复验证</p>
+        </form>
+      </section>
+    </main>
+
+    <script>
+      (() => {
+        "use strict";
+        const $ = (sel) => document.querySelector(sel);
+        const loadingEl = $("#login-loading");
+        const totpForm = $("#form-totp");
+        const totpInput = $("#totp-code");
+        const totpError = $("#totp-error");
+        const totpSubmit = $("#totp-submit");
+        const pwForm = $("#form-password");
+        const pwInput = $("#admin-password");
+        const pwError = $("#password-error");
+        const pwSubmit = $("#password-submit");
+
+        let submitting = false;
+
+        function setError(el, msg) {
+          if (!msg) {
+            el.hidden = true;
+            el.textContent = "";
+          } else {
+            el.hidden = false;
+            el.textContent = msg;
+          }
+        }
+
+        function digitsOnly(val) {
+          return String(val || "").replace(/\D+/g, "").slice(0, 6);
+        }
+
+        function formatOtp(digits) {
+          return digits.length > 3 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : digits;
+        }
+
+        async function submitTotp() {
+          if (submitting) return;
+          const code = digitsOnly(totpInput.value);
+          if (code.length !== 6) {
+            setError(totpError, "请输入完整的 6 位数字动态验证码");
+            totpInput.focus();
+            return;
+          }
+          submitting = true;
+          totpSubmit.disabled = true;
+          totpSubmit.textContent = "验证中…";
+          setError(totpError, "");
+          try {
+            const res = await fetch("/api/auth/login", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-RikkaHub-Admin": "1",
+              },
+              body: JSON.stringify({ code }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (res.ok) {
+              location.replace("/");
+              return;
+            }
+            setError(totpError, data.error || "验证失败，请重试");
+            totpInput.value = "";
+            totpInput.focus();
+          } catch {
+            setError(totpError, "网络异常，无法连接服务端");
+          } finally {
+            submitting = false;
+            totpSubmit.disabled = false;
+            totpSubmit.textContent = "验证并登录";
+          }
+        }
+
+        async function submitPassword() {
+          if (submitting) return;
+          const password = pwInput.value;
+          if (!password) {
+            setError(pwError, "请输入初始管理密码");
+            pwInput.focus();
+            return;
+          }
+          submitting = true;
+          pwSubmit.disabled = true;
+          pwSubmit.textContent = "登录中…";
+          setError(pwError, "");
+          try {
+            const res = await fetch("/api/auth/login", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-RikkaHub-Admin": "1",
+              },
+              body: JSON.stringify({ password }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (res.ok) {
+              location.replace("/");
+              return;
+            }
+            setError(pwError, data.error || "登录失败，请重试");
+            pwInput.select();
+            pwInput.focus();
+          } catch {
+            setError(pwError, "网络异常，无法连接服务端");
+          } finally {
+            submitting = false;
+            pwSubmit.disabled = false;
+            pwSubmit.textContent = "登录控制台";
+          }
+        }
+
+        totpInput.addEventListener("input", () => {
+          const digits = digitsOnly(totpInput.value);
+          totpInput.value = formatOtp(digits);
+          setError(totpError, "");
+          if (digits.length === 6) {
+            submitTotp();
+          }
+        });
+
+        totpForm.addEventListener("submit", (e) => {
+          e.preventDefault();
+          submitTotp();
+        });
+
+        pwForm.addEventListener("submit", (e) => {
+          e.preventDefault();
+          submitPassword();
+        });
+
+        (async () => {
+          try {
+            const res = await fetch("/api/auth/status", { cache: "no-store" });
+            const data = await res.json();
+            if (data.authenticated) {
+              location.replace("/");
+              return;
+            }
+            const days = Number(data.sessionTtlDays) || 30;
+            const ttlText = `登录成功后 ${days} 天内免重复验证，可随时手动退出`;
+            $("#totp-ttl-note").textContent = ttlText;
+            $("#password-ttl-note").textContent = ttlText;
+            loadingEl.hidden = true;
+            if (data.mode === "totp") {
+              totpForm.hidden = false;
+              totpInput.focus();
+            } else {
+              pwForm.hidden = false;
+              pwInput.focus();
+            }
+          } catch {
+            loadingEl.textContent = "无法获取认证状态，请刷新页面重试";
+          }
+        })();
+      })();
+    </script>
+  </body>
+</html>

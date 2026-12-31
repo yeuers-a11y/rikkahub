@@ -99,6 +99,7 @@
     folder: '<path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>',
     arrowRight: '<line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/>',
     zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+    logOut: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/>',
   };
 
   function icon(name, cls = "") {
@@ -138,7 +139,16 @@
     revokedCodes: [],
     installedSkills: [],
     status: null,
+    auth: null,
     logs: [],
+
+    // 安全认证（TOTP）弹窗状态
+    totpStep: "idle", // idle | verify-current | scan
+    totpSetup: null,
+    totpCodeInput: "",
+    totpCurrentInput: "",
+    totpBusy: false,
+    totpError: "",
 
     // Dirty tracking baseline snapshots
     baselineConfig: null,
@@ -663,6 +673,16 @@
           <button class="btn small" data-action="bump-version">${icon("zap")} 手动推送新版本</button>
         </div>
       </div>
+
+      ${
+        state.auth && !state.auth.totpEnabled
+          ? `<div class="callout warn" style="margin-bottom:14px;align-items:center">
+               ${icon("shield")}
+               <div style="flex:1">当前仍在使用初始密码登录。扫码绑定手机验证器（TOTP）后，以后只需输入 6 位动态码，无需再记密码，且旧密码会自动停用。</div>
+               <button class="btn small accent" data-open-auth-modal style="flex:none">立即扫码绑定</button>
+             </div>`
+          : ""
+      }
 
       <div class="kpi-grid">
         <button class="kpi" data-nav="providers">
@@ -2146,6 +2166,7 @@
     const overlay = $("#modal-overlay");
     const box = $("#modal");
     if (!state.modal) {
+      if (state.totpSetup || state.totpStep !== "idle") resetTotpModalState();
       overlay.hidden = true;
       box.innerHTML = "";
       box.className = "modal";
@@ -2169,6 +2190,9 @@
     } else if (m.type === "revoked-codes") {
       sizeClass = "modal modal-sm";
       html = buildRevokedModal();
+    } else if (m.type === "auth-security") {
+      sizeClass = "modal";
+      html = buildAuthSecurityModal();
     }
 
     box.className = sizeClass;
@@ -2376,6 +2400,138 @@
       </div>`;
   }
 
+  function buildAuthSecurityModal() {
+    const auth = state.auth ?? { totpEnabled: false, sessionTtlDays: 30 };
+    const ttlDays = auth.sessionTtlDays ?? 30;
+    const errHtml = state.totpError
+      ? `<div class="login-error" style="margin-top:10px">${esc(state.totpError)}</div>`
+      : "";
+
+    let bodyHtml = "";
+    let footHtml = `<button class="btn small" data-close-modal>关闭</button>`;
+
+    if (state.totpStep === "verify-current") {
+      bodyHtml = `
+        <div class="callout info" style="margin-bottom:14px">
+          ${icon("shield")}
+          <div>更换验证器前，请先输入<strong>当前验证器</strong>显示的 6 位动态验证码以确认身份。</div>
+        </div>
+        <label class="field">
+          <span class="field-label">当前 6 位动态验证码</span>
+          <input
+            type="text"
+            id="totp-current-input"
+            class="totp-code-input"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            maxlength="7"
+            placeholder="000 000"
+            value="${esc(state.totpCurrentInput)}"
+            autofocus
+          />
+        </label>
+        ${errHtml}`;
+      footHtml = `
+        <button class="btn small" data-auth-cancel-step${state.totpBusy ? " disabled" : ""}>返回</button>
+        <button class="btn small accent" data-auth-verify-current${state.totpBusy ? " disabled" : ""}>
+          ${state.totpBusy ? "核验中…" : "下一步：生成新二维码"}
+        </button>`;
+    } else if (state.totpStep === "scan") {
+      if (!state.totpSetup) {
+        bodyHtml = `<div class="login-loading">正在本地生成二维码…</div>${errHtml}`;
+      } else {
+        const s = state.totpSetup;
+        bodyHtml = `
+          <div class="callout ${s.rotating ? "warn" : "info"}" style="margin-bottom:12px">
+            ${icon("shield")}
+            <div>
+              ${
+                s.rotating
+                  ? "使用<strong>新设备验证器</strong>扫描下方二维码，并输入新生成的 6 位验证码完成换绑；换绑成功后旧设备与旧会话将立即失效。"
+                  : "使用手机验证器（Apple 密码 / 1Password / Google Authenticator 等）扫描下方二维码，然后输入 6 位动态码激活；激活后<strong>旧密码登录将彻底停用</strong>。"
+              }
+            </div>
+          </div>
+          <div class="qr-stage">
+            <div class="qr-card">${s.qrSvg}</div>
+            <div class="qr-secret-row">
+              <span class="field-hint" style="margin:0;flex:none">手动密钥</span>
+              <code class="qr-secret-code">${esc(s.secretFormatted)}</code>
+              <button class="btn xs" data-copy-text="${esc(s.secret)}" data-copy-msg="已复制 TOTP 密钥">${icon("copy")} 复制</button>
+            </div>
+          </div>
+          <label class="field">
+            <span class="field-label">输入验证器显示的 6 位验证码确认绑定</span>
+            <input
+              type="text"
+              id="totp-confirm-input"
+              class="totp-code-input"
+              inputmode="numeric"
+              autocomplete="one-time-code"
+              maxlength="7"
+              placeholder="000 000"
+              value="${esc(state.totpCodeInput)}"
+              autofocus
+            />
+            <span class="field-hint">二维码完全在本机生成，不经过任何外部服务；确认后本次登录自动续期 ${ttlDays} 天。</span>
+          </label>
+          ${errHtml}`;
+        footHtml = `
+          <button class="btn small" data-auth-cancel-step${state.totpBusy ? " disabled" : ""}>取消</button>
+          <button class="btn small accent" data-auth-confirm-totp${state.totpBusy ? " disabled" : ""}>
+            ${state.totpBusy ? "验证中…" : s.rotating ? "验证并完成换绑" : "验证并启用 TOTP"}
+          </button>`;
+      }
+    } else if (auth.totpEnabled) {
+      const enabledDate = auth.totpEnabledAt ? auth.totpEnabledAt.slice(0, 19).replace("T", " ") + " UTC" : "环境变量托管";
+      bodyHtml = `
+        <div class="callout ok">
+          ${icon("check")}
+          <div>
+            <strong>动态口令（TOTP）已启用</strong>，静态管理密码登录已停用。当前免登录有效期为 <strong>${ttlDays} 天</strong>（启用时间：${esc(enabledDate)}）。
+          </div>
+        </div>
+        ${
+          auth.totpManagedByEnv
+            ? `<div class="callout info" style="margin-top:10px">${icon("lock")}<div>当前密钥由环境变量 <code>ADMIN_TOTP_SECRET</code> 托管，如需轮换请修改环境变量并重启服务。</div></div>`
+            : ""
+        }
+        <div class="auth-action-grid">
+          ${
+            auth.totpManagedByEnv
+              ? ""
+              : `<button class="btn small primary" data-auth-start-rotate>${icon("refresh")} 更换验证器</button>`
+          }
+          <button class="btn small" data-auth-revoke-all${state.totpBusy ? " disabled" : ""}>${icon("shield")} 下线其他设备</button>
+          <button class="btn small danger" data-auth-logout${state.totpBusy ? " disabled" : ""}>${icon("logOut")} 退出当前登录</button>
+        </div>
+        <div class="auth-rescue-note">
+          手机丢失或换机无法获取验证码时，SSH 登录服务器执行：<br/>
+          <code>ADMIN_AUTH_FILE=${esc(auth.authFilePath || "/opt/rikkahub-config/data/admin-auth.json")} node server.mjs --reset-totp</code>（或删除该认证文件）并重启服务，即可回退到初始密码重新扫码绑定。
+        </div>
+        ${errHtml}`;
+    } else {
+      bodyHtml = `
+        <div class="callout warn">
+          ${icon("alert")}
+          <div>尚未启用动态口令（TOTP），当前仍使用初始管理密码登录。</div>
+        </div>
+        <div class="auth-action-grid">
+          <button class="btn small accent" data-auth-begin-bind${state.totpBusy ? " disabled" : ""}>${icon("shield")} 生成绑定二维码</button>
+          <button class="btn small danger" data-auth-logout${state.totpBusy ? " disabled" : ""}>${icon("logOut")} 退出当前登录</button>
+        </div>
+        ${errHtml}`;
+    }
+
+    return `
+      <div class="modal-head">
+        <h2>管理后台安全认证</h2>
+        <button class="icon-btn" data-close-modal aria-label="关闭">${icon("x")}</button>
+      </div>
+      <div class="modal-body">${bodyHtml}</div>
+      <div class="modal-foot">${footHtml}</div>`;
+  }
+
   /* ==========================================================================
      MAIN RENDER ORCHESTRATOR
      ========================================================================== */
@@ -2394,6 +2550,14 @@
     $("#n-workspaces").textContent = (state.config.workspaces ?? []).length;
     $("#n-assistants").textContent = (state.config.assistants ?? []).length;
     $("#n-users").textContent = state.users.length;
+
+    const authDot = $("#auth-status-dot");
+    const authLabel = $("#auth-status-label");
+    if (authDot && authLabel) {
+      const enabled = Boolean(state.auth?.totpEnabled);
+      authDot.className = `status-dot ${enabled ? "ok" : "warn"}`;
+      authLabel.textContent = enabled ? "动态口令已启用" : "绑定 TOTP 口令";
+    }
 
     document.querySelectorAll("#nav .nav-item").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.view === state.view);
@@ -2448,10 +2612,12 @@
      API OPERATIONS
      ========================================================================== */
 
-  async function apiJson(url, options) {
-    const res = await fetch(url, options);
+  async function apiJson(url, options = {}) {
+    const headers = { "X-RikkaHub-Admin": "1", ...(options.headers ?? {}) };
+    const res = await fetch(url, { ...options, headers });
     if (res.status === 401) {
-      toast("登录状态已失效，请刷新页面重新验证密码", "err");
+      toast("登录状态已失效，正在返回登录页…", "err");
+      setTimeout(() => location.replace("/"), 500);
       throw new Error("unauthorized");
     }
     const data = await res.json().catch(() => ({}));
@@ -2470,12 +2636,13 @@
       if (!ok) return;
     }
 
-    const [cfgRes, usrRes, sklRes, stRes, logRes] = await Promise.all([
+    const [cfgRes, usrRes, sklRes, stRes, logRes, authRes] = await Promise.all([
       apiJson("/api/config"),
       apiJson("/api/users"),
       apiJson("/api/skills"),
       apiJson("/api/status"),
       apiJson("/api/logs"),
+      apiJson("/api/auth/status"),
     ]);
 
     state.config = cfgRes.data;
@@ -2498,9 +2665,147 @@
     state.installedSkills = sklRes.data.skills ?? [];
     state.status = stRes.data ?? null;
     state.logs = Array.isArray(logRes.data) ? logRes.data : [];
+    state.auth = authRes.data ?? null;
 
     snapshotBaselines();
     renderMain();
+  }
+
+  function resetTotpModalState() {
+    state.totpStep = "idle";
+    state.totpSetup = null;
+    state.totpCodeInput = "";
+    state.totpCurrentInput = "";
+    state.totpBusy = false;
+    state.totpError = "";
+  }
+
+  async function startTotpSetup(currentCode) {
+    state.totpBusy = true;
+    state.totpError = "";
+    renderModal();
+    try {
+      const payload = currentCode ? { currentCode } : {};
+      const res = await apiJson("/api/auth/totp/setup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        state.totpError = res.data.error ?? "生成二维码失败";
+        return;
+      }
+      state.totpSetup = res.data;
+      state.totpStep = "scan";
+      state.totpCodeInput = "";
+      state.totpCurrentInput = "";
+    } catch (error) {
+      if (error.message !== "unauthorized") {
+        state.totpError = `请求失败：${error.message}`;
+      }
+    } finally {
+      state.totpBusy = false;
+      renderModal();
+      document.getElementById("totp-confirm-input")?.focus();
+    }
+  }
+
+  async function openAuthSecurityModal() {
+    resetTotpModalState();
+    state.modal = { type: "auth-security" };
+    if (state.auth && !state.auth.totpEnabled && !state.auth.totpManagedByEnv) {
+      // 尚未绑定时一键直达二维码，省掉中间确认步
+      state.totpStep = "scan";
+      renderModal();
+      await startTotpSetup();
+    } else {
+      renderModal();
+    }
+  }
+
+  async function confirmTotpSetup() {
+    const code = state.totpCodeInput.replace(/\D+/g, "");
+    if (code.length !== 6) {
+      state.totpError = "请输入验证器显示的 6 位数字验证码";
+      renderModal();
+      document.getElementById("totp-confirm-input")?.focus();
+      return;
+    }
+    state.totpBusy = true;
+    state.totpError = "";
+    renderModal();
+    try {
+      const res = await apiJson("/api/auth/totp/confirm", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ code }),
+      });
+      if (!res.ok) {
+        state.totpError = res.data.error ?? "验证失败，请重试";
+        state.totpCodeInput = "";
+        return;
+      }
+      const authRes = await apiJson("/api/auth/status");
+      state.auth = authRes.data ?? state.auth;
+      resetTotpModalState();
+      state.modal = null;
+      renderMain();
+      toast("TOTP 动态口令已启用，旧密码登录已停用", "ok");
+    } catch (error) {
+      if (error.message !== "unauthorized") {
+        state.totpError = `确认失败：${error.message}`;
+      }
+    } finally {
+      state.totpBusy = false;
+      if (state.modal?.type === "auth-security") {
+        renderModal();
+        document.getElementById("totp-confirm-input")?.focus();
+      }
+    }
+  }
+
+  async function revokeAllSessions() {
+    const ok = await confirmDialog({
+      title: "下线所有其他设备？",
+      message: "将立即作废其他浏览器上的已登录会话，当前页面保持登录状态。",
+      confirmText: "全部下线",
+      danger: true,
+    });
+    if (!ok) return;
+    state.totpBusy = true;
+    renderModal();
+    try {
+      const res = await apiJson("/api/auth/revoke-all", { method: "POST" });
+      if (!res.ok) {
+        toast(res.data.error ?? "操作失败", "err");
+        return;
+      }
+      toast("已下线所有其他已登录设备", "ok");
+    } finally {
+      state.totpBusy = false;
+      renderModal();
+    }
+  }
+
+  async function logoutAdmin() {
+    const dirtyInfo = getDirtyInfo();
+    if (dirtyInfo.dirty) {
+      const ok = await confirmDialog({
+        title: "有未发布的更改，确定退出登录？",
+        message: "退出登录会离开当前页面，未发布的修改将丢失。",
+        confirmText: "仍然退出",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    try {
+      await fetch("/api/auth/logout", {
+        method: "POST",
+        headers: { "X-RikkaHub-Admin": "1" },
+      });
+    } finally {
+      location.replace("/");
+    }
   }
 
   async function pollTelemetry() {
@@ -2807,6 +3112,22 @@
       state.newUserName = t.value;
       return;
     }
+    if (t.id === "totp-confirm-input") {
+      const digits = t.value.replace(/\D+/g, "").slice(0, 6);
+      const formatted = digits.length > 3 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : digits;
+      state.totpCodeInput = formatted;
+      t.value = formatted;
+      state.totpError = "";
+      return;
+    }
+    if (t.id === "totp-current-input") {
+      const digits = t.value.replace(/\D+/g, "").slice(0, 6);
+      const formatted = digits.length > 3 ? `${digits.slice(0, 3)} ${digits.slice(3)}` : digits;
+      state.totpCurrentInput = formatted;
+      t.value = formatted;
+      state.totpError = "";
+      return;
+    }
 
     // Skill scan checkboxes
     if (t.dataset.scanToggle) {
@@ -3001,6 +3322,14 @@
     if (e.target.id === "mcp-manual-tool-input" && e.key === "Enter") {
       e.preventDefault();
       document.querySelector("[data-mcp-manual-add]")?.click();
+    }
+    if (e.target.id === "totp-confirm-input" && e.key === "Enter" && !state.totpBusy) {
+      e.preventDefault();
+      confirmTotpSetup();
+    }
+    if (e.target.id === "totp-current-input" && e.key === "Enter" && !state.totpBusy) {
+      e.preventDefault();
+      document.querySelector("[data-auth-verify-current]")?.click();
     }
   });
 
@@ -3510,6 +3839,53 @@
       return;
     }
 
+    // Safety auth / TOTP modal actions
+    if (btn.dataset.openAuthModal !== undefined) {
+      await openAuthSecurityModal();
+      return;
+    }
+    if (btn.dataset.authBeginBind !== undefined) {
+      state.totpStep = "scan";
+      await startTotpSetup();
+      return;
+    }
+    if (btn.dataset.authStartRotate !== undefined) {
+      state.totpStep = "verify-current";
+      state.totpCurrentInput = "";
+      state.totpError = "";
+      renderModal();
+      document.getElementById("totp-current-input")?.focus();
+      return;
+    }
+    if (btn.dataset.authVerifyCurrent !== undefined) {
+      const code = state.totpCurrentInput.replace(/\D+/g, "");
+      if (code.length !== 6) {
+        state.totpError = "请输入当前验证器的 6 位数字验证码";
+        renderModal();
+        document.getElementById("totp-current-input")?.focus();
+        return;
+      }
+      await startTotpSetup(code);
+      return;
+    }
+    if (btn.dataset.authConfirmTotp !== undefined) {
+      await confirmTotpSetup();
+      return;
+    }
+    if (btn.dataset.authCancelStep !== undefined) {
+      resetTotpModalState();
+      renderModal();
+      return;
+    }
+    if (btn.dataset.authRevokeAll !== undefined) {
+      await revokeAllSessions();
+      return;
+    }
+    if (btn.dataset.authLogout !== undefined) {
+      await logoutAdmin();
+      return;
+    }
+
     // User renew / delete
     if (btn.dataset.renewUser) {
       const code = btn.dataset.renewUser;
@@ -3704,6 +4080,12 @@
   });
   $("#btn-copy-endpoint").addEventListener("click", () => {
     copyText($("#endpoint").textContent, "下发地址已复制");
+  });
+  $("#btn-auth-settings").addEventListener("click", () => {
+    openAuthSecurityModal();
+  });
+  $("#btn-logout").addEventListener("click", () => {
+    logoutAdmin();
   });
 
   window.addEventListener("beforeunload", (e) => {

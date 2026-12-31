@@ -17,6 +17,23 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  ADMIN_SESSION_COOKIE,
+  DEFAULT_SESSION_TTL_DAYS,
+  buildClearSessionCookie,
+  buildOtpAuthUri,
+  buildSessionCookie,
+  decodeBase32,
+  formatBase32ForDisplay,
+  generateTotpSecret,
+  isSecureRequest,
+  parseCookies,
+  renderQrSvg,
+  signSessionToken,
+  verifySameOriginCsrf,
+  verifySessionToken,
+  verifyTotpCode,
+} from "./auth.mjs";
+import {
   createSkillStore,
   discoverSkillsFromFiles,
   extractTarGz,
@@ -140,9 +157,23 @@ const TRUSTED_PROXIES = new Set(
 const ADMIN_PASSWORD_PATH = path.resolve(
   process.env.ADMIN_PASSWORD_FILE ?? path.join(path.dirname(CONFIG_PATH), "admin-password.txt"),
 );
+const ADMIN_AUTH_PATH = path.resolve(
+  process.env.ADMIN_AUTH_FILE ?? path.join(path.dirname(CONFIG_PATH), "admin-auth.json"),
+);
+const ENV_TOTP_SECRET = (process.env.ADMIN_TOTP_SECRET ?? "").trim() || null;
+const ADMIN_TOTP_ISSUER = (process.env.ADMIN_TOTP_ISSUER ?? "RikkaHub").trim() || "RikkaHub";
+const ADMIN_TOTP_ACCOUNT = (process.env.ADMIN_TOTP_ACCOUNT ?? "admin").trim() || "admin";
 
-/** 管理页的登录密码，首次启动自动生成并写到 .local/config/admin-password.txt */
+/** 管理页的初始登录密码：仅在尚未启用 TOTP 时生效，启用 TOTP 后彻底停用 */
 let adminPassword = process.env.ADMIN_PASSWORD ?? null;
+/** 管理页持久化认证状态（会话密钥、会话代数、已吊销会话与 TOTP 配置） */
+let adminAuthState = null;
+/** 串行化认证状态写盘，避免同一 30 秒时间步的 TOTP 在并发请求中被重复消费 */
+let authWriteQueue = Promise.resolve();
+/** 后台绑定 TOTP 时的临时待确认密钥（仅驻留内存，确认后才落盘激活） */
+let pendingTotpSetup = null;
+const PENDING_TOTP_TTL_MS = 15 * 60 * 1000;
+const MAX_REVOKED_SESSIONS = 50;
 
 /**
  * 识别码试错次数，防止有人把 6 位码枚举出来。
@@ -166,10 +197,16 @@ const MAX_FAILURE_ENTRIES = 5000;
 /** 全局失败计数：{ count, since } */
 let globalFailures = { count: 0, since: Date.now() };
 
-/** 管理页 Basic Auth 按 IP 限流，防止管理密码被暴力枚举 */
+/**
+ * 管理后台登录限流（同时防单 IP 与分布式多 IP 枚举 6 位 TOTP）：
+ * - 单 IP：15 分钟内连续错 5 次即临时封禁 15 分钟
+ * - 全局：15 分钟内所有来源累计错 15 次即触发全局冷却 15 分钟
+ */
 const adminAuthFailures = new Map();
-const MAX_ADMIN_FAILS_PER_WINDOW = 10;
+const MAX_ADMIN_FAILS_PER_WINDOW = 5;
+const MAX_GLOBAL_ADMIN_FAILS_PER_WINDOW = 15;
 const ADMIN_FAIL_WINDOW_MS = 15 * 60 * 1000;
+let globalAdminAuthFailures = { count: 0, since: Date.now(), until: 0 };
 
 /**
  * 识别码有效期。
@@ -196,6 +233,12 @@ const CODE_HARD_MAX_DAYS = Math.max(
   positiveDays(process.env.CODE_HARD_MAX_DAYS, 365),
   CODE_TTL_DAYS,
 );
+/** 管理后台登录后免重复验证的天数（默认 30 天，支持随时手动退出或下线全部设备） */
+const ADMIN_SESSION_TTL_DAYS = positiveDays(
+  process.env.ADMIN_SESSION_TTL_DAYS,
+  DEFAULT_SESSION_TTL_DAYS,
+);
+const ADMIN_SESSION_TTL_SECONDS = Math.floor(ADMIN_SESSION_TTL_DAYS * 24 * 60 * 60);
 /** 同一用户 lastUsedAt 的写盘间隔，避免每次拉取都落盘 */
 const USAGE_WRITE_INTERVAL_MS = 60 * 60 * 1000;
 
@@ -223,17 +266,173 @@ async function loadAdminPassword() {
   return adminPassword;
 }
 
-/** 管理页和后台接口用 HTTP Basic 认证 */
-function isAuthorized(req) {
-  if (!adminPassword) return false;
-  const header = req.headers.authorization ?? "";
-  if (!header.startsWith("Basic ")) return false;
-  const decoded = Buffer.from(header.slice(6), "base64").toString("utf8");
-  const index = decoded.indexOf(":");
-  const password = index >= 0 ? decoded.slice(index + 1) : "";
-  const given = Buffer.from(password);
-  const expected = Buffer.from(adminPassword);
+function defaultAdminAuth() {
+  return {
+    schemaVersion: 1,
+    sessionSecret: crypto.randomBytes(32).toString("hex"),
+    sessionGeneration: 1,
+    revokedSessions: {},
+    totp: {
+      enabled: false,
+      secret: null,
+      issuer: ADMIN_TOTP_ISSUER,
+      account: ADMIN_TOTP_ACCOUNT,
+      enabledAt: null,
+      lastUsedStep: null,
+    },
+  };
+}
+
+function pruneRevokedSessions(raw, nowMs = Date.now()) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const entries = Object.entries(raw)
+    .filter(([sid, expMs]) => typeof sid === "string" && sid && Number.isFinite(expMs) && expMs > nowMs)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, MAX_REVOKED_SESSIONS);
+  return Object.fromEntries(entries);
+}
+
+function normalizeAdminAuth(raw) {
+  const base = defaultAdminAuth();
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return base;
+  const sessionSecret =
+    typeof raw.sessionSecret === "string" && raw.sessionSecret.length >= 32
+      ? raw.sessionSecret
+      : base.sessionSecret;
+  const sessionGeneration =
+    Number.isInteger(raw.sessionGeneration) && raw.sessionGeneration >= 1
+      ? raw.sessionGeneration
+      : 1;
+  const rawTotp = raw.totp && typeof raw.totp === "object" ? raw.totp : {};
+  const secret =
+    typeof rawTotp.secret === "string" && rawTotp.secret.trim() ? rawTotp.secret.trim().toUpperCase() : null;
+  const enabled = Boolean(rawTotp.enabled && secret);
+  return {
+    schemaVersion: 1,
+    sessionSecret,
+    sessionGeneration,
+    revokedSessions: pruneRevokedSessions(raw.revokedSessions),
+    totp: {
+      enabled,
+      secret: enabled ? secret : null,
+      issuer:
+        typeof rawTotp.issuer === "string" && rawTotp.issuer.trim()
+          ? rawTotp.issuer.trim()
+          : ADMIN_TOTP_ISSUER,
+      account:
+        typeof rawTotp.account === "string" && rawTotp.account.trim()
+          ? rawTotp.account.trim()
+          : ADMIN_TOTP_ACCOUNT,
+      enabledAt: enabled && typeof rawTotp.enabledAt === "string" ? rawTotp.enabledAt : null,
+      lastUsedStep:
+        Number.isInteger(rawTotp.lastUsedStep) && rawTotp.lastUsedStep >= 0
+          ? rawTotp.lastUsedStep
+          : null,
+    },
+  };
+}
+
+async function loadAdminAuth() {
+  if (ENV_TOTP_SECRET) {
+    // 提前校验环境变量里的 Base32 密钥，写错时启动即失败而不是线上永远登不进去
+    decodeBase32(ENV_TOTP_SECRET);
+  }
+  try {
+    const text = await fs.readFile(ADMIN_AUTH_PATH, "utf8");
+    const parsed = JSON.parse(text);
+    const normalized = normalizeAdminAuth(parsed);
+    if (normalized.totp.enabled) {
+      decodeBase32(normalized.totp.secret);
+    }
+    adminAuthState = normalized;
+    return adminAuthState;
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      // 文件存在却损坏时禁止静默回退到无 TOTP 状态，避免安全降级
+      throw new Error(`读取管理认证文件失败（${ADMIN_AUTH_PATH}）：${error.message}`);
+    }
+    const fresh = defaultAdminAuth();
+    await writeJsonAtomic(ADMIN_AUTH_PATH, fresh);
+    adminAuthState = fresh;
+    return adminAuthState;
+  }
+}
+
+function updateAuthSerialized(mutator) {
+  const run = authWriteQueue.then(async () => {
+    const current = adminAuthState ?? (await loadAdminAuth());
+    const draft = JSON.parse(JSON.stringify(current));
+    const result = await mutator(draft);
+    if (result && result.persist) {
+      const normalized = normalizeAdminAuth(draft);
+      await writeJsonAtomic(ADMIN_AUTH_PATH, normalized);
+      adminAuthState = normalized;
+    }
+    return result;
+  });
+  authWriteQueue = run.catch(() => {});
+  return run;
+}
+
+function isTotpActive() {
+  return Boolean(ENV_TOTP_SECRET || (adminAuthState?.totp?.enabled && adminAuthState?.totp?.secret));
+}
+
+function activeTotpSecret() {
+  if (ENV_TOTP_SECRET) return ENV_TOTP_SECRET;
+  return adminAuthState?.totp?.enabled ? adminAuthState.totp.secret : null;
+}
+
+function verifyStaticPassword(inputPassword) {
+  if (!adminPassword || typeof inputPassword !== "string") return false;
+  const given = Buffer.from(inputPassword, "utf8");
+  const expected = Buffer.from(adminPassword, "utf8");
   return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+}
+
+function authenticateAdminSession(req, nowMs = Date.now()) {
+  if (!adminAuthState) return null;
+  const cookies = parseCookies(req.headers.cookie);
+  const token = cookies[ADMIN_SESSION_COOKIE];
+  if (!token) return null;
+  const verified = verifySessionToken(token, adminAuthState.sessionSecret, {
+    expectedGen: adminAuthState.sessionGeneration,
+    revokedSessions: adminAuthState.revokedSessions,
+    nowMs,
+  });
+  if (!verified.valid) return null;
+  // TOTP 一旦启用（包含通过环境变量启用），旧密码签发的会话立即失效
+  if (isTotpActive() && verified.payload.m !== "totp") {
+    return null;
+  }
+  return verified.payload;
+}
+
+function issueSessionCookie(req, method, nowMs = Date.now()) {
+  const iat = Math.floor(nowMs / 1000);
+  const exp = iat + ADMIN_SESSION_TTL_SECONDS;
+  const sid = crypto.randomBytes(16).toString("hex");
+  const token = signSessionToken(
+    { sid, gen: adminAuthState.sessionGeneration, method, iat, exp },
+    adminAuthState.sessionSecret,
+  );
+  return {
+    sid,
+    cookie: buildSessionCookie(token, {
+      maxAgeSeconds: ADMIN_SESSION_TTL_SECONDS,
+      secure: isSecureRequest(req, TRUSTED_PROXIES),
+    }),
+  };
+}
+
+function globalAdminFailureState(now = Date.now()) {
+  if (
+    (globalAdminAuthFailures.until && globalAdminAuthFailures.until <= now) ||
+    (!globalAdminAuthFailures.until && now - globalAdminAuthFailures.since > ADMIN_FAIL_WINDOW_MS)
+  ) {
+    globalAdminAuthFailures = { count: 0, since: now, until: 0 };
+  }
+  return globalAdminAuthFailures;
 }
 
 function adminFailureState(ip, now = Date.now()) {
@@ -250,12 +449,18 @@ function adminFailureState(ip, now = Date.now()) {
 }
 
 function isAdminRateLimited(ip, now = Date.now()) {
+  const globalState = globalAdminFailureState(now);
+  if (globalState.until && globalState.until > now) return true;
   const state = adminFailureState(ip, now);
   return Boolean(state && state.until && state.until > now);
 }
 
-/** 记一次管理密码试错，返回是否仍在限额内（false 表示已被临时封禁） */
+/** 记一次管理登录试错，返回是否仍在限额内（false 表示单 IP 或全局已被临时封禁） */
 function chargeAdminAuthFailure(ip, now = Date.now()) {
+  const globalState = globalAdminFailureState(now);
+  if (globalState.until && globalState.until > now) {
+    return false;
+  }
   const state = adminFailureState(ip, now) ?? { count: 0, since: now, until: 0 };
   if (state.until && state.until > now) {
     adminAuthFailures.set(ip, state);
@@ -264,6 +469,10 @@ function chargeAdminAuthFailure(ip, now = Date.now()) {
   state.count += 1;
   if (state.count >= MAX_ADMIN_FAILS_PER_WINDOW) {
     state.until = now + ADMIN_FAIL_WINDOW_MS;
+  }
+  globalState.count += 1;
+  if (globalState.count >= MAX_GLOBAL_ADMIN_FAILS_PER_WINDOW) {
+    globalState.until = now + ADMIN_FAIL_WINDOW_MS;
   }
   if (adminAuthFailures.size >= MAX_FAILURE_ENTRIES && !adminAuthFailures.has(ip)) {
     for (const [key, value] of adminAuthFailures) {
@@ -279,11 +488,16 @@ function chargeAdminAuthFailure(ip, now = Date.now()) {
     }
   }
   adminAuthFailures.set(ip, state);
-  return state.until === 0;
+  return state.until === 0 && globalState.until === 0;
 }
 
 function clearAdminAuthFailure(ip) {
   adminAuthFailures.delete(ip);
+}
+
+function resetAdminAuthFailures() {
+  adminAuthFailures.clear();
+  globalAdminAuthFailures = { count: 0, since: Date.now(), until: 0 };
 }
 
 /**
@@ -1558,12 +1772,13 @@ async function fetchMcpToolsViaSse(sseUrl, headerMap, signal) {
   }
 }
 
-function sendJson(res, status, body) {
+function sendJson(res, status, body, extraHeaders = {}) {
   const text = JSON.stringify(body, null, 2);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(text),
     "Cache-Control": "no-store",
+    ...extraHeaders,
   });
   res.end(text);
 }
@@ -1761,49 +1976,324 @@ const server = http.createServer(async (req, res) => {
   let logUserCode = null;
 
   try {
-    // 图标随便看；下发接口（配置与技能包）用识别码鉴权；其余（管理页、后台接口）都要密码
+    // 静态外观资源不涉密（登录页也复用）；下发接口走 6 位用户识别码鉴权；其余管理页和接口走会话 Cookie 鉴权
     const isPublicAsset =
-      url.pathname === "/logo.png" || url.pathname === "/favicon.ico";
+      url.pathname === "/logo.png" ||
+      url.pathname === "/favicon.ico" ||
+      url.pathname === "/app.css";
     const isSkillDownload =
       req.method === "GET" && url.pathname.startsWith("/skills/") && url.pathname.endsWith(".zip");
     const isClientEndpoint = url.pathname === "/rikkahub.json" || isSkillDownload;
+    const isEntryPage = req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html");
+    const isPublicAuthRoute =
+      (req.method === "GET" && url.pathname === "/api/auth/status") ||
+      (req.method === "POST" && (url.pathname === "/api/auth/login" || url.pathname === "/api/auth/logout"));
+
     if (isClientEndpoint) {
       logKind = "client";
       const rawCode = (url.searchParams.get("user") ?? "").trim();
       if (USER_CODE_PATTERN.test(rawCode)) logUserCode = rawCode;
     }
-    if (!isPublicAsset && !isClientEndpoint) {
-      if (isAdminRateLimited(ip)) {
-        status = 429;
-        sendJson(res, 429, { error: "管理密码试错次数过多，请稍后再试" });
-        return;
-      }
-      if (!isAuthorized(req)) {
-        // 仅在客户端实际提交了凭据时计入试错次数，避免浏览器首次弹出登录框被误算
-        if (req.headers.authorization && !chargeAdminAuthFailure(ip)) {
-          status = 429;
-          sendJson(res, 429, { error: "管理密码试错次数过多，请稍后再试" });
-          return;
-        }
+
+    const adminSession = !isClientEndpoint && !isPublicAsset ? authenticateAdminSession(req) : null;
+
+    if (!isPublicAsset && !isClientEndpoint && !isEntryPage && !isPublicAuthRoute) {
+      if (!adminSession) {
         status = 401;
-        res.writeHead(401, {
-          "WWW-Authenticate": 'Basic realm="RikkaHub Config", charset="UTF-8"',
-          "Content-Type": "text/plain; charset=utf-8",
-        });
-        res.end("需要登录");
+        sendJson(res, 401, { error: "请先登录管理后台" });
         return;
       }
-      clearAdminAuthFailure(ip);
+      const csrf = verifySameOriginCsrf(req);
+      if (!csrf.ok) {
+        status = 403;
+        failure = csrf.error;
+        sendJson(res, 403, { error: csrf.error });
+        return;
+      }
     }
 
-    if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
-      const html = await fs.readFile(path.join(HERE, "index.html"), "utf8");
+    if (isEntryPage) {
+      // 未登录时只下发轻量的独立登录页，不暴露控制台主脚本 app.js
+      const filename = adminSession ? "index.html" : "login.html";
+      const html = await fs.readFile(path.join(HERE, filename), "utf8");
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Content-Length": Buffer.byteLength(html),
         "Cache-Control": "no-store",
+        "X-Frame-Options": "DENY",
+        "X-Content-Type-Options": "nosniff",
       });
       res.end(html);
+    } else if (req.method === "GET" && url.pathname === "/api/auth/status") {
+      const totpEnabled = isTotpActive();
+      if (!adminSession) {
+        sendJson(res, 200, {
+          authenticated: false,
+          mode: totpEnabled ? "totp" : "password",
+          sessionTtlDays: ADMIN_SESSION_TTL_DAYS,
+        });
+      } else {
+        sendJson(res, 200, {
+          authenticated: true,
+          mode: totpEnabled ? "totp" : "password",
+          totpEnabled,
+          totpManagedByEnv: Boolean(ENV_TOTP_SECRET),
+          totpEnabledAt: ENV_TOTP_SECRET ? null : (adminAuthState?.totp?.enabledAt ?? null),
+          loginMethod: adminSession.m,
+          sessionTtlDays: ADMIN_SESSION_TTL_DAYS,
+          authFilePath: ADMIN_AUTH_PATH,
+        });
+      }
+    } else if (req.method === "POST" && url.pathname === "/api/auth/login") {
+      const csrf = verifySameOriginCsrf(req);
+      if (!csrf.ok) {
+        status = 403;
+        failure = csrf.error;
+        sendJson(res, 403, { error: csrf.error });
+        return;
+      }
+      if (isAdminRateLimited(ip)) {
+        status = 429;
+        failure = "登录试错次数过多";
+        sendJson(res, 429, { error: "登录试错次数过多，请 15 分钟后再试" });
+        return;
+      }
+      const body = await readBody(req, 8 * 1024);
+      let parsed;
+      try {
+        parsed = JSON.parse(body || "{}");
+      } catch {
+        status = 400;
+        sendJson(res, 400, { error: "请求体格式无效" });
+        return;
+      }
+      if (isTotpActive()) {
+        const rawCode = typeof parsed?.code === "string" ? parsed.code : "";
+        const outcome = await updateAuthSerialized((draft) => {
+          const secret = ENV_TOTP_SECRET ?? draft.totp.secret;
+          const minStep = draft.totp.lastUsedStep ?? -Infinity;
+          const check = verifyTotpCode(secret, rawCode, { minStep });
+          if (!check.valid) return { ok: false, persist: false };
+          draft.totp.lastUsedStep = check.step;
+          return { ok: true, persist: true };
+        });
+        if (!outcome.ok) {
+          const withinLimit = chargeAdminAuthFailure(ip);
+          status = withinLimit ? 401 : 429;
+          failure = withinLimit ? "TOTP 验证失败" : "TOTP 试错触发封禁";
+          sendJson(res, status, {
+            error: withinLimit
+              ? "动态验证码错误或已使用，请核对手机时间或等待下一个 30 秒周期"
+              : "登录试错次数过多，请 15 分钟后再试",
+          });
+          return;
+        }
+        clearAdminAuthFailure(ip);
+        const { cookie } = issueSessionCookie(req, "totp");
+        sendJson(
+          res,
+          200,
+          { ok: true, mode: "totp", sessionTtlDays: ADMIN_SESSION_TTL_DAYS },
+          { "Set-Cookie": cookie },
+        );
+      } else {
+        const rawPassword = typeof parsed?.password === "string" ? parsed.password : "";
+        if (!verifyStaticPassword(rawPassword)) {
+          const withinLimit = chargeAdminAuthFailure(ip);
+          status = withinLimit ? 401 : 429;
+          failure = withinLimit ? "初始密码错误" : "初始密码试错触发封禁";
+          sendJson(res, status, {
+            error: withinLimit ? "管理密码错误" : "登录试错次数过多，请 15 分钟后再试",
+          });
+          return;
+        }
+        clearAdminAuthFailure(ip);
+        const { cookie } = issueSessionCookie(req, "password");
+        sendJson(
+          res,
+          200,
+          { ok: true, mode: "password", sessionTtlDays: ADMIN_SESSION_TTL_DAYS },
+          { "Set-Cookie": cookie },
+        );
+      }
+    } else if (req.method === "POST" && url.pathname === "/api/auth/logout") {
+      const csrf = verifySameOriginCsrf(req);
+      if (!csrf.ok) {
+        status = 403;
+        failure = csrf.error;
+        sendJson(res, 403, { error: csrf.error });
+        return;
+      }
+      if (adminSession) {
+        if (pendingTotpSetup && pendingTotpSetup.sessionSid === adminSession.sid) {
+          pendingTotpSetup = null;
+        }
+        await updateAuthSerialized((draft) => {
+          draft.revokedSessions = pruneRevokedSessions(draft.revokedSessions);
+          draft.revokedSessions[adminSession.sid] = adminSession.exp * 1000;
+          return { persist: true };
+        });
+      }
+      sendJson(
+        res,
+        200,
+        { ok: true },
+        { "Set-Cookie": buildClearSessionCookie({ secure: isSecureRequest(req, TRUSTED_PROXIES) }) },
+      );
+    } else if (req.method === "POST" && url.pathname === "/api/auth/totp/setup") {
+      if (ENV_TOTP_SECRET) {
+        status = 400;
+        sendJson(res, 400, { error: "当前 TOTP 密钥由环境变量 ADMIN_TOTP_SECRET 托管，无法在页面修改" });
+        return;
+      }
+      const rotating = isTotpActive();
+      if (rotating) {
+        // 已启用状态下更换验证器，先要求输入一次当前有效动态码，防止无人值守浏览器被趁机换绑
+        if (isAdminRateLimited(ip)) {
+          status = 429;
+          sendJson(res, 429, { error: "验证试错次数过多，请 15 分钟后再试" });
+          return;
+        }
+        const body = await readBody(req, 8 * 1024);
+        let parsed;
+        try {
+          parsed = JSON.parse(body || "{}");
+        } catch {
+          status = 400;
+          sendJson(res, 400, { error: "请求体格式无效" });
+          return;
+        }
+        const currentCode = typeof parsed?.currentCode === "string" ? parsed.currentCode : "";
+        const outcome = await updateAuthSerialized((draft) => {
+          const check = verifyTotpCode(draft.totp.secret, currentCode, {
+            minStep: draft.totp.lastUsedStep ?? -Infinity,
+          });
+          if (!check.valid) return { ok: false, persist: false };
+          draft.totp.lastUsedStep = check.step;
+          return { ok: true, persist: true };
+        });
+        if (!outcome.ok) {
+          const withinLimit = chargeAdminAuthFailure(ip);
+          status = withinLimit ? 400 : 429;
+          sendJson(res, status, {
+            error: withinLimit
+              ? "当前动态验证码错误或已使用，无法发起换绑"
+              : "验证试错次数过多，请 15 分钟后再试",
+          });
+          return;
+        }
+        clearAdminAuthFailure(ip);
+      }
+      const secret = generateTotpSecret();
+      const otpauthUri = buildOtpAuthUri({
+        secret,
+        issuer: ADMIN_TOTP_ISSUER,
+        account: ADMIN_TOTP_ACCOUNT,
+      });
+      const qrSvg = renderQrSvg(otpauthUri);
+      pendingTotpSetup = {
+        secret,
+        issuer: ADMIN_TOTP_ISSUER,
+        account: ADMIN_TOTP_ACCOUNT,
+        createdAt: Date.now(),
+        sessionSid: adminSession.sid,
+      };
+      sendJson(res, 200, {
+        secret,
+        secretFormatted: formatBase32ForDisplay(secret),
+        otpauthUri,
+        qrSvg,
+        issuer: ADMIN_TOTP_ISSUER,
+        account: ADMIN_TOTP_ACCOUNT,
+        expiresInSeconds: Math.floor(PENDING_TOTP_TTL_MS / 1000),
+        rotating,
+      });
+    } else if (req.method === "POST" && url.pathname === "/api/auth/totp/confirm") {
+      if (ENV_TOTP_SECRET) {
+        status = 400;
+        sendJson(res, 400, { error: "当前 TOTP 密钥由环境变量 ADMIN_TOTP_SECRET 托管" });
+        return;
+      }
+      if (isAdminRateLimited(ip)) {
+        status = 429;
+        sendJson(res, 429, { error: "验证试错次数过多，请 15 分钟后再试" });
+        return;
+      }
+      if (
+        !pendingTotpSetup ||
+        pendingTotpSetup.sessionSid !== adminSession.sid ||
+        Date.now() - pendingTotpSetup.createdAt > PENDING_TOTP_TTL_MS
+      ) {
+        pendingTotpSetup = null;
+        status = 400;
+        sendJson(res, 400, { error: "二维码已过期，请重新生成后再扫码确认" });
+        return;
+      }
+      const body = await readBody(req, 8 * 1024);
+      let parsed;
+      try {
+        parsed = JSON.parse(body || "{}");
+      } catch {
+        status = 400;
+        sendJson(res, 400, { error: "请求体格式无效" });
+        return;
+      }
+      // 读取请求体后再复核一次 pendingTotpSetup，避免并发请求竞态解引用空值
+      if (
+        !pendingTotpSetup ||
+        pendingTotpSetup.sessionSid !== adminSession.sid ||
+        Date.now() - pendingTotpSetup.createdAt > PENDING_TOTP_TTL_MS
+      ) {
+        pendingTotpSetup = null;
+        status = 400;
+        sendJson(res, 400, { error: "二维码已过期，请重新生成后再扫码确认" });
+        return;
+      }
+      const code = typeof parsed?.code === "string" ? parsed.code : "";
+      const check = verifyTotpCode(pendingTotpSetup.secret, code);
+      if (!check.valid) {
+        const withinLimit = chargeAdminAuthFailure(ip);
+        status = withinLimit ? 400 : 429;
+        sendJson(res, status, {
+          error: withinLimit
+            ? "6 位验证码不匹配，请核对手机验证器时间并重试"
+            : "验证试错次数过多，请 15 分钟后再试",
+        });
+        return;
+      }
+      clearAdminAuthFailure(ip);
+      const pending = pendingTotpSetup;
+      pendingTotpSetup = null;
+      const enabledAt = new Date().toISOString();
+      await updateAuthSerialized((draft) => {
+        draft.totp = {
+          enabled: true,
+          secret: pending.secret,
+          issuer: pending.issuer,
+          account: pending.account,
+          enabledAt,
+          lastUsedStep: check.step,
+        };
+        // 激活或换绑后递增会话代数，立即作废所有旧密码会话与旧设备 Cookie
+        draft.sessionGeneration += 1;
+        draft.revokedSessions = {};
+        return { persist: true };
+      });
+      const { cookie } = issueSessionCookie(req, "totp");
+      sendJson(
+        res,
+        200,
+        { ok: true, totpEnabled: true, totpEnabledAt: enabledAt },
+        { "Set-Cookie": cookie },
+      );
+    } else if (req.method === "POST" && url.pathname === "/api/auth/revoke-all") {
+      await updateAuthSerialized((draft) => {
+        draft.sessionGeneration += 1;
+        draft.revokedSessions = {};
+        return { persist: true };
+      });
+      const { cookie } = issueSessionCookie(req, adminSession.m);
+      sendJson(res, 200, { ok: true }, { "Set-Cookie": cookie });
     } else if (req.method === "GET" && (url.pathname === "/app.css" || url.pathname === "/app.js")) {
       const filename = url.pathname.slice(1);
       const content = await fs.readFile(path.join(HERE, filename), "utf8");
@@ -1955,6 +2445,8 @@ const server = http.createServer(async (req, res) => {
         expiredUserCount,
         expiringSoonUserCount,
         revokedCodeCount: revokedCodes.length,
+        totpEnabled: isTotpActive(),
+        adminSessionTtlDays: ADMIN_SESSION_TTL_DAYS,
         ...rateLimitSnapshot(),
       });
     } else if (req.method === "POST" && url.pathname === "/api/mcp/test") {
@@ -2687,30 +3179,65 @@ const generatedPassword = !process.env.ADMIN_PASSWORD && !adminPassword;
 // 直接 `node server.mjs` 时才监听端口；被测试 import 时只导出纯函数，不启动服务
 const isEntryPoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
+if (isEntryPoint && process.argv.includes("--reset-totp")) {
+  // 手机丢失或换机时的 SSH 救急命令：清空 TOTP 绑定并作废所有旧会话，回退到初始密码登录
+  await loadAdminAuth();
+  await updateAuthSerialized((draft) => {
+    draft.totp = {
+      enabled: false,
+      secret: null,
+      issuer: ADMIN_TOTP_ISSUER,
+      account: ADMIN_TOTP_ACCOUNT,
+      enabledAt: null,
+      lastUsedStep: null,
+    };
+    draft.sessionGeneration += 1;
+    draft.revokedSessions = {};
+    return { persist: true };
+  });
+  console.log(`已重置 TOTP 绑定并下线全部会话（${ADMIN_AUTH_PATH}），重启服务后可使用初始密码重新登录绑定。`);
+  process.exit(0);
+}
+
 if (isEntryPoint) {
-  await loadAdminPassword();
+  await loadAdminAuth();
+  if (!isTotpActive()) {
+    await loadAdminPassword();
+  }
   await syncPublishedSkillsForConfig(await readConfig()).catch((error) => {
     log({ level: "error", message: `启动同步已下发技能目录失败：${error.message}` });
   });
   server.listen(PORT, HOST, () => {
+    const actualPort = server.address()?.port ?? PORT;
     const addresses = Object.values(os.networkInterfaces())
       .flat()
       .filter((item) => item && item.family === "IPv4" && !item.internal)
       .map((item) => item.address);
     console.log("远程配置后台已启动");
-    console.log(`  管理页:   http://127.0.0.1:${PORT}/`);
-    // 输出重定向到文件（launchd、nohup）时不打密码：日志文件是 644 的，密码只留在 600 的密码文件里
-    console.log(
-      process.stdout.isTTY ? `  登录密码: ${adminPassword}` : `  登录密码: 见 ${ADMIN_PASSWORD_PATH}`,
-    );
-    if (generatedPassword) {
-      console.log(`            （已保存到 ${ADMIN_PASSWORD_PATH}）`);
+    console.log(`  管理页:   http://127.0.0.1:${actualPort}/`);
+    if (isTotpActive()) {
+      console.log(
+        `  登录方式: 动态口令 TOTP（已启用，旧密码已停用；免登录 ${ADMIN_SESSION_TTL_DAYS} 天）`,
+      );
+      if (ENV_TOTP_SECRET) {
+        console.log("            （密钥来自环境变量 ADMIN_TOTP_SECRET）");
+      }
+    } else {
+      console.log("  登录方式: 初始密码（登录后建议在后台绑定 TOTP 动态口令）");
+      // 输出重定向到文件（launchd、nohup）时不打密码：日志文件是 644 的，密码只留在 600 的密码文件里
+      console.log(
+        process.stdout.isTTY ? `  初始密码: ${adminPassword}` : `  初始密码: 见 ${ADMIN_PASSWORD_PATH}`,
+      );
+      if (generatedPassword) {
+        console.log(`            （已保存到 ${ADMIN_PASSWORD_PATH}）`);
+      }
     }
-    console.log(`  下发地址: http://127.0.0.1:${PORT}/rikkahub.json`);
+    console.log(`  下发地址: http://127.0.0.1:${actualPort}/rikkahub.json`);
     for (const address of addresses) {
-      console.log(`  局域网:   http://${address}:${PORT}/rikkahub.json`);
+      console.log(`  局域网:   http://${address}:${actualPort}/rikkahub.json`);
     }
     console.log(`  配置文件: ${CONFIG_PATH}`);
+    console.log(`  认证文件: ${ADMIN_AUTH_PATH}`);
     console.log(`  技能目录: ${SKILLS_DIR}`);
     console.log("按 Ctrl+C 停止");
     if (process.env.TRUST_PROXY && !process.env.TRUSTED_PROXIES) {
@@ -2744,6 +3271,7 @@ export {
   normalizeMcpServers,
   rateLimitSnapshot,
   readUsers,
+  resetAdminAuthFailures,
   resolveRemoteDir,
   sanitize,
   sanitizeWorkspace,
@@ -2754,6 +3282,7 @@ export {
   validate,
   KEY_PATTERN,
   MAX_ADMIN_FAILS_PER_WINDOW,
+  MAX_GLOBAL_ADMIN_FAILS_PER_WINDOW,
   MAX_GLOBAL_FAILS_PER_HOUR,
   USER_CODE_PATTERN,
   CODE_TTL_DAYS,

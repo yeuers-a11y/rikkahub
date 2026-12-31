@@ -21,10 +21,12 @@ import {
   KEY_PATTERN,
   maskSensitiveConfig,
   MAX_ADMIN_FAILS_PER_WINDOW,
+  MAX_GLOBAL_ADMIN_FAILS_PER_WINDOW,
   MAX_GLOBAL_FAILS_PER_HOUR,
   chargeInvalidAttempt,
   normalizeMcpUrl,
   normalizeMcpServers,
+  resetAdminAuthFailures,
   resolveRemoteDir,
   sanitize,
   slugify,
@@ -528,7 +530,8 @@ test("normalizeMcpServers 只动 url 字段", () => {
   assert.deepEqual(servers[1], { key: "b" });
 });
 
-test("管理页 Basic Auth 连续输错达到阈值后会触发 IP 临时封禁，登录成功后清除计数", () => {
+test("管理页登录连续输错达到阈值后会触发 IP 临时封禁，且跨 IP 累计达到全局上限会触发全局冷却", () => {
+  resetAdminAuthFailures();
   const ip = "admin-test-ip";
   const t0 = Date.parse("2026-01-01T00:00:00.000Z");
   assert.equal(isAdminRateLimited(ip, t0), false);
@@ -536,14 +539,23 @@ test("管理页 Basic Auth 连续输错达到阈值后会触发 IP 临时封禁�
     assert.equal(chargeAdminAuthFailure(ip, t0), true);
     assert.equal(isAdminRateLimited(ip, t0), false);
   }
-  // 第 MAX_ADMIN_FAILS_PER_WINDOW 次触发封禁
+  // 第 MAX_ADMIN_FAILS_PER_WINDOW 次触发单 IP 封禁
   assert.equal(chargeAdminAuthFailure(ip, t0), false);
   assert.equal(isAdminRateLimited(ip, t0), true);
-  // 别的 IP 不受影响
+  // 别的 IP 暂不受影响
   assert.equal(isAdminRateLimited("admin-other-ip", t0), false);
   // 清除后恢复正常
   clearAdminAuthFailure(ip);
   assert.equal(isAdminRateLimited(ip, t0), false);
+
+  // 多 IP 分布式暴力枚举达到全局上限后，全新 IP 也会被统一冷却拦截
+  resetAdminAuthFailures();
+  for (let i = 0; i < MAX_GLOBAL_ADMIN_FAILS_PER_WINDOW - 1; i++) {
+    assert.equal(chargeAdminAuthFailure(`dist-ip-${i}`, t0), true);
+  }
+  assert.equal(chargeAdminAuthFailure("dist-ip-last", t0), false);
+  assert.equal(isAdminRateLimited("clean-ip-never-seen", t0), true);
+  resetAdminAuthFailures();
 });
 
 // 放在最后：会把全局失败预算打满
