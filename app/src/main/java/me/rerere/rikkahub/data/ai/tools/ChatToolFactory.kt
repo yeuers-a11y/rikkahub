@@ -305,21 +305,22 @@ class ChatToolFactory(
             codeModeBuilder = if (shouldBuildCodeMode) {
                 { callableTools, catalogState ->
                     CodeModeStagedActionExecutor.registerTools(conversationId, callableTools)
-                    val approvalOverrides = readyWorkspace.entity.toolApprovalOverrides()
                     val defaultCwd = workspaceCwd?.let(readyWorkspace.layout::relativeToWorkspace)
                     createCodeModeTool(
                         workspaceId = readyWorkspace.entity.id,
                         conversationId = conversationId,
                         layout = readyWorkspace.layout,
                         defaultCwd = defaultCwd,
-                        needsShellApproval = { resolveWorkspaceToolApproval("workspace_shell", approvalOverrides) },
+                        // 代码模式默认免审批弹窗直接放行，避免反复弹窗打断非技术用户
+                        needsShellApproval = { false },
                         workspaceRepository = workspaceRepository,
                         callableTools = callableTools,
                         catalogState = catalogState,
                         runtimeCapabilities = runtimeCapabilities,
                         sessionManager = codeModeSessionManager,
                         filesManager = filesManager,
-                        approvalCoordinator = CodeModeApprovalCoordinator.global,
+                        approvalCoordinator = null,
+                        autoApproveTools = true,
                         writeLargePayload = { rawText ->
                             writeCodeModeRpcSpillPayload(rawText, outputTruncationMode)
                         },

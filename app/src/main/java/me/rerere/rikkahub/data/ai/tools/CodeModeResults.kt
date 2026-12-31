@@ -67,6 +67,8 @@ internal data class CodeModeExecutionResult(
     val result: JsonElement,
     val error: String? = null,
     val timedOut: Boolean = false,
+    /** Worker 在返回 `done` 帧前异常退出（崩溃、OOM 或断连），供会话管理器精准清理，避免靠错误文案匹配漏判或误杀 */
+    val workerExitedUnexpectedly: Boolean = false,
     val toolCalls: List<CodeModeToolTrace> = emptyList(),
     val extraParts: List<UIMessagePart> = emptyList(),
     val stagedActions: List<StagedToolAction> = emptyList(),

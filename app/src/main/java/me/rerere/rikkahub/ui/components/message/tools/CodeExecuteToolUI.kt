@@ -37,6 +37,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -59,6 +60,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
+import me.rerere.ai.ui.CodeModeEmittedMediaMetadata
 import me.rerere.ai.ui.CodeModeMetadata
 import me.rerere.ai.ui.CodeModeToolTraceItem
 import me.rerere.ai.ui.UIMessagePart
@@ -76,6 +78,7 @@ import me.rerere.rikkahub.data.ai.tools.PendingCodeModeApproval
 import me.rerere.rikkahub.data.ai.tools.StagedActionExecutionItemState
 import me.rerere.rikkahub.data.ai.tools.StagedToolAction
 import me.rerere.rikkahub.data.ai.tools.formatDisplayToolName
+import me.rerere.rikkahub.data.ai.tools.reconcileStagedActionCheckedStates
 import me.rerere.rikkahub.ui.components.message.DeliveredWorkspaceFile
 import me.rerere.rikkahub.ui.components.message.DeliveredWorkspaceFileCard
 import me.rerere.rikkahub.ui.components.message.resolveMimeType
@@ -523,18 +526,11 @@ internal fun CodeModeDeliverablesSection(
             ?.mapNotNull { it as? JsonObject }
             .orEmpty()
     }
-    val imageCaptions = remember(emittedMeta) {
-        emittedMeta
-            .filter { it["kind"]?.jsonPrimitiveOrNull?.contentOrNull == "image" }
-            .map { it["caption"]?.jsonPrimitiveOrNull?.contentOrNull }
+    val imageCaptions = remember(images, emittedMeta) {
+        resolveEmittedImageCaptions(images, emittedMeta)
     }
     val filePathsByName = remember(emittedMeta) {
-        emittedMeta
-            .filter { it["kind"]?.jsonPrimitiveOrNull?.contentOrNull == "file" }
-            .associate {
-                it["fileName"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty() to
-                    it["path"]?.jsonPrimitiveOrNull?.contentOrNull
-            }
+        resolveEmittedFilePaths(emittedMeta)
     }
     val stagedActions = remember(outputJson) { parseStagedActionsFromJson(outputJson) }
 
@@ -568,12 +564,14 @@ internal fun CodeModeDeliverablesSection(
 
         documents.forEach { doc ->
             val fileName = doc.fileName.ifBlank { "file" }
+            val resolvedWorkspacePath = doc.metadataAs<CodeModeEmittedMediaMetadata>()?.workspacePath
+                ?: filePathsByName[fileName]
             val info = DeliveredWorkspaceFile(
                 fileName = fileName,
                 mimeType = resolveMimeType(fileName, doc.mime),
                 sizeBytes = null,
                 localUri = doc.url.takeIf { it.isNotBlank() },
-                workspacePath = filePathsByName[fileName],
+                workspacePath = resolvedWorkspacePath,
             )
             DeliveredWorkspaceFileCard(
                 fileInfo = info,
@@ -601,21 +599,36 @@ internal fun StagedActionsPanel(
     actions: List<StagedToolAction>,
     modifier: Modifier = Modifier,
 ) {
+    val initialExecStates = remember(batchKey) {
+        CodeModeStagedActionExecutor.currentStatesFor(batchKey)
+    }
     val execStates by remember(batchKey) {
         CodeModeStagedActionExecutor.stateFlowFor(batchKey)
-    }.collectAsState(initial = emptyMap())
+    }.collectAsState(initial = initialExecStates)
     // 执行在应用级作用域里进行，离开页面再回来也要能看到还在执行，避免重复点击
     val running by remember(batchKey) {
         CodeModeStagedActionExecutor.runningFlowFor(batchKey)
     }.collectAsState(initial = false)
 
-    // 结果未知（上次执行被中断）的条目默认不勾选，需要用户确认没生效后手动勾选重试
+    // 记录用户主动改过的勾选项；未主动改选的 INTERRUPTED 条目会在状态异步加载完后自动取消勾选
+    val userToggled = remember(batchKey) { mutableSetOf<Int>() }
     val checkedMap = remember(batchKey, actions) {
         mutableStateMapOf<Int, Boolean>().apply {
-            actions.forEach {
-                put(it.index, execStates[it.index]?.status != StagedActionExecutionItemState.Status.INTERRUPTED)
-            }
+            reconcileStagedActionCheckedStates(
+                actions = actions,
+                execStates = execStates,
+                checkedMap = this,
+                userToggled = userToggled,
+            )
         }
+    }
+    LaunchedEffect(batchKey, actions, execStates) {
+        reconcileStagedActionCheckedStates(
+            actions = actions,
+            execStates = execStates,
+            checkedMap = checkedMap,
+            userToggled = userToggled,
+        )
     }
     val expandedMap = remember(batchKey) { mutableStateMapOf<Int, Boolean>() }
 
@@ -677,7 +690,10 @@ internal fun StagedActionsPanel(
                     ) {
                         Checkbox(
                             checked = checkedMap[action.index] == true,
-                            onCheckedChange = { checkedMap[action.index] = it },
+                            onCheckedChange = { checked ->
+                                userToggled.add(action.index)
+                                checkedMap[action.index] = checked
+                            },
                             enabled = !running && !isSucceeded,
                         )
                         Column(modifier = Modifier.weight(1f)) {
@@ -873,4 +889,40 @@ internal fun CodeModeLiveApprovalDialog(
             }
         },
     )
+}
+
+/**
+ * 从 `emittedFiles` 元数据还原 `fileName -> workspacePath` 映射。
+ * 信封省略了与 `path` 末段相同的 `fileName`，此处补回 basename 回退，防止本地缓存失效后无法回退工作区导出。
+ */
+internal fun resolveEmittedFilePaths(emittedMeta: List<JsonObject>): Map<String, String> =
+    buildMap {
+        emittedMeta.forEach { item ->
+            if (item["kind"]?.jsonPrimitiveOrNull?.contentOrNull != "file") return@forEach
+            val path = item["path"]?.jsonPrimitiveOrNull?.contentOrNull?.takeIf { it.isNotBlank() } ?: return@forEach
+            val explicitName = item["fileName"]?.jsonPrimitiveOrNull?.contentOrNull?.takeIf { it.isNotBlank() }
+            val resolvedName = explicitName ?: path.trimEnd('/').substringAfterLast('/').takeIf { it.isNotBlank() }
+            if (resolvedName != null) {
+                put(resolvedName, path)
+            }
+        }
+    }
+
+/**
+ * 解析代码模式输出图片列表的图注：
+ * 优先读取每张图片自带的 [CodeModeEmittedMediaMetadata]，避免普通工具返回图片与 `show_image` 混排时按索引错位；
+ * 若整批图片均无该元数据（历史旧消息），再回退按 `emittedFiles` 顺序匹配。
+ */
+internal fun resolveEmittedImageCaptions(
+    images: List<UIMessagePart.Image>,
+    emittedMeta: List<JsonObject>,
+): List<String?> {
+    val metas = images.map { it.metadataAs<CodeModeEmittedMediaMetadata>() }
+    if (metas.any { it != null }) {
+        return metas.map { it?.caption }
+    }
+    val legacyCaptions = emittedMeta
+        .filter { it["kind"]?.jsonPrimitiveOrNull?.contentOrNull == "image" }
+        .map { it["caption"]?.jsonPrimitiveOrNull?.contentOrNull }
+    return images.indices.map { idx -> legacyCaptions.getOrNull(idx) }
 }

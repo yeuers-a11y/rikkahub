@@ -3,6 +3,8 @@ package me.rerere.rikkahub.data.ai.tools
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -519,6 +521,183 @@ class CodeModeSessionManagerTest {
                 manager.closeAll()
             }
         }
+
+    @Test
+    fun `python worker crashing with non-empty stderr is evicted and replaced cleanly`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+        val manager = CodeModeSessionManager(idleTimeoutMs = 5 * 60 * 1000L)
+        val key = CodeModeSessionKey(
+            conversationId = Uuid.random(),
+            workspaceId = "ws-crash-stderr",
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+        )
+        try {
+            val setup = manager.execute(
+                key = key,
+                code = "marker = 7\nmarker",
+                timeoutMillis = 15_000L,
+                allowedTools = emptyMap(),
+                startProcess = ::startHostProcess,
+            )
+            assertTrue("Setup failed: ${setup.error}", setup.ok)
+            assertEquals(1, manager.activeWorkerCount())
+
+            // 模拟进程在打印 stderr 后直接异常退出：formatUnexpectedExitError 不含 "exited unexpectedly"，
+            // 必须依靠结构化标记 workerExitedUnexpectedly 及时清理死进程
+            val crashed = manager.execute(
+                key = key,
+                code = """
+                    import os, sys
+                    sys.stderr.write("fatal native crash\n")
+                    sys.stderr.flush()
+                    os._exit(2)
+                """.trimIndent(),
+                timeoutMillis = 15_000L,
+                allowedTools = emptyMap(),
+                startProcess = ::startHostProcess,
+            )
+            assertFalse(crashed.ok)
+            assertTrue("Expected workerExitedUnexpectedly=true", crashed.workerExitedUnexpectedly)
+            assertTrue("Expected stderr captured, got: ${crashed.stderr}", crashed.stderr.contains("fatal native crash"))
+            assertEquals("Dead worker must be removed immediately", 0, manager.activeWorkerCount())
+
+            val recovered = manager.execute(
+                key = key,
+                code = "'marker' in globals()",
+                timeoutMillis = 15_000L,
+                allowedTools = emptyMap(),
+                startProcess = ::startHostProcess,
+            )
+            assertTrue("Recovery failed: ${recovered.error}", recovered.ok)
+            assertFalse(recovered.reusedSession)
+            assertTrue(recovered.sessionReset)
+            assertEquals("worker_exited", recovered.resetReason)
+            assertFalse(recovered.result.jsonPrimitive.boolean)
+        } finally {
+            manager.closeAll()
+        }
+    }
+
+    @Test
+    fun `normal exception containing exited unexpectedly does not kill healthy persistent worker`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+        val manager = CodeModeSessionManager(idleTimeoutMs = 5 * 60 * 1000L)
+        val key = CodeModeSessionKey(
+            conversationId = Uuid.random(),
+            workspaceId = "ws-false-positive",
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+        )
+        try {
+            val first = manager.execute(
+                key = key,
+                code = "kept = 123\nkept",
+                timeoutMillis = 15_000L,
+                allowedTools = emptyMap(),
+                startProcess = ::startHostProcess,
+            )
+            assertTrue(first.ok)
+
+            val raised = manager.execute(
+                key = key,
+                code = """raise RuntimeError("subprocess exited unexpectedly")""",
+                timeoutMillis = 15_000L,
+                allowedTools = emptyMap(),
+                startProcess = ::startHostProcess,
+            )
+            assertFalse(raised.ok)
+            assertFalse(raised.workerExitedUnexpectedly)
+            assertEquals("Healthy worker must stay alive", 1, manager.activeWorkerCount())
+
+            val next = manager.execute(
+                key = key,
+                code = "kept",
+                timeoutMillis = 15_000L,
+                allowedTools = emptyMap(),
+                startProcess = ::startHostProcess,
+            )
+            assertTrue("Follow-up failed: ${next.error}", next.ok)
+            assertTrue("Healthy worker should be reused", next.reusedSession)
+            assertFalse(next.sessionReset)
+            assertEquals(123, next.result.jsonPrimitive.int)
+        } finally {
+            manager.closeAll()
+        }
+    }
+
+    @Test
+    fun `python persistent repl returns reassigned interned result value across turns`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+        val manager = CodeModeSessionManager(idleTimeoutMs = 5 * 60 * 1000L)
+        val key = CodeModeSessionKey(
+            conversationId = Uuid.random(),
+            workspaceId = "ws-interned-result",
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+        )
+        try {
+            val first = manager.execute(
+                key = key,
+                code = "result = True",
+                timeoutMillis = 15_000L,
+                allowedTools = emptyMap(),
+                startProcess = ::startHostProcess,
+            )
+            assertTrue(first.ok)
+            assertEquals(true, first.result.jsonPrimitive.boolean)
+
+            val readOnlyTurn = manager.execute(
+                key = key,
+                code = "observed = result",
+                timeoutMillis = 15_000L,
+                allowedTools = emptyMap(),
+                startProcess = ::startHostProcess,
+            )
+            assertTrue(readOnlyTurn.ok)
+            assertEquals(JsonNull, readOnlyTurn.result)
+
+            val reassignedSame = manager.execute(
+                key = key,
+                code = "result = True",
+                timeoutMillis = 15_000L,
+                allowedTools = emptyMap(),
+                startProcess = ::startHostProcess,
+            )
+            assertTrue(reassignedSame.ok)
+            assertEquals(true, reassignedSame.result.jsonPrimitive.boolean)
+        } finally {
+            manager.closeAll()
+        }
+    }
+
+    @Test
+    fun `PausableDeadline withChildTimeout freezes child budget while paused`() = runBlocking {
+        val deadline = PausableDeadline(budgetMillis = 2_000L)
+        val pauser = launch {
+            delay(40L)
+            deadline.pause()
+            delay(250L)
+            deadline.resume()
+        }
+        val value = deadline.withChildTimeout(childBudgetMillis = 120L) {
+            delay(180L)
+            "completed-after-pause"
+        }
+        pauser.join()
+        assertEquals("completed-after-pause", value)
+
+        val strictDeadline = PausableDeadline(budgetMillis = 2_000L)
+        var timedOut = false
+        try {
+            strictDeadline.withChildTimeout(childBudgetMillis = 80L) {
+                delay(400L)
+            }
+        } catch (_: PausableTimeoutException) {
+            timedOut = true
+        }
+        assertTrue("Expected child timeout when not paused", timedOut)
+    }
 
     /** 挂在远程连接上的进程。连接断了之后写入不报错，代码不会执行；读到的是结尾，或者一直等不到数据 */
     private class BreakableProcess(private val process: WorkspaceProcess) : WorkspaceProcess by process {

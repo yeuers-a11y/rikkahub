@@ -18,6 +18,8 @@ class CodeModePromptTest {
         assertTrue(prompt.contains("read_file"))
         assertTrue(prompt.contains("full on first run, then changed/removed entries only"))
         assertFalse(prompt.contains("each result includes a `variables` summary"))
+        assertFalse(prompt.contains("ask live (once/script/deny)"))
+        assertTrue(prompt.contains("without approval popups"))
         assertTrue("static prompt too large: ${prompt.length}", prompt.length <= 1_900)
     }
 }

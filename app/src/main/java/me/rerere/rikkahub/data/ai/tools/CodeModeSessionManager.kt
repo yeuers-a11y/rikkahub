@@ -292,6 +292,7 @@ class CodeModeSessionManager(
         onLiveState: ((CodeModeLiveState) -> Unit)? = null,
         onEmit: (suspend (kind: String, resolvedPath: String, caption: String?) -> CodeModeEmitOutcome)? = null,
         requestApproval: (suspend (toolName: String, args: JsonObject) -> CodeModeApprovalDecision)? = null,
+        autoApproveTools: Boolean = false,
         writeLargePayload: (suspend (rawText: String) -> String?)? = null,
         startProcess: suspend (command: String, cwd: String) -> WorkspaceProcess,
     ): CodeModeExecutionResult {
@@ -309,6 +310,7 @@ class CodeModeSessionManager(
                 onLiveState = onLiveState,
                 onEmit = onEmit,
                 requestApproval = requestApproval,
+                autoApproveTools = autoApproveTools,
                 writeLargePayload = writeLargePayload,
                 startProcess = startProcess,
             )
@@ -422,6 +424,7 @@ class CodeModeSessionManager(
                     onLiveState = onLiveState,
                     onEmit = onEmit,
                     requestApproval = requestApproval,
+                    autoApproveTools = autoApproveTools,
                     writeLargePayload = writeLargePayload,
                     reader = activeWorker.reader,
                     sendLine = { activeWorker.sendLine(it) },
@@ -443,9 +446,11 @@ class CodeModeSessionManager(
                 throw e
             }
 
+            // 仅依据结构化退出信号与超时/关闭状态判断 Worker 损坏，不再靠错误文案子串匹配，
+            // 避免 stderr 非空崩溃时漏回收，或用户代码抛出含相似字样异常时误杀健康 REPL
             val workerBroken = rawResult.timedOut ||
                 activeWorker.closed.get() ||
-                (!rawResult.ok && rawResult.error?.contains("exited unexpectedly") == true)
+                rawResult.workerExitedUnexpectedly
             val variablesDecision = decideVariablesPayload(
                 previousVariables = activeWorker.lastVariables,
                 variables = rawResult.variables,

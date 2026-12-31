@@ -145,6 +145,18 @@ data class CodeModeMetadata(
 ) : PartMetadata
 
 /**
+ * 代码模式 `show_image` / `emit_file` 直出媒体部件的元数据，用于精确绑定工作区路径与图注，
+ * 避免依赖输出数组下标或可省略的 `fileName` 字段而错位，不会发送给 API
+ */
+@Serializable
+data class CodeModeEmittedMediaMetadata(
+    @SerialName("code_mode_emitted_path")
+    val workspacePath: String? = null,
+    @SerialName("code_mode_emitted_caption")
+    val caption: String? = null,
+) : PartMetadata
+
+/**
  * 将 metadata 解析为类型化的 [PartMetadata], 解析失败或 metadata 为 null 时返回 null
  *
  * 由于 json 配置了 ignoreUnknownKeys, 不同 provider 的 metadata 互不干扰

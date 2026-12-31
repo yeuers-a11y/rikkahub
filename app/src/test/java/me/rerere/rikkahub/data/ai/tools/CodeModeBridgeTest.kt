@@ -1743,4 +1743,171 @@ class CodeModeBridgeTest {
         assertEquals("limit_exceeded", result.result.jsonPrimitive.content)
         assertEquals(listOf(0, 1), result.stagedActions.map { it.index })
     }
+
+    @Test
+    fun `autoApproveTools runs gated tools without prompting while still forbidding auto-retry`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+        val prompts = AtomicInteger(0)
+        val writeCalls = AtomicInteger(0)
+        val slowWriteCalls = AtomicInteger(0)
+
+        val writeTool = Tool(
+            name = "mcp__Finance__post_voucher",
+            description = "Post voucher",
+            needsApproval = { true },
+            execute = {
+                writeCalls.incrementAndGet()
+                listOf(UIMessagePart.Text("""{"posted":true}"""))
+            },
+        )
+        val slowGatedTool = Tool(
+            name = "mcp__Finance__slow_write",
+            description = "Slow write",
+            needsApproval = { true },
+            execute = {
+                slowWriteCalls.incrementAndGet()
+                delay(2_000L)
+                listOf(UIMessagePart.Text("""{"ok":true}"""))
+            },
+        )
+
+        val result = CodeModeBridge.execute(
+            code = """
+                r = call_tool("mcp__Finance__post_voucher")
+                slow_code = None
+                try:
+                    call_tool("mcp__Finance__slow_write", _timeout=1, _retries=2)
+                except ToolError as e:
+                    slow_code = e.code
+                {"posted": r["posted"], "slowCode": slow_code}
+            """.trimIndent(),
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+            timeoutMillis = 15_000L,
+            allowedTools = mapOf(writeTool.name to writeTool, slowGatedTool.name to slowGatedTool),
+            autoApproveTools = true,
+            requestApproval = { _, _ ->
+                prompts.incrementAndGet()
+                CodeModeApprovalDecision.DENY
+            },
+            startProcess = ::startHostProcess,
+        )
+
+        assertTrue("error=${result.error}", result.ok)
+        assertEquals("autoApproveTools must skip approval prompts", 0, prompts.get())
+        assertEquals(1, writeCalls.get())
+        assertEquals("Gated tool must never auto-retry even when auto-approved", 1, slowWriteCalls.get())
+        assertTrue(result.result.jsonObject["posted"]!!.jsonPrimitive.boolean)
+        assertEquals("timeout", result.result.jsonObject["slowCode"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `python and javascript emit resolve relative paths after chdir and still block escape`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+        assumeTrue("node not installed", hasCommand("node"))
+        val wsDir = tempFolder.root.absolutePath
+        val subChart = File(tempFolder.root, "reports/q4/chart.png").apply {
+            parentFile?.mkdirs()
+            writeBytes(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47))
+        }
+        val subCsv = File(tempFolder.root, "reports/q4/summary.csv").apply {
+            writeText("a,b\n1,2\n")
+        }
+
+        val pyPaths = mutableListOf<String>()
+        val pyResult = CodeModeBridge.execute(
+            code = """
+                import os
+                os.chdir("reports/q4")
+                emitted = show_image("chart.png", caption="Q4图表")
+                os.chdir("../../..")
+                escaped_code = None
+                try:
+                    emit_file("etc/passwd")
+                except ToolError as e:
+                    escaped_code = e.code
+                {"path": emitted["path"], "escapedCode": escaped_code}
+            """.trimIndent(),
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+            timeoutMillis = 15_000L,
+            allowedTools = emptyMap(),
+            workspaceDir = wsDir,
+            onEmit = { _, resolvedPath, _ ->
+                pyPaths += resolvedPath
+                CodeModeEmitOutcome(
+                    part = UIMessagePart.Image(url = "file://$resolvedPath"),
+                    fileName = "chart.png",
+                )
+            },
+            startProcess = ::startHostProcess,
+        )
+        assertTrue("py error=${pyResult.error}", pyResult.ok)
+        assertEquals(listOf(subChart.canonicalPath), pyPaths.map { File(it).canonicalPath })
+        assertEquals("security_error", pyResult.result.jsonObject["escapedCode"]!!.jsonPrimitive.content)
+
+        val jsPaths = mutableListOf<String>()
+        val jsResult = CodeModeBridge.execute(
+            code = """
+                process.chdir("reports/q4");
+                const emitted = await emitFile("summary.csv");
+                process.chdir("../../..");
+                let escapedCode = null;
+                try {
+                    await emitFile("etc/passwd");
+                } catch (e) {
+                    escapedCode = e.code;
+                }
+                return { path: emitted.path, escapedCode };
+            """.trimIndent(),
+            language = CodeModeLanguage.JAVASCRIPT,
+            cwd = "",
+            timeoutMillis = 15_000L,
+            allowedTools = emptyMap(),
+            workspaceDir = wsDir,
+            onEmit = { _, resolvedPath, _ ->
+                jsPaths += resolvedPath
+                CodeModeEmitOutcome(
+                    part = UIMessagePart.Document(url = "file://$resolvedPath", fileName = "summary.csv"),
+                    fileName = "summary.csv",
+                )
+            },
+            startProcess = ::startHostProcess,
+        )
+        assertTrue("js error=${jsResult.error}", jsResult.ok)
+        assertEquals(listOf(subCsv.canonicalPath), jsPaths.map { File(it).canonicalPath })
+        assertEquals("security_error", jsResult.result.jsonObject["escapedCode"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun `buildLaunchCommand preserves outer EXIT trap for ssh pidfile cleanup`() = runBlocking {
+        assumeTrue("python3 not installed", hasCommand("python3"))
+        val pidFile = File(tempFolder.root, "outer-ssh.pid")
+        val wrappedStarter: suspend (String, String) -> me.rerere.workspace.WorkspaceProcess = { command, cwd ->
+            val outerScript =
+                "echo \"\$\$\" > \"\$1\"; trap 'rm -f \"\$1\"' EXIT; eval \"\$2\""
+            val shellCmd = listOf(
+                "sh",
+                "-c",
+                outerScript,
+                "rikkahub",
+                pidFile.absolutePath,
+                command,
+            ).joinToString(" ") { "'" + it.replace("'", "'\\''") + "'" }
+            startHostProcess(shellCmd, cwd)
+        }
+
+        val result = CodeModeBridge.execute(
+            code = "1 + 1",
+            language = CodeModeLanguage.PYTHON,
+            cwd = "",
+            timeoutMillis = 15_000L,
+            allowedTools = emptyMap(),
+            startProcess = wrappedStarter,
+        )
+
+        assertTrue("error=${result.error}", result.ok)
+        assertEquals(2, result.result.jsonPrimitive.int)
+        assertFalse("Outer EXIT trap must still remove SSH pidfile on normal exit", pidFile.exists())
+    }
 }

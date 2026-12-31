@@ -264,6 +264,9 @@ internal object CodeModeStagedActionExecutor {
         toolsByConversation.remove(conversationId)
     }
 
+    fun currentStatesFor(batchKey: String): Map<Int, StagedActionExecutionItemState> =
+        _executionResults.value[batchKey].orEmpty()
+
     fun stateFlowFor(batchKey: String): Flow<Map<Int, StagedActionExecutionItemState>> =
         _executionResults.map { it[batchKey].orEmpty() }.distinctUntilChanged()
 
@@ -360,15 +363,41 @@ internal object CodeModeStagedActionExecutor {
 
             val result = try {
                 val parts = tool.execute(action.arguments)
-                val preview = parts.filterIsInstance<UIMessagePart.Text>()
+                val rawText = parts.filterIsInstance<UIMessagePart.Text>()
                     .joinToString("\n") { it.text }
-                    .trim()
-                    .take(240)
-                StagedActionExecutionItemState(
-                    index = action.index,
-                    status = StagedActionExecutionItemState.Status.SUCCEEDED,
-                    outputPreview = preview.ifBlank { "执行成功" },
-                )
+                // 与 CodeModeBridge 保持同一口径：MCP 工具即便未置 isError=true，返回结构化错误信封也必须判失败，
+                // 避免误记为 SUCCEEDED 落盘锁死重试并向模型谎报执行成功
+                val structuredErr = if (tool.name.startsWith("mcp__") &&
+                    rawText.length <= CodeModeBridge.MAX_SINGLE_TOOL_TEXT_CHARS
+                ) {
+                    parseJsonContainer(rawText)?.let(::detectStructuredToolError)
+                } else {
+                    null
+                }
+                if (structuredErr != null) {
+                    val hint = structuredErr.hint
+                    val detail = buildString {
+                        if (structuredErr.code.isNotBlank() && structuredErr.code != "tool_error") {
+                            append('[').append(structuredErr.code).append("] ")
+                        }
+                        append(structuredErr.message)
+                        if (!hint.isNullOrBlank() && hint !in structuredErr.message) {
+                            append("\n[Hint] ").append(hint)
+                        }
+                    }.take(STAGED_ACTION_ERROR_MAX_CHARS)
+                    StagedActionExecutionItemState(
+                        index = action.index,
+                        status = StagedActionExecutionItemState.Status.FAILED,
+                        error = detail,
+                    )
+                } else {
+                    val preview = rawText.trim().take(240)
+                    StagedActionExecutionItemState(
+                        index = action.index,
+                        status = StagedActionExecutionItemState.Status.SUCCEEDED,
+                        outputPreview = preview.ifBlank { "执行成功" },
+                    )
+                }
             } catch (e: CancellationException) {
                 withContext(NonCancellable) {
                     updateItem(
@@ -549,4 +578,26 @@ private fun formatStagedActionNoticeLine(
         else -> state.error?.let { normalizeCodeModeLabel(it, STAGED_ACTION_ERROR_MAX_CHARS) }
     }?.takeIf { it.isNotEmpty() }?.let { ": $it" }.orEmpty()
     return "- #${action.index} `$name`$summary $status$detail"
+}
+
+/**
+ * 将已加载/更新的批量执行状态同步到勾选表：
+ * 上次执行被中断、结果未知（INTERRUPTED）的条目在用户未手动改选前强制置为未勾选，
+ * 避免冷 Flow 首帧空状态或异步读盘完成前默认勾选导致误重复写入。
+ */
+internal fun reconcileStagedActionCheckedStates(
+    actions: List<StagedToolAction>,
+    execStates: Map<Int, StagedActionExecutionItemState>,
+    checkedMap: MutableMap<Int, Boolean>,
+    userToggled: Set<Int>,
+) {
+    for (action in actions) {
+        if (action.index in userToggled) continue
+        val interrupted = execStates[action.index]?.status == StagedActionExecutionItemState.Status.INTERRUPTED
+        if (interrupted) {
+            checkedMap[action.index] = false
+        } else if (action.index !in checkedMap) {
+            checkedMap[action.index] = true
+        }
+    }
 }

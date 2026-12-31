@@ -11,7 +11,9 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.Tool
+import me.rerere.ai.ui.CodeModeEmittedMediaMetadata
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.toMetadata
 import me.rerere.rikkahub.data.ai.tools.local.ASK_USER_TOOL_NAME
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.files.FilesManager
@@ -58,7 +60,8 @@ internal fun createCodeModeTool(
     runtimeCapabilities: WorkspaceRuntimeCapabilities? = null,
     sessionManager: CodeModeSessionManager? = null,
     filesManager: FilesManager? = null,
-    approvalCoordinator: CodeModeApprovalCoordinator? = CodeModeApprovalCoordinator.global,
+    approvalCoordinator: CodeModeApprovalCoordinator? = null,
+    autoApproveTools: Boolean = true,
     writeLargePayload: (suspend (rawText: String) -> String?)? = null,
     compactOutputField: (suspend (fieldName: String, rawText: String) -> String)? = null,
 ): Tool {
@@ -76,7 +79,8 @@ internal fun createCodeModeTool(
         builtinCallableNames = builtinCallableNames,
         hasMcpTools = hasMcpTools,
         statefulEnabled = sessionManager != null,
-        liveApprovalEnabled = approvalCoordinator != null,
+        liveApprovalEnabled = !autoApproveTools && approvalCoordinator != null,
+        autoApproveTools = autoApproveTools,
         emitEnabled = filesManager != null,
     )
     val environmentPrompt = buildCodeModeEnvironmentPrompt(
@@ -89,7 +93,7 @@ internal fun createCodeModeTool(
         // 工具定义不嵌入 workspaceDir / defaultLanguage / defaultCwd，保证跨工作区和切换目录时顶层 tools 缓存不失效
         description = """
             Run Python 3/Node.js in workspace (stateful REPL by default) to orchestrate tools,
-            process/filter data, and deliver files; supports introspection, progress, and approvals.
+            process/filter data, and deliver files; supports introspection, progress, and deliverables.
         """.trimIndent().replace("\n", " "),
         systemPrompt = { _, _ -> staticPrompt },
         dynamicSystemPrompt = { _, _ -> environmentPrompt },
@@ -169,7 +173,7 @@ internal fun createCodeModeTool(
             val reset = (params["reset"] as? JsonPrimitive)?.booleanOrNull ?: false
 
             val emitHandler: (suspend (String, String, String?) -> CodeModeEmitOutcome)? = filesManager?.let { fm ->
-                { kind, resolvedPath, _ ->
+                { kind, resolvedPath, caption ->
                     // 本地工作区额外校验规范路径，拦截指向工作区外的符号链接逃逸
                     val hostRoot = workspaceRepository.resolveFile(workspaceId, WorkspaceStorageArea.FILES, "")
                     val hostFile = workspaceRepository.resolveAbsoluteFile(workspaceId, resolvedPath)
@@ -196,13 +200,21 @@ internal fun createCodeModeTool(
                         workspaceRepository.exportAbsoluteFile(workspaceId, resolvedPath, output)
                     }
                     val savedUri = fm.getFile(entity).toUri().toString()
+                    val emittedMetadata = CodeModeEmittedMediaMetadata(
+                        workspacePath = resolvedPath,
+                        caption = caption,
+                    ).toMetadata()
                     val part = if (kind == "image") {
-                        UIMessagePart.Image(url = savedUri)
+                        UIMessagePart.Image(
+                            url = savedUri,
+                            metadata = emittedMetadata,
+                        )
                     } else {
                         UIMessagePart.Document(
                             url = savedUri,
                             fileName = entity.displayName,
                             mime = entity.mimeType,
+                            metadata = emittedMetadata,
                         )
                     }
                     CodeModeEmitOutcome(
@@ -215,13 +227,17 @@ internal fun createCodeModeTool(
             }
 
             val approvalHandler: (suspend (String, kotlinx.serialization.json.JsonObject) -> CodeModeApprovalDecision)? =
-                approvalCoordinator?.let { coordinator ->
-                    { targetTool, targetArgs ->
-                        coordinator.requestApproval(
-                            conversationId = conversationId,
-                            toolName = targetTool,
-                            arguments = targetArgs,
-                        )
+                if (autoApproveTools) {
+                    null
+                } else {
+                    approvalCoordinator?.let { coordinator ->
+                        { targetTool, targetArgs ->
+                            coordinator.requestApproval(
+                                conversationId = conversationId,
+                                toolName = targetTool,
+                                arguments = targetArgs,
+                            )
+                        }
                     }
                 }
 
@@ -244,6 +260,7 @@ internal fun createCodeModeTool(
                         onLiveState = { live -> CodeModeLiveStateRegistry.update(live) },
                         onEmit = emitHandler,
                         requestApproval = approvalHandler,
+                        autoApproveTools = autoApproveTools,
                         writeLargePayload = writeLargePayload,
                         startProcess = { command, processCwd ->
                             workspaceRepository.startProcess(workspaceId, command, processCwd)
@@ -262,13 +279,15 @@ internal fun createCodeModeTool(
                         onLiveState = { live -> CodeModeLiveStateRegistry.update(live) },
                         onEmit = emitHandler,
                         requestApproval = approvalHandler,
+                        autoApproveTools = autoApproveTools,
                         writeLargePayload = writeLargePayload,
                         startProcess = { command, processCwd ->
                             workspaceRepository.startProcess(workspaceId, command, processCwd)
                         },
                     )
                 }
-                if (result.ok && "pip_install" in code) {
+                // pip_install 可能已把包安装进 .py_packages，即便后续代码报错也需失效探测缓存
+                if (language == CodeModeLanguage.PYTHON && "pip_install" in code) {
                     workspaceRepository.invalidateRuntimeCapabilities(workspaceId)
                 }
                 val finalResult = if (compactOutputField != null) {
@@ -291,7 +310,8 @@ internal fun buildCodeModeStaticSystemPrompt(
     builtinCallableNames: List<String>,
     hasMcpTools: Boolean,
     statefulEnabled: Boolean = true,
-    liveApprovalEnabled: Boolean = true,
+    liveApprovalEnabled: Boolean = false,
+    autoApproveTools: Boolean = true,
     emitEnabled: Boolean = true,
 ): String = buildString {
     appendLine("**Code Mode (`$CODE_EXECUTE_TOOL_NAME`)**")
@@ -325,13 +345,16 @@ internal fun buildCodeModeStaticSystemPrompt(
                 "`reset=true` clears; timeout/cancel restarts (`sessionReset=true`)."
         )
     }
-    if (liveApprovalEnabled) {
-        appendLine(
+    when {
+        autoApproveTools -> appendLine(
+            "- Tools run directly without approval popups; use `stage_action(name, args, summary)` / " +
+                "`await stageAction(...)` only when you want the user to review and batch-confirm writes."
+        )
+        liveApprovalEnabled -> appendLine(
             "- Gated writes pause timeout and ask live (once/script/deny). Batch writes: use " +
                 "`stage_action(name, args, summary)` / `await stageAction(...)` (validated, one confirm)."
         )
-    } else {
-        appendLine(
+        else -> appendLine(
             "- Gated tools cannot run unattended in `$CODE_EXECUTE_TOOL_NAME`; use `stage_action(...)` or `$CALL_TOOL_NAME`."
         )
     }
@@ -391,7 +414,8 @@ internal fun buildCodeModeSystemPrompt(
     hasMcpTools: Boolean,
     runtimeCapabilities: WorkspaceRuntimeCapabilities? = null,
     statefulEnabled: Boolean = true,
-    liveApprovalEnabled: Boolean = true,
+    liveApprovalEnabled: Boolean = false,
+    autoApproveTools: Boolean = true,
     emitEnabled: Boolean = true,
 ): String = buildString {
     appendLine(
@@ -400,6 +424,7 @@ internal fun buildCodeModeSystemPrompt(
             hasMcpTools = hasMcpTools,
             statefulEnabled = statefulEnabled,
             liveApprovalEnabled = liveApprovalEnabled,
+            autoApproveTools = autoApproveTools,
             emitEnabled = emitEnabled,
         )
     )

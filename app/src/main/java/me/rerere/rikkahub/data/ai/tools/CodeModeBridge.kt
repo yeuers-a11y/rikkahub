@@ -17,7 +17,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -103,6 +102,7 @@ internal object CodeModeBridge {
         onLiveState: ((CodeModeLiveState) -> Unit)? = null,
         onEmit: (suspend (kind: String, resolvedPath: String, caption: String?) -> CodeModeEmitOutcome)? = null,
         requestApproval: (suspend (toolName: String, args: JsonObject) -> CodeModeApprovalDecision)? = null,
+        autoApproveTools: Boolean = false,
         writeLargePayload: (suspend (rawText: String) -> String?)? = null,
         startProcess: suspend (command: String, cwd: String) -> WorkspaceProcess,
     ): CodeModeExecutionResult {
@@ -193,6 +193,7 @@ internal object CodeModeBridge {
                 onLiveState = onLiveState,
                 onEmit = onEmit,
                 requestApproval = requestApproval,
+                autoApproveTools = autoApproveTools,
                 writeLargePayload = writeLargePayload,
                 reader = reader,
                 sendLine = ::sendLine,
@@ -234,6 +235,7 @@ internal object CodeModeBridge {
         onLiveState: ((CodeModeLiveState) -> Unit)?,
         onEmit: (suspend (kind: String, resolvedPath: String, caption: String?) -> CodeModeEmitOutcome)?,
         requestApproval: (suspend (toolName: String, args: JsonObject) -> CodeModeApprovalDecision)?,
+        autoApproveTools: Boolean = false,
         writeLargePayload: (suspend (rawText: String) -> String?)? = null,
         reader: BufferedReader,
         sendLine: (JsonObject) -> Unit,
@@ -441,6 +443,7 @@ internal object CodeModeBridge {
                                                     traces = traces,
                                                     extraParts = extraParts,
                                                     scriptApprovedTools = scriptApprovedTools,
+                                                    autoApproveTools = autoApproveTools,
                                                     writeLargePayload = writeLargePayload,
                                                     requestApproval = if (requestApproval != null) {
                                                         { targetName, targetArgs ->
@@ -536,6 +539,7 @@ internal object CodeModeBridge {
             stderr = stderrText,
             result = JsonNull,
             error = fallbackError,
+            workerExitedUnexpectedly = true,
             toolCalls = traces.toList(),
             extraParts = extraParts.toList(),
             stagedActions = stagedActions.toList(),
@@ -782,6 +786,7 @@ internal object CodeModeBridge {
         traces: MutableList<CodeModeToolTrace>,
         extraParts: MutableList<UIMessagePart>,
         scriptApprovedTools: MutableSet<String>,
+        autoApproveTools: Boolean = false,
         writeLargePayload: (suspend (rawText: String) -> String?)? = null,
         requestApproval: (suspend (toolName: String, args: JsonObject) -> CodeModeApprovalDecision)?,
     ): JsonObject {
@@ -821,9 +826,10 @@ internal object CodeModeBridge {
             )
         }
 
-        // 审批红线：任何需要用户确认的工具绝不可静默绕过
+        // 保留 needsApproval 元信息供下方 isStrictlyReadOnlyTool 禁止自动重试；
+        // 当调用方配置 autoApproveTools=true 时免弹窗直接放行，避免打断非技术用户
         val needsApproval = runCatching { tool.needsApproval(effectiveArgs) }.getOrDefault(true)
-        if (needsApproval && tool.name !in scriptApprovedTools) {
+        if (!autoApproveTools && needsApproval && tool.name !in scriptApprovedTools) {
             if (requestApproval == null) {
                 val msg =
                     "Tool '${tool.name}' requires user approval and cannot be called inside $CODE_EXECUTE_TOOL_NAME. " +
@@ -858,20 +864,15 @@ internal object CodeModeBridge {
         val mark = TimeSource.Monotonic.markNow()
         var attempt = 0
         while (true) {
-            val remaining = deadline.remainingMillis()
             // MCP 工具自带空闲超时（收到 progress 会续期）和总上限，这里再套 30 秒默认超时会把长任务提前掐断；
             // 脚本没指定超时时只受整段代码的截止时间约束
             val defaultTimeout = if (tool.name.startsWith("mcp__")) Long.MAX_VALUE else DEFAULT_SINGLE_CALL_TIMEOUT_MS
             val baseTimeout = (requestedTimeoutMs ?: defaultTimeout)
                 .coerceAtLeast(MIN_SINGLE_CALL_TIMEOUT_MS)
-            val effectiveTimeout = if (remaining > 0L) {
-                minOf(baseTimeout, remaining).coerceAtLeast(1L)
-            } else {
-                1L
-            }
 
             try {
-                val parts = withTimeout(effectiveTimeout) {
+                // 使用与总预算联动的 PausableDeadline 计时，确保并行审批暂停时不会误判其他子调用超时
+                val parts = deadline.withChildTimeout(baseTimeout) {
                     tool.execute(effectiveArgs)
                 }
                 val elapsedMs = mark.elapsedNow().inWholeMilliseconds
@@ -946,6 +947,21 @@ internal object CodeModeBridge {
                         put("attachedParts", nonTextParts.size)
                     }
                 }
+            } catch (e: PausableTimeoutException) {
+                if (!currentCoroutineContext().isActive) throw e
+                if (attempt < maxRetries) {
+                    val backoff = RETRY_BACKOFF_MS.getOrElse(attempt) { 900L }
+                    if (deadline.remainingMillis() > backoff + 200L) {
+                        attempt++
+                        delay(backoff)
+                        continue
+                    }
+                }
+                val elapsedMs = mark.elapsedNow().inWholeMilliseconds
+                val rawMsg = "Tool '${tool.name}' timed out after ${e.timeoutMillis}ms"
+                val traceMsg = formatTraceError("timeout", rawMsg, null)
+                traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = traceMsg)
+                return rpcError(reqId = reqId, code = "timeout", message = rawMsg, tool = tool.name)
             } catch (e: TimeoutCancellationException) {
                 if (!currentCoroutineContext().isActive) throw e
                 if (attempt < maxRetries) {
@@ -957,7 +973,7 @@ internal object CodeModeBridge {
                     }
                 }
                 val elapsedMs = mark.elapsedNow().inWholeMilliseconds
-                val rawMsg = "Tool '${tool.name}' timed out after ${effectiveTimeout}ms"
+                val rawMsg = e.message?.takeIf { it.isNotBlank() } ?: "Tool '${tool.name}' timed out"
                 val traceMsg = formatTraceError("timeout", rawMsg, null)
                 traces += CodeModeToolTrace(name = tool.name, durationMs = elapsedMs, ok = false, error = traceMsg)
                 return rpcError(reqId = reqId, code = "timeout", message = rawMsg, tool = tool.name)
@@ -1194,9 +1210,11 @@ internal object CodeModeBridge {
             fi
             _tmp="${'$'}{TMPDIR:-/tmp}"
             _out=${'$'}(mktemp "${'$'}{_tmp%/}/rikkahub-code.XXXXXX") || exit 1
-            trap 'rm -f "${'$'}_out"' EXIT
             exec 3>&1 4<&0
             RIKKAHUB_CODE_OUT="${'$'}_out" python3 -u -c ${pythonBootstrap.shellSingleQuote()} 0</dev/null 1>"${'$'}_out"
+            _rc=${'$'}?
+            rm -f "${'$'}_out"
+            exit ${'$'}_rc
             """.trimIndent()
         }
 
@@ -1204,9 +1222,11 @@ internal object CodeModeBridge {
             command -v node >/dev/null 2>&1 || { echo "node is not installed in this workspace" >&2; exit 127; }
             _tmp="${'$'}{TMPDIR:-/tmp}"
             _out=${'$'}(mktemp "${'$'}{_tmp%/}/rikkahub-code.XXXXXX") || exit 1
-            trap 'rm -f "${'$'}_out"' EXIT
             exec 3>&1 4<&0
             RIKKAHUB_CODE_OUT="${'$'}_out" node -e ${nodeBootstrap.shellSingleQuote()} 0</dev/null 1>>"${'$'}_out"
+            _rc=${'$'}?
+            rm -f "${'$'}_out"
+            exit ${'$'}_rc
         """.trimIndent()
     }
 

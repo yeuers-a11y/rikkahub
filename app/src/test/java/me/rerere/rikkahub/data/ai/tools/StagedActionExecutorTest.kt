@@ -288,4 +288,87 @@ class StagedActionExecutorTest {
         assertTrue(first.text.contains("…"))
         assertFalse(first.text.contains(huge))
     }
+
+    @Test
+    fun `marks mcp structured soft error response as failed and allows retry`() = runBlocking {
+        executor.init(tempStateFile())
+        val conversation = Uuid.random()
+        var attempt = 0
+        val softErrorTool = Tool(
+            name = "mcp__finance__post_voucher",
+            description = "Post voucher",
+            execute = {
+                attempt++
+                if (attempt == 1) {
+                    listOf(
+                        UIMessagePart.Text(
+                            """{"ok":false,"code":"period_closed","error":"期间已结账","hint":"请先反结账"}"""
+                        )
+                    )
+                } else {
+                    listOf(UIMessagePart.Text("""{"ok":true,"voucher_id":"V001"}"""))
+                }
+            },
+        )
+        executor.registerTools(conversation, mapOf(softErrorTool.name to softErrorTool))
+        val batchKey = "batch-${Uuid.random()}"
+        val actions = listOf(action(0, softErrorTool.name))
+        val firstNotice = async(start = CoroutineStart.UNDISPATCHED) {
+            executor.notices.first { it.batchKey == batchKey }
+        }
+        try {
+            executor.executeSelected(batchKey, conversation, actions, setOf(0))
+
+            val firstState = executor.currentStatesFor(batchKey)[0]!!
+            assertEquals(Status.FAILED, firstState.status)
+            val errText = firstState.error.orEmpty()
+            assertTrue("Expected error code & message, got: $errText", errText.contains("[period_closed] 期间已结账"))
+            assertTrue("Expected hint preserved, got: $errText", errText.contains("请先反结账"))
+            val received = firstNotice.await()
+            assertTrue(received.notice.text.contains("1 failed"))
+            assertFalse(received.notice.text.contains("1 succeeded"))
+
+            // 失败状态不会被锁死，再次勾选可重试成功
+            executor.executeSelected(batchKey, conversation, actions, setOf(0))
+            assertEquals(Status.SUCCEEDED, executor.currentStatesFor(batchKey)[0]!!.status)
+            assertEquals(2, attempt)
+        } finally {
+            executor.releaseConversation(conversation)
+        }
+    }
+
+    @Test
+    fun `reconcileStagedActionCheckedStates unchecks interrupted items after async load while preserving user overrides`() {
+        val actions = listOf(
+            action(0, "mcp__fin__create"),
+            action(1, "mcp__fin__update"),
+            action(2, "mcp__fin__delete"),
+        )
+        val checkedMap = mutableMapOf<Int, Boolean>()
+        val userToggled = mutableSetOf<Int>()
+
+        // 1. 首帧异步状态尚未加载完成（emptyMap）
+        reconcileStagedActionCheckedStates(actions, emptyMap(), checkedMap, userToggled)
+        assertEquals(mapOf(0 to true, 1 to true, 2 to true), checkedMap)
+
+        // 2. 异步读盘完成后到达真实状态：#0 INTERRUPTED，#1 FAILED
+        val loadedStates = mapOf(
+            0 to StagedActionExecutionItemState(index = 0, status = Status.INTERRUPTED),
+            1 to StagedActionExecutionItemState(index = 1, status = Status.FAILED, error = "timeout"),
+        )
+        reconcileStagedActionCheckedStates(actions, loadedStates, checkedMap, userToggled)
+        assertEquals(false, checkedMap[0])
+        assertEquals(true, checkedMap[1])
+        assertEquals(true, checkedMap[2])
+
+        // 3. 用户核对后手动勾回 #0，并手动取消勾选 #2，后续状态刷新不得覆盖用户决定
+        userToggled.add(0)
+        checkedMap[0] = true
+        userToggled.add(2)
+        checkedMap[2] = false
+        reconcileStagedActionCheckedStates(actions, loadedStates, checkedMap, userToggled)
+        assertEquals(true, checkedMap[0])
+        assertEquals(true, checkedMap[1])
+        assertEquals(false, checkedMap[2])
+    }
 }

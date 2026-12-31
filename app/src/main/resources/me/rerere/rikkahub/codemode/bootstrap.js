@@ -1,11 +1,13 @@
 const fs = require("fs");
 const http = require("http");
 const https = require("https");
+const path = require("path");
 const readline = require("readline");
 const vm = require("vm");
 const zlib = require("zlib");
 
 const PREFIX = "{{RPC_FRAME_PREFIX}}";
+const initialCwd = process.cwd();
 const outPath = process.env.RIKKAHUB_CODE_OUT || "";
 let outFd = null;
 let outFdWritable = false;
@@ -263,14 +265,32 @@ function progress(message, current = null, total = null) {
   sendFrame(frame);
 }
 
+function resolveEmitPath(rawPath) {
+  const text = String(rawPath);
+  const trimmed = text.trim();
+  if (!trimmed || text.includes("\u0000") || trimmed.startsWith("/") || trimmed.startsWith("\\")) {
+    return text;
+  }
+  try {
+    const curCwd = process.cwd();
+    if (curCwd !== initialCwd) {
+      const relCwd = path.relative(initialCwd, curCwd).replace(/\\/g, "/");
+      if (relCwd && relCwd !== ".") {
+        return relCwd + "/" + trimmed;
+      }
+    }
+  } catch (_) {}
+  return text;
+}
+
 function showImage(filePath, caption = null) {
-  const frame = { type: "emit", kind: "image", path: String(filePath) };
+  const frame = { type: "emit", kind: "image", path: resolveEmitPath(filePath) };
   if (caption !== null && caption !== undefined) frame.caption = String(caption);
   return rpcRequest(frame);
 }
 
 function emitFile(filePath, caption = null) {
-  const frame = { type: "emit", kind: "file", path: String(filePath) };
+  const frame = { type: "emit", kind: "file", path: resolveEmitPath(filePath) };
   if (caption !== null && caption !== undefined) frame.caption = String(caption);
   return rpcRequest(frame);
 }

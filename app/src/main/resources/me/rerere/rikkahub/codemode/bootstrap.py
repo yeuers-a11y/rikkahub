@@ -1,6 +1,7 @@
 import ast, builtins, concurrent.futures, datetime, gzip, importlib, importlib.util, json, keyword, math, os, queue, shutil, subprocess, sys, threading, traceback, urllib.error, urllib.parse, urllib.request, uuid, zlib
 
 PREFIX = "{{RPC_FRAME_PREFIX}}"
+_initial_cwd = os.getcwd()
 _rpc_out = os.fdopen(3, "w", encoding="utf-8", buffering=1)
 _rpc_in = os.fdopen(4, "r", encoding="utf-8", buffering=1)
 _out_path = os.environ.get("RIKKAHUB_CODE_OUT", "")
@@ -229,14 +230,29 @@ def progress(message, current=None, total=None):
         frame["total"] = int(total)
     _send(frame)
 
+def _resolve_emit_path(raw_path):
+    text = str(raw_path)
+    stripped = text.strip()
+    if not stripped or "\x00" in text or stripped.startswith(("/", "\\")):
+        return text
+    try:
+        cur_cwd = os.getcwd()
+        if cur_cwd != _initial_cwd:
+            rel_cwd = os.path.relpath(cur_cwd, _initial_cwd).replace("\\", "/")
+            if rel_cwd and rel_cwd != ".":
+                return f"{rel_cwd}/{stripped}"
+    except Exception:
+        pass
+    return text
+
 def show_image(path, caption=None):
-    frame = {"type": "emit", "kind": "image", "path": str(path)}
+    frame = {"type": "emit", "kind": "image", "path": _resolve_emit_path(path)}
     if caption is not None:
         frame["caption"] = str(caption)
     return _rpc_request(frame, tool_label="show_image")
 
 def emit_file(path, caption=None):
-    frame = {"type": "emit", "kind": "file", "path": str(path)}
+    frame = {"type": "emit", "kind": "file", "path": _resolve_emit_path(path)}
     if caption is not None:
         frame["caption"] = str(caption)
     return _rpc_request(frame, tool_label="emit_file")
@@ -700,6 +716,17 @@ for _tname in (init_msg.get("builtinTools") or []):
 
 _base_env_keys = set(env.keys())
 
+def _assigns_top_level_name(node, target_name):
+    # 仅检查模块顶层及控制流块内的赋值，不进入函数/类作用域，用于判断本轮是否显式重赋了 result（含驻留字面量）
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        if isinstance(child, ast.Name) and child.id == target_name and isinstance(child.ctx, ast.Store):
+            return True
+        if _assigns_top_level_name(child, target_name):
+            return True
+    return False
+
 def _run_code_once(code_str, max_stdout, exec_id=None, include_vars=False):
     _reset_stdout()
     prev_result = env.get("result", _UNSET)
@@ -708,12 +735,13 @@ def _run_code_once(code_str, max_stdout, exec_id=None, include_vars=False):
         last_expr = None
         if tree.body and isinstance(tree.body[-1], ast.Expr):
             last_expr = ast.Expression(tree.body.pop().value)
+        assigns_result = _assigns_top_level_name(tree, "result")
         exec(compile(tree, "<code_mode>", "exec"), env)
         if last_expr is not None:
             ret = eval(compile(last_expr, "<code_mode>", "eval"), env)
         else:
             cur_result = env.get("result", _UNSET)
-            ret = cur_result if (cur_result is not _UNSET and cur_result is not prev_result) else None
+            ret = cur_result if (cur_result is not _UNSET and (cur_result is not prev_result or assigns_result)) else None
         payload = {
             "type": "done",
             "ok": True,

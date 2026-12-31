@@ -10,9 +10,13 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import me.rerere.ai.ui.CodeModeEmittedMediaMetadata
 import me.rerere.ai.ui.CodeModeMetadata
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.ai.ui.metadataAs
+import me.rerere.ai.ui.toMetadata
+import me.rerere.rikkahub.ui.components.message.tools.resolveEmittedFilePaths
+import me.rerere.rikkahub.ui.components.message.tools.resolveEmittedImageCaptions
 import me.rerere.rikkahub.utils.JsonInstant
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -406,5 +410,66 @@ class CodeModeResultsTest {
         assertFalse(codeModeVariablesNotDelivered(raw, raw))
         val fitted = fitCodeModeOutputToChars(raw, maxChars = 200)
         assertTrue(codeModeVariablesNotDelivered(raw, fitted))
+    }
+
+    @Test
+    fun `resolveEmittedFilePaths falls back to path basename when fileName is omitted`() {
+        val result = CodeModeExecutionResult(
+            ok = true,
+            language = CodeModeLanguage.PYTHON,
+            stdout = "",
+            stderr = "",
+            result = JsonNull,
+            emittedFiles = listOf(
+                EmittedWorkspaceArtifact(
+                    kind = "file",
+                    path = "/workspace/reports/q4.xlsx",
+                    fileName = "q4.xlsx",
+                ),
+                EmittedWorkspaceArtifact(
+                    kind = "file",
+                    path = "/workspace/raw.csv",
+                    fileName = "季度明细.csv",
+                ),
+            ),
+        )
+        val emittedMeta = result.toPayloadJson()["emittedFiles"]!!.jsonArray.map { it.jsonObject }
+
+        val paths = resolveEmittedFilePaths(emittedMeta)
+
+        assertEquals("/workspace/reports/q4.xlsx", paths["q4.xlsx"])
+        assertEquals("/workspace/raw.csv", paths["季度明细.csv"])
+    }
+
+    @Test
+    fun `resolveEmittedImageCaptions keeps tool images and show_image captions aligned`() {
+        val toolReturnedImage = UIMessagePart.Image(url = "file:///upload/from-mcp.png")
+        val emittedImage = UIMessagePart.Image(
+            url = "file:///upload/cashflow.png",
+            metadata = CodeModeEmittedMediaMetadata(
+                workspacePath = "/workspace/cashflow.png",
+                caption = "现金流趋势",
+            ).toMetadata(),
+        )
+        val emittedMeta = listOf(
+            buildJsonObject {
+                put("kind", "image")
+                put("path", "/workspace/cashflow.png")
+                put("caption", "现金流趋势")
+            }
+        )
+
+        val captions = resolveEmittedImageCaptions(
+            images = listOf(toolReturnedImage, emittedImage),
+            emittedMeta = emittedMeta,
+        )
+        assertEquals(listOf(null, "现金流趋势"), captions)
+
+        // 兼容无 metadata 的历史旧消息
+        val legacyCaptions = resolveEmittedImageCaptions(
+            images = listOf(UIMessagePart.Image(url = "file:///upload/old.png")),
+            emittedMeta = emittedMeta,
+        )
+        assertEquals(listOf("现金流趋势"), legacyCaptions)
     }
 }
